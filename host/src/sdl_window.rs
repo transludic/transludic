@@ -61,6 +61,12 @@ pub fn display() -> Option<Display> {
     *lock(&DISPLAY)
 }
 
+/// For tests: a display that SDL's dummy driver doesn't have, until the next window is made.
+#[doc(hidden)]
+pub fn pretend_display(d: Display) {
+    *lock(&DISPLAY) = Some(d);
+}
+
 /// note_display, now on SDL's thread, or when that next looks for events.
 fn ask_display() {
     unsafe extern "C" fn noted(_: *mut std::ffi::c_void) {
@@ -99,6 +105,55 @@ fn note_display() {
     }
 }
 
+/// What SDL's thread says of the window's size or state, with everything about it that waits behind
+/// it: a window maximized or brought back is sized, too, and may be said to be restored before it is
+/// maximized, but the program is to hear of the change once.
+pub(super) fn change(first: u32) -> crate::Message {
+    use sdl::events::{SDL_EventAction, SDL_EventType as T, SDL_PeepEvents};
+    let mut state = None;
+    let mut note = |typ: u32| {
+        if [T::WINDOW_MINIMIZED, T::WINDOW_RESTORED, T::WINDOW_MAXIMIZED]
+            .iter()
+            .any(|t| t.0 == typ)
+        {
+            state = Some(typ);
+        }
+    };
+    note(first);
+    // (In SDL's order: resized, pixel size, a Metal view's size, minimized, maximized, restored.)
+    let mut next = sdl::events::SDL_Event::default();
+    while unsafe {
+        SDL_PeepEvents(
+            &mut next,
+            1,
+            SDL_EventAction::GETEVENT,
+            T::WINDOW_RESIZED.0,
+            T::WINDOW_RESTORED.0,
+        )
+    } == 1
+    {
+        note(unsafe { next.r#type });
+    }
+    match state {
+        None => crate::Message::Resized,
+        Some(t) if t == T::WINDOW_MINIMIZED.0 => crate::Message::Minimized,
+        Some(t) => crate::Message::Restored {
+            maximized: t == T::WINDOW_MAXIMIZED.0,
+        },
+    }
+}
+
+/// The display the window is on has other pixels than the one its units were taken from.
+pub(super) fn density_changed(id: sdl::video::SDL_WindowID) {
+    let density =
+        unsafe { sdl::video::SDL_GetWindowPixelDensity(sdl::video::SDL_GetWindowFromID(id)) };
+    if PIXEL_UNITS.load(Relaxed) && density > 0. && density.to_bits() != UNITS.load(Relaxed) {
+        log::warn!(
+            "the window's display has {density} pixels to a unit now: the program isn't told (WM_DPICHANGED), and its sizes stay in the units from before"
+        );
+    }
+}
+
 /// A mouse position in the program's units.
 pub(super) fn mouse(at: f32) -> u32 {
     (at * f32::from_bits(UNITS.load(Relaxed))) as u32
@@ -130,11 +185,19 @@ pub enum NoNative {
     Driver,
 }
 
-/// A frame drawn before there was a renderer to show it: RGBA rows.
+/// RGBA rows: a frame drawn before there was a renderer to show it, or what a surface holds.
+#[derive(Clone)]
 struct Frame {
     pixels: Vec<u8>,
     stride: u32,
     size: (u32, u32),
+}
+
+/// A client size the program asked for, and what that is in SDL's units, which may be coarser.
+#[derive(Clone, Copy, PartialEq)]
+struct Asked {
+    client: (u32, u32),
+    sdl: (i32, i32),
 }
 
 struct View {
@@ -152,6 +215,14 @@ struct View {
     /// SDL's thread has been asked for a renderer, to show `frame`.
     asked: bool,
     frame: Option<Frame>,
+    /// A 2D frame was shown in it, so that one of a single colour is no longer just the background.
+    drawn: bool,
+    /// SDL could make no renderer for it (said once, and not tried for every frame).
+    failed: bool,
+    /// The size the program gave it last, until the user gives it another.
+    size: Option<Asked>,
+    /// Whether the user can change that.
+    resizable: bool,
     /// Something was drawn in 2D while Vulkan draws in the window (`Window::take_hidden`).
     hidden: bool,
 }
@@ -174,6 +245,8 @@ pub struct Surface {
     texture: *mut sdl::render::SDL_Texture,
     made: u32,
     size: (u32, u32),
+    /// What it holds, in a program that uses Vulkan: there its renderer can go or come any time.
+    kept: Option<Frame>,
 }
 
 // SAFETY: a `Surface` is only accessed while holding the subsystem mutex (`ddraw::API_LOCK` or
@@ -206,19 +279,15 @@ unsafe extern "C" fn make_renderer(shared: *mut std::ffi::c_void) {
     let shared = unsafe { Arc::from_raw(shared.cast_const().cast::<Shared>()) };
     let mut v = lock(&shared.view);
     v.asked = false;
-    let frame = v.frame.take();
+    // (None: a newer one is shown already.)
+    let Some(frame) = v.frame.take() else {
+        return;
+    };
     if v.waiting > 0 || v.surfaces > 0 {
-        v.hidden |= frame.is_some();
+        v.hidden = true;
         return;
     }
-    if v.renderer.is_null() {
-        v.make_renderer();
-    }
-    if let Some(f) = frame {
-        let texture = v.texture(f.size);
-        upload(texture, &f.pixels, f.stride);
-        v.show(texture);
-    }
+    v.show_frame(&frame);
 }
 
 /// Takes the renderer down for a Vulkan surface.
@@ -232,35 +301,104 @@ unsafe extern "C" fn make_native(shared: *mut std::ffi::c_void) {
     }
 }
 
-fn upload(texture: *mut sdl::render::SDL_Texture, pixels: &[u8], stride: u32) {
+fn upload(texture: *mut sdl::render::SDL_Texture, pixels: &[u8], stride: u32) -> bool {
     unsafe {
-        check(sdl::render::SDL_UpdateTexture(
+        sdl::render::SDL_UpdateTexture(
             texture,
             std::ptr::null(),
             pixels.as_ptr() as *const _,
             stride as i32,
-        ));
+        )
     }
 }
 
+/// SDL's render drivers for a window that Vulkan may take over, best first. Not OpenGL's: they put
+/// another native window in the place of the one there is, which the program would hear as the
+/// player leaving it and coming back, and on Wayland their EGL surface stays on it.
+fn renderers() -> CString {
+    let hint = unsafe { sdl::hints::SDL_GetHint(sdl::hints::SDL_HINT_RENDER_DRIVER) };
+    let chosen = match hint.is_null() {
+        true => "".into(),
+        false => unsafe { std::ffi::CStr::from_ptr(hint) }.to_string_lossy(),
+    };
+    let usable: Vec<&str> = chosen
+        .split(',')
+        .filter(|name| !name.is_empty() && !name.starts_with("opengl"))
+        .collect();
+    let names = match usable.is_empty() {
+        true => "metal,vulkan,software".into(),
+        false => usable.join(","),
+    };
+    CString::new(names).unwrap_or_default()
+}
+
+/// Gives the native window the size the program asked for last.
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn size_window(shared: *mut std::ffi::c_void) {
+    let shared = unsafe { Arc::from_raw(shared.cast_const().cast::<Shared>()) };
+    let v = lock(&shared.view);
+    v.size_window();
+    v.fit();
+}
+
 impl View {
-    /// On SDL's thread.
-    fn make_renderer(&mut self) {
-        unsafe {
+    /// On SDL's thread. False: SDL has none for this window.
+    fn make_renderer(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
+        let renderer = unsafe {
             #[cfg(target_os = "macos")]
             if let Some(NativeWindow::Metal { layer }) = self.native {
                 super::metal::remove(layer)
             }
             self.native = None;
-            let renderer = sdl::render::SDL_CreateRenderer(self.window, std::ptr::null());
-            check(sdl::render::SDL_RenderClear(renderer));
-            check(sdl::render::SDL_SetDefaultTextureScaleMode(
-                renderer,
-                sdl::surface::SDL_ScaleMode::NEAREST,
-            ));
-            self.renderer = renderer;
+            let names = renderers();
+            let name = match uses_vulkan() {
+                true => names.as_ptr(),
+                false => std::ptr::null(),
+            };
+            sdl::render::SDL_CreateRenderer(self.window, name)
+        };
+        let ready = !renderer.is_null()
+            && unsafe {
+                sdl::render::SDL_RenderClear(renderer)
+                    && sdl::render::SDL_SetDefaultTextureScaleMode(
+                        renderer,
+                        sdl::surface::SDL_ScaleMode::NEAREST,
+                    )
+            };
+        self.renderer = renderer;
+        if ready {
             self.made += 1;
+        } else if uses_vulkan() {
+            self.failed = true;
+            self.failure("make a renderer");
+            self.make_native();
         }
+        ready
+    }
+
+    fn failure(&self, what: &str) {
+        let error = unsafe { std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()) };
+        log::error!(
+            "2D drawing isn't shown, SDL couldn't {what}: {}",
+            error.to_string_lossy()
+        );
+    }
+
+    /// A frame of a program that uses Vulkan, on SDL's thread or with a renderer: shown on a
+    /// texture of its own.
+    fn show_frame(&mut self, f: &Frame) {
+        if self.renderer.is_null() && !self.make_renderer() {
+            return;
+        }
+        let texture = self.texture(f.size);
+        if texture.is_null() || !upload(texture, &f.pixels, f.stride) {
+            self.failure("take its picture");
+            return;
+        }
+        self.show(texture);
     }
 
     /// On SDL's thread: no renderer from here on, and the handles of the window as it is then.
@@ -273,23 +411,67 @@ impl View {
         }
         if self.native.is_none() {
             self.native = unsafe { native(self.window) };
+            #[cfg(target_os = "macos")]
+            self.fit();
         }
     }
 
+    /// macOS: the layer Vulkan draws in, over the window as it is, for the program's client size.
+    /// On SDL's thread.
+    #[cfg(target_os = "macos")]
+    fn fit(&self) {
+        if let Some(NativeWindow::Metal { layer }) = self.native
+            && let Some(client) = self.client()
+        {
+            unsafe { super::metal::fit(self.window, layer, client) };
+        }
+    }
+
+    /// In SDL's units, as far as SDL has heard.
+    fn sdl_size(&self) -> Option<(i32, i32)> {
+        let (mut w, mut h) = (0, 0);
+        let known = unsafe { sdl::video::SDL_GetWindowSize(self.window, &mut w, &mut h) };
+        known.then_some((w, h))
+    }
+
+    /// The client size in the program's units: the one it asked for, if the window has that.
+    fn client(&self) -> Option<(u32, u32)> {
+        let now = self.sdl_size()?;
+        if let Some(asked) = self.size.filter(|a| a.sdl == now) {
+            return Some(asked.client);
+        }
+        let units = f32::from_bits(UNITS.load(Relaxed));
+        let client = |n: i32| (n as f32 * units).round() as u32;
+        Some((client(now.0), client(now.1)))
+    }
+
+    /// The size asked for last, if there is one.
+    fn size_window(&self) {
+        let Some(asked) = self.size else {
+            return;
+        };
+        let (w, h) = asked.sdl;
+        unsafe { check(sdl::video::SDL_SetWindowSize(self.window, w, h)) };
+    }
+
+    /// (null: an error.)
     fn texture(&self, (width, height): (u32, u32)) -> *mut sdl::render::SDL_Texture {
         unsafe {
-            check_ptr(sdl::render::SDL_CreateTexture(
+            sdl::render::SDL_CreateTexture(
                 self.renderer,
                 // this means RGBA in memory order
                 sdl::pixels::SDL_PIXELFORMAT_ABGR8888,
                 sdl::render::SDL_TEXTUREACCESS_TARGET,
                 width as i32,
                 height as i32,
-            ))
+            )
         }
     }
 
-    fn show(&self, texture: *mut sdl::render::SDL_Texture) {
+    fn show(&mut self, texture: *mut sdl::render::SDL_Texture) {
+        self.drawn = true;
+        // (One that still waited is older.)
+        self.frame = None;
         // (Before it is shown: a ramp another thread sets meanwhile is a new one.)
         *lock(&SHOWN) = Some(Shown {
             renderer: self.renderer,
@@ -361,43 +543,33 @@ impl Surface {
     /// pixels are RGBA in memory
     pub fn set_pixels(&mut self, pixels: &[u8], stride: u32) {
         let window = self.window.clone();
-        let mut v = lock(&window.view);
+        let v = lock(&window.view);
         if v.window.is_null() {
             return;
         }
-        if v.renderer.is_null() && !self.wants_renderer(&mut v, pixels, stride) {
-            return;
+        if uses_vulkan() {
+            let size = self.size;
+            let kept = self.kept.get_or_insert_with(|| Frame {
+                pixels: vec![],
+                stride,
+                size,
+            });
+            kept.stride = stride;
+            kept.pixels.clear();
+            kept.pixels.extend_from_slice(pixels);
         }
-        if self.made != v.made {
-            self.texture = v.texture(self.size);
-            self.made = v.made;
+        if !v.renderer.is_null() {
+            self.upload(&v, pixels, stride);
         }
-        upload(self.texture, pixels, stride);
     }
 
-    /// A frame for a window without a renderer. True: it has one now.
-    fn wants_renderer(&self, v: &mut View, pixels: &[u8], stride: u32) -> bool {
-        if single_colour(pixels) {
-            return false;
+    /// Into its texture of the renderer there is.
+    fn upload(&mut self, v: &View, pixels: &[u8], stride: u32) {
+        if self.made != v.made {
+            self.texture = check_ptr(v.texture(self.size));
+            self.made = v.made;
         }
-        if v.surfaces > 0 || v.waiting > 0 {
-            v.hidden = true;
-            return false;
-        }
-        if on_main_thread() {
-            v.make_renderer();
-            return true;
-        }
-        v.frame = Some(Frame {
-            pixels: pixels.to_vec(),
-            stride,
-            size: self.size,
-        });
-        if !v.asked {
-            v.asked = true;
-            self.window.post(make_renderer);
-        }
-        false
+        check(upload(self.texture, pixels, stride));
     }
 }
 
@@ -420,6 +592,10 @@ impl Window {
                 waiting: 0,
                 asked: false,
                 frame: None,
+                drawn: false,
+                failed: false,
+                size: None,
+                resizable: false,
                 hidden: false,
             }),
             ready: Condvar::new(),
@@ -431,77 +607,116 @@ impl Window {
         let size = (width, height);
         let texture = match v.renderer.is_null() {
             true => std::ptr::null_mut(),
-            false => v.texture(size),
+            false => check_ptr(v.texture(size)),
         };
         Surface {
             window: self.0.clone(),
             made: if texture.is_null() { 0 } else { v.made },
             texture,
             size,
+            kept: None,
         }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        let v = lock(&self.0.view);
+        let mut v = lock(&self.0.view);
         if v.window.is_null() {
+            return;
+        }
+        if !uses_vulkan() {
+            unsafe {
+                check(sdl::video::SDL_SetWindowSize(
+                    v.window,
+                    width as i32,
+                    height as i32,
+                ))
+            };
             return;
         }
         // In the program's units; SDL's are others on a dense display.
         let units = f32::from_bits(UNITS.load(Relaxed));
         let sdl_size = |n: u32| (n as f32 / units).round() as i32;
-        let (w, h) = match units == 1. {
-            true => (width as i32, height as i32),
-            false => (sdl_size(width), sdl_size(height)),
+        let asked = Asked {
+            client: (width, height),
+            sdl: (sdl_size(width), sdl_size(height)),
         };
-        // (In a program that uses Vulkan the user may have given it this size, and still be at it.)
-        let (mut has_w, mut has_h) = (0, 0);
-        unsafe {
-            if !uses_vulkan()
-                || !sdl::video::SDL_GetWindowSize(v.window, &mut has_w, &mut has_h)
-                || (has_w, has_h) != (w, h)
-            {
-                check(sdl::video::SDL_SetWindowSize(v.window, w, h));
-            }
+        // The user may have given it this size, and still be at it. (Unless SDL has it from the
+        // time before a size that the program asked for and that is still on its way.)
+        let there = v.sdl_size() == Some(asked.sdl) && v.size.is_none_or(|s| s.sdl == asked.sdl);
+        v.size = Some(asked);
+        // (AppKit's windows are for SDL's thread only.)
+        #[cfg(target_os = "macos")]
+        if !on_main_thread() {
+            self.0.post(size_window);
+            return;
+        }
+        if !there {
+            v.size_window();
         }
         #[cfg(target_os = "macos")]
-        if let Some(NativeWindow::Metal { layer }) = v.native {
-            unsafe { super::metal::fit(v.window, layer, (width, height)) };
-        }
+        v.fit();
     }
 
-    /// The client size the window has now, in the program's units. On SDL's thread.
+    /// `VulkanWindow::client_size`.
     pub fn client_size(&self) -> Option<(u32, u32)> {
-        let v = lock(&self.0.view);
-        if v.window.is_null() {
-            return None;
-        }
-        let units = f32::from_bits(UNITS.load(Relaxed));
-        let (mut w, mut h) = (0, 0);
-        let known = unsafe {
-            // A size the program asked for may still be on its way to the window system, and until
-            // then SDL has the one before. (On a timeout too: another event follows.)
-            sdl::video::SDL_SyncWindow(v.window);
-            sdl::video::SDL_GetWindowSize(v.window, &mut w, &mut h)
-        };
-        let client = |n: i32| (n as f32 * units).round() as u32;
-        known.then(|| (client(w), client(h)))
+        self.vulkan().client_size()
     }
 
     /// Whether the user can change the window's size; no window's can be until this says so.
     pub fn set_resizable(&mut self, on: bool) {
-        let v = lock(&self.0.view);
+        let mut v = lock(&self.0.view);
         if !v.window.is_null() {
             unsafe { check(sdl::video::SDL_SetWindowResizable(v.window, on)) };
+            v.resizable = on;
         }
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
-        let v = lock(&self.0.view);
-        // (A surface of another renderer has nothing in it yet.)
-        if v.renderer.is_null() || surface.made != v.made || surface.texture.is_null() {
+        let mut v = lock(&self.0.view);
+        if v.window.is_null() {
             return;
         }
+        if v.renderer.is_null() {
+            if let Some(frame) = &surface.kept {
+                self.render_later(&mut v, frame);
+            }
+            return;
+        }
+        if surface.made != v.made {
+            // (A renderer that came after its pixels.)
+            let Some(kept) = surface.kept.take() else {
+                return;
+            };
+            surface.upload(&v, &kept.pixels, kept.stride);
+            surface.kept = Some(kept);
+        }
         v.show(surface.texture);
+    }
+
+    /// A frame for a window without a renderer: is it a reason for one?
+    fn render_later(&self, v: &mut View, frame: &Frame) {
+        // (Not if Vulkan alone has drawn in it, either: a program that makes its surface anew, with
+        // its background erased in between, would have to wait for the renderer to go again.)
+        if single_colour(&frame.pixels) && !v.drawn && v.frame.is_none() {
+            return;
+        }
+        if v.surfaces > 0 || v.waiting > 0 {
+            v.hidden = true;
+        } else if on_main_thread() {
+            v.show_frame(frame);
+        } else if !v.failed {
+            v.frame = Some(frame.clone());
+            if !v.asked {
+                v.asked = true;
+                self.0.post(make_renderer);
+            }
+        }
+    }
+
+    /// What `set_resizable` said. (For tests: SDL's dummy display doesn't keep it.)
+    #[doc(hidden)]
+    pub fn resizable(&self) -> bool {
+        lock(&self.0.view).resizable
     }
 
     /// Whether a picture was drawn in 2D and not shown, since the last call, because Vulkan draws
@@ -523,6 +738,27 @@ impl Window {
 }
 
 impl VulkanWindow {
+    /// The client size the window has now, in the program's units. On SDL's thread, and without
+    /// `user32`'s lock: on macOS SDL sees to its events meanwhile.
+    pub fn client_size(&self) -> Option<(u32, u32)> {
+        let window = lock(&self.0.view).window;
+        if window.is_null() {
+            return None;
+        }
+        // A size the program asked for may still be on its way to the window system, and until then
+        // SDL has the one before. (On a timeout too: another event follows.)
+        unsafe { sdl::video::SDL_SyncWindow(window) };
+        let mut v = lock(&self.0.view);
+        let size = v.client();
+        if v.size.map(|s| s.client) != size {
+            // The user gave it another.
+            v.size = None;
+            #[cfg(target_os = "macos")]
+            v.fit();
+        }
+        size
+    }
+
     /// The native window, without a renderer until `release` is called as often. If it has one, that
     /// goes first, on SDL's thread; another thread waits for it no longer than `wait`, since SDL's
     /// may be waiting for this one.
@@ -584,18 +820,21 @@ impl MainThread {
             if !mode.is_null() {
                 crate::refresh::note_display_hz((*mode).refresh_rate);
             }
-            let w = Window::new(window, std::ptr::null_mut());
+            let mut w = Window::new(window, std::ptr::null_mut());
             let mut v = lock(&w.0.view);
             if !uses_vulkan() {
-                v.make_renderer();
+                check(v.make_renderer());
                 drop(v);
                 return w;
             }
             check_ptr(window);
             note_display();
+            v.size = Some(Asked {
+                client: (width, height),
+                sdl: (width as i32, height as i32),
+            });
             v.make_native();
             drop(v);
-            let mut w = w;
             let density = sdl::video::SDL_GetWindowPixelDensity(window);
             if PIXEL_UNITS.load(Relaxed) && density > 0. {
                 UNITS.store(density.to_bits(), Relaxed);
@@ -605,3 +844,7 @@ impl MainThread {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sdl_tests_window_review.rs"]
+mod tests_review;

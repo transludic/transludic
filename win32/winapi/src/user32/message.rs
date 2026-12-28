@@ -664,10 +664,19 @@ impl MessageQueue {
         });
     }
 
-    /// The host window's size or state (vulkan.rs) waits as a focus change does; once, if it is the
-    /// same as the last one waiting.
+    /// The host window's size or state (vulkan.rs) waits as a focus change does; as one change with
+    /// the one that waits already, if that is the last: the newest state, with the size it has when
+    /// the program is told.
     #[cfg(not(target_family = "wasm"))]
     fn push_host_size(&mut self, what: u32) {
+        let mut waiting = self.messages.iter_mut().rev().map(|q| &mut q.msg);
+        let last = waiting.find(|m| super::activate::is_host_change(m.message));
+        if let Some(m) = last.filter(|m| m.message == super::activate::WM_HOST_SIZE) {
+            if what != super::vulkan::SIZED {
+                m.wParam = what;
+            }
+            return;
+        }
         let msg = MSG {
             hwnd: HWND::null(),
             message: super::activate::WM_HOST_SIZE,
@@ -676,11 +685,7 @@ impl MessageQueue {
             time: 0,
             pt: POINT::default(),
         };
-        let mut waiting = self.messages.iter().rev().map(|q| &q.msg);
-        let last = waiting.find(|m| super::activate::is_host_change(m.message));
-        if last.is_none_or(|m| (m.message, m.wParam) != (msg.message, what)) {
-            self.push(msg, QS_SENDMESSAGE);
-        }
+        self.push(msg, QS_SENDMESSAGE);
     }
 
     /// Queue `queued` after what waits of its rank (rank()) and of the ranks before it.
@@ -1356,14 +1361,10 @@ impl State {
             | Deactivate => {
                 unreachable!("converted in enqueue_message")
             }
-            #[cfg(not(target_family = "wasm"))]
-            Resized | Minimized | Restored { .. } => {
-                unreachable!("converted in enqueue_message")
-            }
             KeyDown(key) => key_msg_in(self, hwnd, &key, true),
             KeyUp(key) => key_msg_in(self, hwnd, &key, false),
             #[cfg(not(target_family = "wasm"))]
-            Paint => unreachable!(),
+            Paint | Resized | Minimized | Restored { .. } => unreachable!(),
             #[cfg(not(target_family = "wasm"))]
             Quit => {
                 MSG {

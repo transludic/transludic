@@ -4,11 +4,14 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_xlib.h>
 
 #define TRY(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) return r_; } while (0)
 #define NEED(cond) do { if (!(cond)) return __LINE__; } while (0)
+
+uint32_t pixel(void *display, uint64_t window);
 
 /* Three frames of the colour 0xrrggbb. 0, or the VkResult or the line that failed. */
 int present(void *display, uint64_t window, uint32_t rgb) {
@@ -97,6 +100,9 @@ int present(void *display, uint64_t window, uint32_t rgb) {
         TRY(vkQueuePresentKHR(queue, &p));
         TRY(vkQueueWaitIdle(queue));
     }
+    /* A software driver's own thread puts the picture up, and a swapchain destroyed before that may
+     * take it along: until the window shows it, but no longer than 5 s. */
+    for (int n = 0; n < 500 && pixel(display, window) != rgb; n++) usleep(10000);
     vkDestroySemaphore(dev, got, 0);
     vkDestroySemaphore(dev, drawn, 0);
     vkDestroyCommandPool(dev, pool, 0);

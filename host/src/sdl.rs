@@ -16,8 +16,8 @@ mod metal;
 #[path = "sdl_window.rs"]
 mod window;
 pub use window::{
-    Display, NativeWindow, NoNative, Surface, VulkanWindow, Window, display, set_pixel_units,
-    use_vulkan, uses_vulkan,
+    Display, NativeWindow, NoNative, Surface, VulkanWindow, Window, display, pretend_display,
+    set_pixel_units, use_vulkan, uses_vulkan,
 };
 
 fn check(res: bool) {
@@ -297,20 +297,17 @@ impl MainThread {
                     }
                 }
                 // Only a program that uses Vulkan hears of them, as before.
-                SDL_EventType::WINDOW_RESIZED | SDL_EventType::WINDOW_PIXEL_SIZE_CHANGED
+                SDL_EventType::WINDOW_RESIZED
+                | SDL_EventType::WINDOW_PIXEL_SIZE_CHANGED
+                | SDL_EventType::WINDOW_MINIMIZED
+                | SDL_EventType::WINDOW_RESTORED
+                | SDL_EventType::WINDOW_MAXIMIZED
                     if window::uses_vulkan() =>
                 {
-                    return Some(host::Message::Resized);
+                    return Some(window::change(event.r#type));
                 }
-                SDL_EventType::WINDOW_MINIMIZED if window::uses_vulkan() => {
-                    return Some(host::Message::Minimized);
-                }
-                SDL_EventType::WINDOW_RESTORED | SDL_EventType::WINDOW_MAXIMIZED
-                    if window::uses_vulkan() =>
-                {
-                    return Some(host::Message::Restored {
-                        maximized: typ == SDL_EventType::WINDOW_MAXIMIZED,
-                    });
+                SDL_EventType::WINDOW_DISPLAY_SCALE_CHANGED if window::uses_vulkan() => {
+                    window::density_changed(event.window.windowID);
                 }
                 SDL_EventType::QUIT => {
                     return Some(host::Message::Quit);

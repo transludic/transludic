@@ -111,11 +111,23 @@ fn changes_by_the_user() {
         use_vulkan();
         let mut window = host.create_window("window", 320, 200);
         heard(host);
-        change_everything();
-        assert_eq!(
-            heard(host),
-            ["resized", "minimized", "restored", "maximized"]
-        );
+        use sdl::events::SDL_EventType as T;
+        // SDL says one change with several events, some of them halfway: the program hears one.
+        for (said, hears) in [
+            (&[T::WINDOW_RESIZED][..], "resized"),
+            (
+                &[T::WINDOW_RESIZED, T::WINDOW_PIXEL_SIZE_CHANGED],
+                "resized",
+            ),
+            (&[T::WINDOW_MINIMIZED], "minimized"),
+            (&[T::WINDOW_RESTORED], "restored"),
+            (&[T::WINDOW_RESIZED, T::WINDOW_MAXIMIZED], "maximized"),
+            (&[T::WINDOW_MAXIMIZED, T::WINDOW_RESIZED], "maximized"),
+            (&[T::WINDOW_RESTORED, T::WINDOW_MAXIMIZED], "maximized"),
+        ] {
+            said.iter().for_each(|&t| event(t));
+            assert_eq!(heard(host), [hears], "{said:?}");
+        }
         assert_eq!(window.client_size(), Some((320, 200)));
         window.resize(400, 300);
         assert_eq!(window.client_size(), Some((400, 300)));

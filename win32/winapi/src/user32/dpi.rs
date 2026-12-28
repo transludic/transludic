@@ -124,7 +124,8 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// What a manifest declares: `dpiAwareness` (the first value known in its list) before `dpiAware`.
-/// Anything else in either is "unaware", as Microsoft has it.
+/// Anything else in `dpiAware` is "unaware"; a `dpiAwareness` with nothing known in it declares
+/// nothing, and `dpiAware` still doesn't count (Microsoft, "Application manifests").
 fn manifest(xml: &str) -> Option<Awareness> {
     use Awareness::*;
     if let Some(list) = element(xml, "dpiAwareness") {
@@ -135,14 +136,15 @@ fn manifest(xml: &str) -> Option<Awareness> {
             "permonitorv2" => Some(PerMonitorV2),
             _ => None,
         };
-        return Some(list.split(',').find_map(known).unwrap_or(Unaware));
+        return list.split(',').find_map(known);
     }
     let value = element(xml, "dpiAware")?.trim().to_ascii_lowercase();
-    Some(match value.as_str() {
-        "true" => System,
-        "true/pm" | "per monitor" => PerMonitor,
-        _ => Unaware,
-    })
+    match value.as_str() {
+        "" => None,
+        "true" => Some(System),
+        "true/pm" | "per monitor" => Some(PerMonitor),
+        _ => Some(Unaware),
+    }
 }
 
 /// The text of the first element of that name, whatever its namespace prefix, not in a comment.
@@ -156,8 +158,11 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
         let (tag, content) = after.split_once('>')?;
         let tag_name = tag.split([' ', '\t', '\r', '\n', '/']).next()?;
         let local = tag_name.rsplit(':').next()?;
-        if local == name && !tag.ends_with('/') {
-            return Some(content.split_once('<')?.0);
+        if local == name {
+            return match tag.ends_with('/') {
+                true => Some(""),
+                false => Some(content.split_once('<')?.0),
+            };
         }
         rest = content;
     }
@@ -268,3 +273,7 @@ mod tests {
         assert_eq!(manifest(&text(&b)), Some(System));
     }
 }
+
+#[cfg(test)]
+#[path = "tests_dpi_review.rs"]
+mod tests_review;

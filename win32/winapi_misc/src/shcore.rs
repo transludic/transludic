@@ -59,8 +59,18 @@ pub fn GetDpiForMonitor(
     dpiX: Ptr<u32>,
     dpiY: Ptr<u32>,
 ) -> u32 {
-    if hmonitor == 0 || dpiType > 2 {
+    // (There is one monitor.)
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    let monitor = crate::user32::MonitorFromPoint(ctx, 0, 0, MONITOR_DEFAULTTOPRIMARY);
+    if hmonitor != monitor || dpiType > 2 {
         return E_INVALIDARG;
+    }
+    if dpiType != 0 && crate::user32::uses_vulkan() {
+        crate::faked::faked!(
+            kind: "differs",
+            "shcore",
+            "GetDpiForMonitor of MDT_ANGULAR_DPI or MDT_RAW_DPI: the effective DPI"
+        );
     }
     declared_dpi_awareness(ctx);
     let dpi = reported_dpi();
@@ -102,3 +112,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tests_shcore_review.rs"]
+mod tests_review;

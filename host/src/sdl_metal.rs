@@ -23,12 +23,26 @@ struct Rect {
     height: f64,
 }
 
+#[repr(C)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Id;
     /// Called only as the type of the method: `send` and the casts below.
     fn objc_msgSend();
+    fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+    fn objc_registerClassPair(class: Id);
+    fn class_addMethod(
+        class: Id,
+        name: Id,
+        method: unsafe extern "C" fn(Id, Id, Point) -> Id,
+        types: *const c_char,
+    ) -> bool;
     fn objc_autoreleasePoolPush() -> Id;
     fn objc_autoreleasePoolPop(pool: Id);
 }
@@ -60,6 +74,31 @@ unsafe fn send_id(to: Id, method: &CStr, arg: Id) {
     }
 }
 
+/// An NSView that the mouse goes through, to SDL's below it. (Apple, NSView `hitTest:`: nil if the
+/// point isn't in the view.) Null: the class can't be made.
+unsafe fn view_class() -> Id {
+    unsafe extern "C" fn nowhere(_: Id, _: Id, _: Point) -> Id {
+        std::ptr::null_mut()
+    }
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| unsafe {
+        let base = objc_getClass(c"NSView".as_ptr());
+        let class = objc_allocateClassPair(base, c"TransludicVulkanView".as_ptr(), 0);
+        if class.is_null()
+            || !class_addMethod(
+                class,
+                sel(c"hitTest:"),
+                nowhere,
+                c"@@:{CGPoint=dd}".as_ptr(),
+            )
+        {
+            return 0;
+        }
+        objc_registerClassPair(class);
+        class as usize
+    }) as Id
+}
+
 /// The window's size in points.
 unsafe fn points(window: *mut sdl::video::SDL_Window) -> Option<(f64, f64)> {
     let (mut w, mut h) = (0, 0);
@@ -85,7 +124,7 @@ pub(super) unsafe fn layer_on(window: *mut sdl::video::SDL_Window) -> Option<usi
         let init: unsafe extern "C" fn(Id, Id, Rect) -> Id =
             std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
         let view = init(
-            send(objc_getClass(c"NSView".as_ptr()), c"alloc"),
+            send(view_class(), c"alloc"),
             sel(c"initWithFrame:"),
             Rect {
                 x: 0.,

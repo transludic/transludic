@@ -304,6 +304,8 @@ mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_vulkan_window;
 #[cfg(test)]
+mod tests_vulkan_window_review;
+#[cfg(test)]
 mod tests_wait_message;
 #[cfg(test)]
 mod tests_window_long_index;

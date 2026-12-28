@@ -222,6 +222,131 @@ fn screen_and_dpi() {
     });
 }
 
+/// A display of another size and scale than the usual 1024 x 768 at 96 DPI.
+#[test]
+fn a_dense_display() {
+    in_own_process(concat!(module_path!(), "::a_dense_display"), || {
+        let mut ctx = context(true);
+        let ctx = &mut ctx;
+        vulkan_loaded(ctx);
+        host::pretend_display(host::Display {
+            width: 3000,
+            height: 2000,
+            scale: 2.,
+        });
+        assert_eq!(screen(), (3000, 2000));
+        let caps = |c| crate::gdi32::device_caps(c);
+        assert_eq!(caps(GetDeviceCapsArg::HORZRES), 3000);
+        assert_eq!(caps(GetDeviceCapsArg::VERTRES), 2000);
+        // Microsoft, GetDpiForSystem: 96 to an unaware program.
+        assert_eq!(GetDpiForSystem(ctx), 96);
+        assert_eq!(caps(GetDeviceCapsArg::LOGPIXELSX), 96);
+        assert!(SetProcessDpiAwarenessContext(ctx, -4));
+        host::pretend_display(host::Display {
+            width: 3000,
+            height: 2000,
+            scale: 2.,
+        });
+        assert_eq!(GetDpiForSystem(ctx), 192);
+        // The first declaration holds, whoever makes the second.
+        assert!(!declare_dpi_awareness(ctx, Awareness::Unaware));
+        assert_eq!(declared_dpi_awareness(ctx), Some(Awareness::PerMonitorV2));
+        assert_eq!(GetDpiForSystem(ctx), 192);
+    });
+}
+
+/// Another thread makes a Vulkan surface on a window with a 2D picture: it waits for SDL's thread,
+/// which uses user32 meanwhile.
+#[test]
+fn a_surface_waits_without_user32() {
+    in_own_process(
+        concat!(module_path!(), "::a_surface_waits_without_user32"),
+        || {
+            let mut ctx = context(true);
+            let ctx = &mut ctx;
+            vulkan_loaded(ctx);
+            let hwnd = window(ctx, &Sizes::default());
+            if let Some(w) = lock().window.as_mut() {
+                let mut s = w.host.create_surface(2, 1);
+                s.set_pixels(&[1, 2, 3, 255, 4, 5, 6, 255], 8);
+                w.host.render(&mut s);
+            }
+            let other = std::thread::spawn(move || vulkan_window(hwnd).map(|_| ()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(IsWindow(ctx, hwnd));
+            drop(lock());
+            while !other.is_finished() {
+                pump(ctx);
+                std::thread::yield_now();
+            }
+            // (The dummy display's window is no surface's; but the picture was taken down in time.)
+            let e = other.join().unwrap().unwrap_err();
+            assert!(e.contains("no surface for SDL's video driver"), "{e}");
+        },
+    );
+}
+
+/// Microsoft, WS_THICKFRAME (WS_SIZEBOX): "The window has a sizing border."
+#[test]
+fn only_a_sizing_border_is_sized() {
+    in_own_process(
+        concat!(module_path!(), "::only_a_sizing_border_is_sized"),
+        || {
+            const GWL_STYLE: i32 = -16;
+            const WS_THICKFRAME: u32 = 0x0004_0000;
+            let mut ctx = context(true);
+            let ctx = &mut ctx;
+            vulkan_loaded(ctx);
+            let hwnd = window(ctx, &Sizes::default());
+            let resizable = || lock().window.as_ref().map(|w| w.host.resizable());
+            assert_eq!(resizable(), Some(true));
+            let fixed = (WS_OVERLAPPEDWINDOW | WS_VISIBLE) & !WS_THICKFRAME;
+            SetWindowLongA(ctx, hwnd, GWL_STYLE, fixed);
+            // Microsoft, SetWindowLong: a frame's new style counts from SetWindowPos on.
+            const SWP_FRAMECHANGED: u32 = 0x20;
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
+            assert!(SetWindowPos(ctx, hwnd, 0, 0, 0, 0, 0, flags));
+            assert_eq!(resizable(), Some(false));
+        },
+    );
+}
+
+/// While a display mode is set the picture has the mode's size, whatever the user does; and a
+/// size told after the player left and came back is told, too.
+#[test]
+fn sizes_with_a_mode_and_with_the_focus() {
+    in_own_process(
+        concat!(module_path!(), "::sizes_with_a_mode_and_with_the_focus"),
+        || {
+            let mut ctx = context(true);
+            let ctx = &mut ctx;
+            vulkan_loaded(ctx);
+            let hwnd = window(ctx, &Sizes::default());
+            for m in [host::Message::Deactivate, host::Message::Activate] {
+                message::enqueue_host_message(m);
+            }
+            user_sizes(500, 350);
+            pump(ctx);
+            assert_eq!(client(ctx, hwnd), (500, 350));
+            message::enqueue_host_message(host::Message::Minimized);
+            message::enqueue_host_message(host::Message::Deactivate);
+            message::enqueue_host_message(host::Message::Resized);
+            pump(ctx);
+            assert!(IsIconic(ctx, hwnd), "the change before the focus is told");
+            message::enqueue_host_message(host::Message::Activate);
+            message::enqueue_host_message(host::Message::Restored { maximized: false });
+            pump(ctx);
+            assert_eq!(client(ctx, hwnd), (500, 350));
+
+            resize_host_window(ctx, 640, 480);
+            let before = client(ctx, hwnd);
+            user_sizes(900, 700);
+            pump(ctx);
+            assert_eq!(client(ctx, hwnd), before);
+        },
+    );
+}
+
 /// A program without vulkan-1, on the same display: what it was always told.
 #[test]
 fn without_vulkan_as_ever() {
