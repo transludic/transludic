@@ -568,10 +568,9 @@ fn call_wndproc_unrecorded(
     if super::dialog::builtin_dlg_proc(ctx, wndproc).is_some() {
         let wide = kind
             .unwrap_or_else(|| with_window(HWND::from_raw(hwnd), |w| w.unicode).unwrap_or(false));
-        // (The dialog procedure takes 32 bits.)
-        return super::wide::builtin_result(super::message::in_window_proc(|| {
-            super::dialog::def_dlg_proc(ctx, hwnd, msg, w as u32, l as u32, wide)
-        }));
+        return super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc_wide(ctx, hwnd, msg, w, l, wide)
+        });
     }
     // The builtin DefWindowProcA/W at the program's import address as a window's procedure (a
     // predefined class's, ensure_system_class): likewise run as the message's kind, else as
@@ -1192,11 +1191,11 @@ pub(crate) fn create_dialog_window(
     xywh: [i32; 4],
     parent: u32,
     hinstance: u32,
-    param: u32,
+    param: u64,
     wide: bool,
 ) -> Option<HWND> {
     MAKING_DIALOG.with(|d| d.set(true));
-    let h = create_window_ex(
+    let h = create_window_ex_wide(
         ctx, ex_style, class, name, style, xywh, parent, 0, hinstance, param, wide,
     );
     MAKING_DIALOG.with(|d| d.set(false));
@@ -1992,6 +1991,28 @@ pub(crate) fn set_extra_dword(hwnd: u32, at: usize, value: u32) {
     });
 }
 
+/// The qword at `at` of a table window's extra bytes, if it has them there.
+pub(crate) fn extra_qword(hwnd: u32, at: usize) -> Option<u64> {
+    with_window(HWND::from_raw(hwnd), |w| {
+        w.extra
+            .get(at..at.saturating_add(8))
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+    })
+    .flatten()
+}
+
+/// Set the qword at `at` of a table window's extra bytes, if it has them there.
+pub(crate) fn set_extra_qword(hwnd: u32, at: usize, value: u64) {
+    with_window(HWND::from_raw(hwnd), |w| {
+        if let Some(b) = w.extra.get_mut(at..at.saturating_add(8)) {
+            for (d, v) in b.iter_mut().zip(value.to_le_bytes()) {
+                *d = v;
+            }
+        }
+    });
+}
+
 /// A window procedure handed to the program (GetWindowLong, SetWindowLong's old value, the
 /// class longs, GetClassInfo): a builtin DefDlgProc as the caller's kind, A or W (Wine:
 /// dlls/win32u/class.c get_winproc(proc, ansi): a builtin winproc has both procedures).
@@ -2521,10 +2542,9 @@ pub(super) fn call_window_proc(
     // (Wine: get_winproc_params finds no winproc for a raw address and converts nothing;
     // call_wndproc would pick the window's kind instead).
     if let Some(wide) = super::dialog::builtin_dlg_proc(ctx, at) {
-        // (The dialog procedure takes 32 bits.)
-        return super::wide::builtin_result(super::message::in_window_proc(|| {
-            super::dialog::def_dlg_proc(ctx, hwnd.to_raw(), msg, w as u32, l as u32, wide)
-        }));
+        return super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc_wide(ctx, hwnd.to_raw(), msg, w, l, wide)
+        });
     }
     call_wndproc_wide(ctx, at, hwnd.to_raw(), msg, w, l)
 }
@@ -3639,9 +3659,20 @@ pub fn create_dialog(
     wide: bool,
     default_id: Option<u32>,
 ) -> HWND {
+    create_dialog_wide(ctx, parent, dlgproc, param.into(), wide, default_id)
+}
+
+/// create_dialog with a 64-bit program's whole dwInitParam.
+pub(crate) fn create_dialog_wide(
+    ctx: &mut Context,
+    parent: u32,
+    dlgproc: u32,
+    param: u64,
+    wide: bool,
+    default_id: Option<u32>,
+) -> HWND {
     const WM_INITDIALOG: u32 = 0x0110;
     const WS_POPUP: u32 = 0x8000_0000;
-    const DWLP_DLGPROC: usize = 4;
     let Some(class_id) = find_class(ctx, &Err("#32770".into()), None) else {
         return HWND::null();
     };
@@ -3661,12 +3692,8 @@ pub fn create_dialog(
         "user32",
         "CreateDialogParam: the dialog window gets no WM_NCCREATE/WM_CREATE/WM_SETFONT (not made through CreateWindowEx), and the template's caption, style (WS_VISIBLE), size, menu, class and controls are ignored"
     );
-    let mut extra = vec![0u8; extra_len];
-    if let Some(b) = extra.get_mut(DWLP_DLGPROC..DWLP_DLGPROC + 4) {
-        for (d, v) in b.iter_mut().zip(dlgproc.to_le_bytes()) {
-            *d = v;
-        }
-    }
+    let extra = vec![0u8; extra_len];
+    let long = ctx.cpu.long_mode();
     let hwnd = {
         let mut st = lock();
         let ws = &mut st.windows;
@@ -3700,10 +3727,11 @@ pub fn create_dialog(
         );
         hwnd
     };
+    super::dialog::set_dlg_proc(long, hwnd, dlgproc);
     // (Wine creates a dialog with CreateWindowEx, so its hooks see HCBT_CREATEWND: class
     // "#32770" as its atom, WS_POPUP, no name, at 0,0 of size 0.)
     let cs = [
-        param.into(),
+        param,
         0,
         0,
         crate::guest::handle64(parent),
@@ -3736,7 +3764,7 @@ pub fn create_dialog(
     log::info!("CreateDialogParam: dialog {hwnd:#x} (no controls)");
     // (Wine: only with a dialog procedure. wParam: the first tab-stop control, none here.)
     if dlgproc != 0 {
-        send_message(ctx, hwnd, WM_INITDIALOG, 0, param);
+        send_message_wide(ctx, hwnd, WM_INITDIALOG, 0, param);
     }
     HWND::from_raw(hwnd)
 }

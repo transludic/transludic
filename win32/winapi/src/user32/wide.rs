@@ -6,10 +6,13 @@
 
 use runtime::{Cont, Context};
 
-use crate::{Ptr, dllexport::Uptr};
+use crate::{
+    Ptr,
+    dllexport::{Iptr, Uptr},
+};
 
 use super::{
-    HWND, MSG, WM,
+    HINSTANCE, HWND, MSG, WM,
     message::{
         char_wide, char_wparam_a_to_w, log_edit_text, notify_a_wparam, post_thread_message,
         post_window_message, send_notify_message,
@@ -500,4 +503,182 @@ pub fn GetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> Uptr {
 #[win32_derive::dllexport(nolock)]
 pub fn RemovePropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> Uptr {
     Uptr(remove_prop(ctx, hWnd, lpString, true))
+}
+
+// Wine: dlls/user32/defdlg.c DefDlgProcA (USER_DefDlgProcA)
+#[win32_derive::dllexport(nolock)]
+pub fn DefDlgProcA(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: Uptr, lParam: Uptr) -> Uptr {
+    Uptr(super::dialog::def_dlg_proc_wide(
+        ctx,
+        hDlg.to_raw(),
+        Msg,
+        wParam.0,
+        lParam.0,
+        false,
+    ))
+}
+
+// Wine: dlls/user32/defdlg.c DefDlgProcW (USER_DefDlgProcW)
+#[win32_derive::dllexport(nolock)]
+pub fn DefDlgProcW(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: Uptr, lParam: Uptr) -> Uptr {
+    Uptr(super::dialog::def_dlg_proc_wide(
+        ctx,
+        hDlg.to_raw(),
+        Msg,
+        wParam.0,
+        lParam.0,
+        true,
+    ))
+}
+
+// Wine: dlls/user32/dialog.c EndDialog
+#[win32_derive::dllexport(nolock)]
+pub fn EndDialog(ctx: &mut Context, hDlg: HWND, nResult: Iptr) -> bool {
+    super::dialog::end_dialog(ctx, hDlg, nResult.0)
+}
+
+// Wine: dlls/user32/dialog.c DialogBoxParamA
+#[win32_derive::dllexport(nolock)]
+pub fn DialogBoxParamA(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplateName: Ptr<u8>,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> Iptr {
+    Iptr(super::dialog::dialog_box_param(
+        ctx,
+        hInstance,
+        lpTemplateName.addr,
+        hWndParent,
+        lpDialogFunc.addr,
+        dwInitParam.0 as u64,
+        false,
+    ))
+}
+
+// Wine: dlls/user32/dialog.c DialogBoxParamW
+#[win32_derive::dllexport(nolock)]
+pub fn DialogBoxParamW(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplateName: Ptr<u16>, /* WSTR */
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> Iptr {
+    Iptr(super::dialog::dialog_box_param(
+        ctx,
+        hInstance,
+        lpTemplateName.addr,
+        hWndParent,
+        lpDialogFunc.addr,
+        dwInitParam.0 as u64,
+        true,
+    ))
+}
+
+// Wine: dlls/user32/dialog.c DialogBoxIndirectParamA
+#[win32_derive::dllexport(nolock)]
+pub fn DialogBoxIndirectParamA(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    hDialogTemplate: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> Iptr {
+    Iptr(super::dialog::dialog_box_indirect_param(
+        ctx,
+        hInstance,
+        hDialogTemplate,
+        hWndParent,
+        lpDialogFunc.addr,
+        dwInitParam.0 as u64,
+    ))
+}
+
+// Wine: dlls/user32/dialog.c CreateDialogIndirectParamA (DIALOG_CreateIndirect)
+#[win32_derive::dllexport(nolock)]
+pub fn CreateDialogIndirectParamA(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplate: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> HWND {
+    super::dialog::create_dialog_indirect_param(
+        ctx,
+        hInstance,
+        lpTemplate,
+        hWndParent,
+        lpDialogFunc.addr,
+        dwInitParam.0 as u64,
+        false,
+    )
+}
+
+// Wine: dlls/user32/dialog.c CreateDialogIndirectParamW (DIALOG_CreateIndirect)
+#[win32_derive::dllexport]
+pub fn CreateDialogIndirectParamW(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplate: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> HWND {
+    super::dialog::create_dialog_indirect_param(
+        ctx,
+        hInstance,
+        lpTemplate,
+        hWndParent,
+        lpDialogFunc.addr,
+        dwInitParam.0 as u64,
+        true,
+    )
+}
+
+// Wine: dlls/user32/dialog.c CreateDialogParamA (DIALOG_CreateIndirect of the template)
+#[win32_derive::dllexport(nolock)]
+pub fn CreateDialogParamA(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplateName: u32,
+    hWndParent: HWND,
+    lpDialogFunc: u32, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> HWND {
+    super::dialog::create_dialog_param(
+        ctx,
+        hInstance,
+        lpTemplateName,
+        hWndParent,
+        lpDialogFunc,
+        dwInitParam.0 as u64,
+        false,
+    )
+}
+
+// Wine: dlls/user32/dialog.c CreateDialogParamW (DIALOG_CreateIndirect of the template)
+#[win32_derive::dllexport(nolock)]
+pub fn CreateDialogParamW(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplateName: u32,
+    hWndParent: HWND,
+    lpDialogFunc: u32, /* DLGPROC */
+    dwInitParam: Iptr,
+) -> HWND {
+    super::dialog::create_dialog_param(
+        ctx,
+        hInstance,
+        lpTemplateName,
+        hWndParent,
+        lpDialogFunc,
+        dwInitParam.0 as u64,
+        true,
+    )
 }
