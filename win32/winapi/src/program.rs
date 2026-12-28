@@ -615,6 +615,14 @@ pub fn run(
     }
     // The machine the program sees. (The exe's image is never one of split_image's.)
     crate::cpu_info::init(&memory, exe.base);
+    #[cfg(feature = "x64")]
+    if MEMORY_HOOKS.get().is_some() {
+        // Nothing traps the instruction (issue 3521).
+        log::warn!(
+            "direct 64-bit run: rdtsc runs at the host's own rate, not at the reported {} MHz",
+            crate::cpu_info::mhz()
+        );
+    }
     // Record module lock notes once every module's init has run; MODE must not have been
     // locked in yet (deferred until gil::install).
     crate::gil::note_translated_modules(all.len());
