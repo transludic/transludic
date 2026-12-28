@@ -103,9 +103,10 @@ fn pieces(
     let mut result = Ok(());
     while result.is_ok() && done < len {
         let take = len.saturating_sub(done).min(PIECE);
-        let piece = buffer
-            .get_mut(..take as usize)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let Some(piece) = buffer.get_mut(..take as usize) else {
+            result = Err(STATUS_INVALID_PARAMETER);
+            break;
+        };
         piece.fill(fill);
         let from_input = input_len.saturating_sub(done).min(take);
         if from_input != 0
