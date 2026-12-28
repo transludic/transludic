@@ -55,14 +55,18 @@ fn every_place_is_listed() {
     };
     let cg = CodeGen::new(&state, false, false, false);
     let mut refused = Refused::default();
-    assert_eq!(refused.error(), None);
+    assert_eq!(refused.error("--strict-ir"), None);
     let no_steps = std::collections::HashSet::new();
     for f in &part.funcs {
         if let Err(why) = cg.try_ir(f, &part, &blocks) {
             refused.add(f, &blocks, why, true, &no_steps);
         }
     }
-    let e = refused.error().expect("an error");
+    let e = refused.error("--strict-ir").expect("an error");
+    assert!(
+        e.starts_with("tc IR: refused functions (--strict-ir):\n"),
+        "{e}"
+    );
     let places: Vec<&str> = e.lines().skip(1).map(str::trim).collect();
     assert_eq!(
         places,
@@ -75,7 +79,7 @@ fn every_place_is_listed() {
     );
     // A whole function's reason has no instruction.
     refused.add(&part.funcs[2], &blocks, ("verify", None), true, &no_steps);
-    let e = refused.error().unwrap();
+    let e = refused.error("--strict-ir").unwrap();
     assert!(e.ends_with("\n  verify: functions 1200"), "{e}");
     // Stepped instructions are not listed as refusal errors when a function is refused for
     // another instruction (tcir_dos.rs:46 nit).
@@ -88,7 +92,7 @@ fn every_place_is_listed() {
         true,
         &stepped,
     );
-    let e = refused_stepped.error().unwrap();
+    let e = refused_stepped.error("--strict-ir").unwrap();
     assert!(e.contains("retw at 1106"), "{e}");
     assert!(
         !e.contains("verw bx at 1101"),

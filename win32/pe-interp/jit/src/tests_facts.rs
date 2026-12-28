@@ -1920,7 +1920,7 @@ fn whose_return() {
         region(trap, |a| a.ud2()),
     ];
     let all = facts(&regions, STRICT);
-    assert_eq!(all.shared, BTreeSet::from([(l, F), (F, l)]));
+    assert_eq!(all.shared_pairs(), BTreeSet::from([(l, F), (F, l)]));
     let none = BTreeSet::new();
     let r = return_flags(
         &all,

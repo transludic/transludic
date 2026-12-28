@@ -146,7 +146,8 @@ class Audit(unittest.TestCase):
                    "            m,\n            Lgdt | Lidt\n        )\n}\n\nfn next() {\n    Addps\n}\n"
                    "fn tc_supported_real(m: Mnemonic) -> bool {\n    m == Pshufb\n}\nfn port_string() {\n    Outsw\n}\n")
         outsw = GAP.format(0x505247, "00505247 outsw: Outsw not implemented")
-        for start, stale in (("regs.esp = 0x1000; ", ["Addps"]), ("regs.cs = 0x170; ", ["Addps", "Lgdt", "Outsw"])):
+        for start, stale in (("regs.esp = 0x1000; ", ["Addps"]), ("regs.cs = 0x170; ", ["Addps", "Lgdt", "Outsw"]),
+                             ("regs.cs = 0x177; ", ["Addps", "Lgdt", "Outsw"])):
             self.write("src/generated.rs", start + REFUSED + outsw)
             r = subprocess.run([sys.executable, "-I", os.path.join(self.dir, "audit-panics.py"),
                                 os.path.join(self.dir, "src")], capture_output=True, text=True)
