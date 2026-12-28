@@ -317,6 +317,15 @@ impl Context {
             self.stack_top64 = target;
         }
         let _top64_guard = StackTop64Guard(&raw mut self.stack_top64, prev_top64);
+        struct CallbackRspGuard(*mut Option<(u64, u64)>, Option<(u64, u64)>);
+        impl Drop for CallbackRspGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let bounds = Some((target, self.stack_hi64(target)));
+        let prev_rsp = std::mem::replace(&mut self.callback_rsp, bounds);
+        let _rsp_guard = CallbackRspGuard(&raw mut self.callback_rsp, prev_rsp);
         struct AttentionRspReset(*mut Option<(u64, u64)>, bool);
         impl Drop for AttentionRspReset {
             fn drop(&mut self) {
@@ -382,7 +391,8 @@ impl Context {
         }
     }
 
-    /// Upper bound (`StackBase` / `stack_top64`) of the 64-bit stack containing `target_rsp`.
+    /// Upper bound (`StackBase` / `stack_top64`) of the 64-bit stack containing `target_rsp`, or
+    /// `target_rsp` itself on a stack the program made without telling the TEB.
     #[cfg(feature = "x64")]
     fn stack_hi64(&self, target_rsp: u64) -> u64 {
         let teb = self.cpu64.regs.gs_base;
@@ -396,8 +406,11 @@ impl Context {
             {
                 let base = self.memory.read::<u64>(teb32 + 0x08);
                 let limit = self.memory.read::<u64>(teb32 + 0x10);
-                if limit < base && target_rsp >= limit && target_rsp <= base {
-                    return base;
+                if limit < base {
+                    // Outside them the program runs on a stack of its own, whose end isn't known:
+                    // no address is on it for certain.
+                    let ours = target_rsp >= limit && target_rsp <= base;
+                    return if ours { base } else { target_rsp };
                 }
             }
         }
@@ -406,6 +419,22 @@ impl Context {
         } else {
             target_rsp
         }
+    }
+
+    /// Whether 64-bit code has left the callback it was called for without returning from it (a
+    /// longjmp): its stack pointer is above that callback's frame, on the same stack. Only asked
+    /// where the program calls or returns from a function of ours, so a jump made without one
+    /// (`__builtin_longjmp`) is seen at the next call from a frame above the callback's.
+    /// False where nothing would catch the jump, and the program goes on inside `call_x64`: on
+    /// wasm, and in translated 64-bit code, which has no `builtin_caught64` yet.
+    #[cfg(feature = "x64")]
+    #[inline]
+    pub fn left_callback64(&self) -> bool {
+        let rsp = self.cpu64.regs.rsp;
+        self.callback_unwind_depth > 0
+            && self
+                .callback_rsp
+                .is_some_and(|(target, stack_hi)| rsp > target && rsp <= stack_hi)
     }
 
     /// True when a control transfer (`pc` with current `esp`/`rsp`) inside an in-place attention
@@ -629,6 +658,11 @@ impl Context {
             self.unwinding = true;
             return Cont(Context::return_from_x86, ret);
         }
+        // In a timer's callback too: a jump out of that one was escaped_attention's.
+        #[cfg(all(feature = "x64", not(target_family = "wasm")))]
+        if self.left_callback64() {
+            self.leave_callback64(ret);
+        }
         // A nested CRT call can temporarily change RC for another callee.
         // Observe it only after the outer guest dispatch has returned.
         if depth == 0 && !self.unwinding {
@@ -638,6 +672,24 @@ impl Context {
             interrupt::request();
         }
         self.indirect32(ret)
+    }
+
+    /// 64-bit code left its callback by a longjmp and goes on at `to`: the functions of ours
+    /// between that callback and the one the program called there return too, as cpu_loop_inner
+    /// does it for 32-bit code.
+    #[cfg(all(feature = "x64", not(target_family = "wasm")))]
+    #[cold]
+    #[inline(never)]
+    fn leave_callback64(&mut self, to: u32) -> ! {
+        let (target, stack_hi) = self.callback_rsp.unwrap_or_default();
+        std::panic::resume_unwind(Box::new(CallbackJump {
+            target: to,
+            target_esp: target as u32,
+            check_sp: self.cpu64.regs.rsp as u32,
+            stack_hi: stack_hi as u32,
+            depth: self.callback_unwind_depth,
+            caught: false,
+        }))
     }
 
     /// The ContFn for real-mode IR functions (`Module::DOS` under `TC_IR`): serve any pending
@@ -1040,6 +1092,41 @@ mod tests_escaped_attention {
         ctx.call_builtin64(0x40_0500, builtin);
         assert_eq!(ctx.cpu64.regs.rsp, 0x5000);
         assert_eq!(ctx.cpu.regs.esp, 0x5800);
+    }
+
+    /// The bounds of the 64-bit stack a callback runs on: a longjmp up the thread's stack leaves
+    /// the callback, a switch from a stack the program made itself to the thread's doesn't.
+    #[cfg(feature = "x64")]
+    #[test]
+    fn left_callback64_is_a_jump_on_the_same_stack() {
+        const TEB64: u32 = 0x1000;
+        static LEFT: AtomicU32 = AtomicU32::new(0);
+        fn cb(ctx: &mut Context) -> Cont {
+            let rsp = ctx.cpu64.regs.rsp;
+            assert!(!ctx.left_callback64(), "at the callback's entry");
+            ctx.cpu64.regs.rsp = 0x5f00; // the thread's stack, above both callbacks
+            LEFT.store(u32::from(ctx.left_callback64()), Ordering::Relaxed);
+            ctx.callback_unwind_depth = 0;
+            assert!(!ctx.left_callback64(), "nothing would catch it");
+            ctx.callback_unwind_depth = 1;
+            let ret = ctx.memory.read::<u64>(rsp as u32) as u32;
+            ctx.cpu64.regs.rsp = rsp + 8;
+            assert!(!ctx.left_callback64(), "at the return");
+            Cont(Context::return_from_x86, ret)
+        }
+        let mut ctx = test_context();
+        ctx.cpu.long_mode = true;
+        ctx.callback_unwind_depth = 1;
+        ctx.cpu64.regs.gs_base = u64::from(TEB64);
+        ctx.memory.write::<u64>(TEB64 + 0x08, 0x6000); // StackBase
+        ctx.memory.write::<u64>(TEB64 + 0x10, 0x4000); // StackLimit
+        ctx.stack_top64 = 0x5fe0; // the thread's entry
+        for (rsp, left) in [(0x3000, 0), (0x5000, 1)] {
+            ctx.cpu64.regs.rsp = rsp;
+            ctx.call_x64(Cont(cb, 0x40_1000), &[]);
+            assert_eq!(LEFT.load(Ordering::Relaxed), left, "from {rsp:#x}");
+            assert_eq!(ctx.callback_rsp, None);
+        }
     }
 
     /// H59: 64-bit callbacks (`call_x64`) inside `serve_attention_with` detect `longjmp` escapes

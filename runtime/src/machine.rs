@@ -532,6 +532,10 @@ pub struct Context {
     /// Outermost guest stack pointer (`rsp`) of the current 64-bit guest execution.
     #[cfg(feature = "x64")]
     pub stack_top64: u64,
+    /// `(target_rsp, stack_hi)` of the innermost 64-bit callback (`call_x64`): where its `ret`
+    /// leaves rsp, and the upper end of the stack it was called on.
+    #[cfg(feature = "x64")]
+    pub callback_rsp: Option<(u64, u64)>,
     /// `(target_rsp, stack_hi)` of the active 64-bit attention callback's trampoline (`call_x64`).
     #[cfg(feature = "x64")]
     pub attention_rsp: Option<(u64, u64)>,
@@ -1246,6 +1250,8 @@ impl Context {
             attention_esp: None,
             #[cfg(feature = "x64")]
             stack_top64: 0,
+            #[cfg(feature = "x64")]
+            callback_rsp: None,
             #[cfg(feature = "x64")]
             attention_rsp: None,
             _cpu_align: [],

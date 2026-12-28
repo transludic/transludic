@@ -164,7 +164,7 @@ pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
         }
         note(ctx, call);
     }
-    ctx.dispatch(at)
+    ctx.builtin_caught64(at)
 }
 
 /// Stop at a call that can't give the right answer here.
