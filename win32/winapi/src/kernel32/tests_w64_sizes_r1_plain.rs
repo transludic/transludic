@@ -106,7 +106,10 @@ fn freeing() {
             ctx.memory.write::<u64>(OUT, u64::from(p));
             ctx.memory.write::<u64>(OUT + 8, 0x10_0000);
             let f = crate::ntdll::NtFreeVirtualMemory;
-            (f(ctx, THIS_PROCESS, OUT, OUT + 8, kind), 0)
+            (
+                f(ctx, HANDLE::from_raw(THIS_PROCESS), OUT, OUT + 8, kind),
+                0,
+            )
         };
         let (decommit_long, release_long) = (nt(DECOMMIT), nt(RELEASE));
         check(&[
