@@ -4,9 +4,11 @@
 
 use runtime::Context;
 
+#[cfg(feature = "x64")]
+use crate::test_util::call_win64;
 use crate::{
     FromABIParam, Ptr,
-    test_util::{call_win64, context_of, in_own_process},
+    test_util::{context_of, in_own_process},
     user32::*,
 };
 
@@ -14,8 +16,10 @@ const CLASS: u32 = 0x1_0000;
 const MSG_AT: u32 = 0x1_0400;
 const HINSTANCE: u32 = 0x40_0000;
 const WM_USER: u32 = 0x0400;
+#[cfg(feature = "x64")]
 const WM_TIMER: u32 = 0x0113;
 const WS_POPUP: u32 = 0x8000_0000;
+#[cfg(feature = "x64")]
 const LAYOUT: &str = include_str!("testdata/user32_64_layout.w64.wine.txt");
 
 fn setup() -> (Context, HWND) {
@@ -45,6 +49,7 @@ fn setup() -> (Context, HWND) {
 }
 
 /// The recorded offset of a MSG field.
+#[cfg(feature = "x64")]
 fn offset(field: &str) -> u32 {
     let head = format!("  MSG.{field} at ");
     LAYOUT

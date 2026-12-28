@@ -275,9 +275,10 @@ fn modal_loop(
     if let Some(r) = super::dialog::ended(dlg) {
         return r as i32;
     }
+    let msg_size = super::layout::msg_size(ctx);
     let msg_at = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, super::layout::msg_size(ctx));
+        .alloc(&mut ctx.memory, msg_size);
     if msg_at == 0 {
         return -1;
     }
