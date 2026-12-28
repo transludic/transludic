@@ -2,9 +2,9 @@
 path = "win32/winapi_misc/src/powrprof.rs"
 class = "wine-data"
 scope = "partial"
-functions = ["CANNED_MHZ", "power_capabilities", "levels"]
+functions = ["power_capabilities", "levels"]
 licence = "LGPL-2.1-or-later"
-upstream = ["dlls/ntdll/unix/system.c NtPowerInformation ProcessorInformation (line 4704, cannedMHz; case at 4702)", "dlls/ntdll/unix/system.c NtPowerInformation SystemPowerCapabilities (lines 4645-4683)", "dlls/ntdll/unix/system.c NtPowerInformation (lines 4645-4760)"]
+upstream = ["dlls/ntdll/unix/system.c NtPowerInformation SystemPowerCapabilities (lines 4645-4683)", "dlls/ntdll/unix/system.c NtPowerInformation (lines 4645-4760)"]
 introduced_by = ["88d72676"]
 found_by = "review"
 status = "tainted"

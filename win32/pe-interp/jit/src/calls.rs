@@ -32,6 +32,17 @@ const ORDER: [usize; 8] = [0, 1, 2, 3, ESP, 7, 4, EDI];
 /// reads as a kind.
 const PACKED: u32 = 0x8000_0000;
 
+/// Argument types of a register-form body with state/mem/pc trailing (x86-64, wasm32).
+const REG_PARAMS_TRAILING: &[&str] = &[
+    "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "ptr", "ptr", "i32",
+];
+
+/// Argument types of a register-form body with state/mem/pc and 6 unused i64s leading (ARM64).
+const REG_PARAMS_LEADING6: &[&str] = &[
+    "ptr", "ptr", "i32", "i64", "i64", "i64", "i64", "i64", "i64", "i32", "i32", "i32", "i32",
+    "i32", "i32", "i32", "i32",
+];
+
 /// How a body is called and returns on one target.
 #[derive(Debug, PartialEq)]
 pub struct Row {
@@ -90,6 +101,14 @@ pub const X86_64: Row = Row {
 pub const X86_64_CHECKED: Row = Row {
     depth_checked: true,
     resumes_at_returns: true,
+    ..X86_64
+};
+
+/// x86-64 register form with shared-mid dispatch (`mid_apart: false`, matching `WASM32`'s
+/// `@tr_`/`internal @tm_` layout) so tests can execute wasm-style shared/split bodies natively.
+#[cfg(test)]
+pub const X86_64_SHARED: Row = Row {
+    mid_apart: false,
     ..X86_64
 };
 
@@ -187,6 +206,15 @@ impl Row {
         self.packed
     }
 
+    /// The LLVM parameter types of a body call or definition for this row.
+    pub fn param_types(&self) -> &'static [&'static str] {
+        match self.leading {
+            None => REG_PARAMS_TRAILING,
+            Some(6) => REG_PARAMS_LEADING6,
+            Some(n) => panic!("unsupported leading parameter count {n}"),
+        }
+    }
+
     /// Whether this target uses the shared `@tcir_enter` / `@tr_via` / `@tr_via_iat` entry model
     /// (native x86-64 and ARM64 register-form bodies, omitting per-function `t_X` wrappers).
     pub fn native_shared_entry(&self) -> bool {
@@ -223,19 +251,30 @@ impl Row {
         (8, word, fp)
     }
 
-    fn list(&self, regs: [&str; 8], state: [String; 3], unused: &str) -> String {
-        let regs = ORDER.map(|k| format!("i32{}", regs[k])).into_iter();
+    fn list(&self, regs: [&str; 8], state: [&str; 3], unused: &str) -> String {
+        let types = self.param_types();
+        let mut ops: Vec<String> = Vec::with_capacity(types.len());
         match self.leading {
             Some(n) => {
-                let unused = (0..n).map(|k| match unused {
-                    "%" => format!("i64 %unused{k}"),
-                    u => format!("i64{u}"),
-                });
-                state.into_iter().chain(unused).chain(regs).collect()
+                ops.extend(state.into_iter().map(str::to_string));
+                ops.extend((0..n).map(|k| match unused {
+                    "%" => format!(" %unused{k}"),
+                    u => u.to_string(),
+                }));
+                ops.extend(ORDER.map(|k| regs[k].to_string()));
             }
-            None => regs.chain(state).collect::<Vec<_>>(),
+            None => {
+                ops.extend(ORDER.map(|k| regs[k].to_string()));
+                ops.extend(state.into_iter().map(str::to_string));
+            }
         }
-        .join(", ")
+        assert_eq!(types.len(), ops.len());
+        types
+            .iter()
+            .zip(ops)
+            .map(|(ty, op)| format!("{ty}{op}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// `declare` of the body `name`.
@@ -249,7 +288,7 @@ impl Row {
             "declare {vis} {}{} @{name}({}){}\n",
             space(self.convention),
             self.result(),
-            self.list([""; 8], ["ptr".into(), "ptr".into(), "i32".into()], ""),
+            self.list([""; 8], ["", "", ""], ""),
             self.attribute,
         )
     }
@@ -277,13 +316,27 @@ impl Row {
         } else {
             ""
         };
+        // LLVM saves RBP around a call that clobbers it (`"no_callee_saved_registers"`) with
+        // `pushq %rbp` plus an 8-byte alignment pad. With `"probe-stack"="inline-asm"`, that
+        // padding is a pseudo-instruction expanded only in prologues, so around calls it emits
+        // nothing — leaving RSP 8 mod 16 before `callq` and corrupting DWARF CFA. Any frame
+        // pointer in an x86-64 register body (dynamic 32-byte realignment for AVX2 256-bit
+        // temporaries, or `-frame-pointer=all` / `-frame-pointer=non-leaf`) triggers this fault.
+        // All tc allocas are <= 16-byte aligned, so `"no-realign-stack"` + `"frame-pointer"="none"`
+        // keeps 16-byte RSP and valid CFI while spilling 256-bit YMM values with unaligned
+        // `vmovups`/`vmovdqu` and ignoring `-frame-pointer=*` on register bodies.
+        let no_realign = if self.arch == "x86_64" {
+            " \"no-realign-stack\" \"frame-pointer\"=\"none\""
+        } else {
+            ""
+        };
         format!(
-            "define {linkage}{}{} @{name}({}){}{probe}{more} {{\n",
+            "define {linkage}{}{} @{name}({}){}{probe}{no_realign}{more} {{\n",
             space(self.convention),
             self.result(),
             self.list(
                 regs.each_ref().map(|r| r.as_str()),
-                ["ptr %st".into(), "ptr %mem".into(), "i32 %pc_in".into()],
+                [" %st", " %mem", " %pc_in"],
                 "%",
             ),
             self.attribute,
@@ -293,13 +346,14 @@ impl Row {
     /// Call `callee` (`@name` or a pointer). `Jump` includes the return.
     pub fn call(&self, tag: &str, how: How, callee: &str, a: &Args) -> String {
         let regs = a.regs.map(|r| format!(" {r}"));
+        let state = [
+            format!(" {}", a.st),
+            format!(" {}", a.mem),
+            format!(" {}", a.pc),
+        ];
         let args = self.list(
             regs.each_ref().map(|r| r.as_str()),
-            [
-                format!("ptr {}", a.st),
-                format!("ptr {}", a.mem),
-                format!("i32 {}", a.pc),
-            ],
+            state.each_ref().map(|s| s.as_str()),
             " poison",
         );
         let marker = match how {

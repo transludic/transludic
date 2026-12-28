@@ -693,10 +693,16 @@ impl State {
         match &self.module {
             Module::DOS(m) => {
                 if m.is_com {
+                    // A .COM program starts with CS = SS = PSP and 0x0000 at SS:FFFE, so a
+                    // plain `ret` returns to PSP:0000 (where DOS puts `int 20h`). Route it to
+                    // `::dos::com_exit` (which calls `flat::exit(0)`, matching `int 20h`; H549),
+                    // using the absolute crate path because generated.rs has `use runtime::*`,
+                    // which brings `runtime::dos` into scope.
+                    let psp_zero = runtime::segofs(m.psp_segment, 0);
                     self.addr_info.insert(
-                        0,
+                        psp_zero,
                         AddrInfo {
-                            name: "dos::exit".into(),
+                            name: "::dos::com_exit".into(),
                             is_extern: true,
                         },
                     );
@@ -865,7 +871,10 @@ impl State {
         // Constant stores into code: (address, the bytes stored).
         let mut stored: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut instrs: Vec<(u32, u32)> = Vec::new();
-        for b in self.blocks.values() {
+        let mut block_addrs: Vec<u32> = self.blocks.keys().copied().collect();
+        block_addrs.sort_unstable();
+        for addr in block_addrs {
+            let b = &self.blocks[&addr];
             let BlockType::Instrs(is) = &b.ty else {
                 continue;
             };
@@ -1084,7 +1093,10 @@ impl State {
         // (linear target, size, writer's address)
         let mut targets: Vec<(u32, u32, IP)> = Vec::new();
         let mut info = iced_x86::InstructionInfoFactory::new();
-        for b in self.blocks.values() {
+        let mut block_addrs: Vec<u32> = self.blocks.keys().copied().collect();
+        block_addrs.sort_unstable();
+        for addr in block_addrs {
+            let b = &self.blocks[&addr];
             let BlockType::Instrs(is) = &b.ty else {
                 continue;
             };
@@ -1708,5 +1720,78 @@ mod tests {
             overlapped(&instrs, 0x106, 1),
             vec![(0x101, 0x108), (0x105, 0x10a)]
         );
+    }
+
+    /// `Module::check_mode` (H531): 16-bit real-mode modules refuse `--functions` and accept
+    /// real-mode IR (`functions = false`), while 32-bit Windows, flat DOS, and 64-bit Windows
+    /// accept both.
+    #[test]
+    fn module_check_mode_rules() {
+        use crate::{Block, BlockType, DOSModule, Instr, Module, State, WindowsModule};
+
+        let real = Module::DOS(DOSModule {
+            load_segment: 0x823,
+            stack_segment: 0x823,
+            stack_pointer: 0xfffe,
+            code_memory: 0x8230..0x8236,
+            ..Default::default()
+        });
+        let err = real
+            .check_mode(true)
+            .expect_err("real-mode DOS must refuse --functions");
+        assert!(err.to_string().contains("--functions"), "{err}");
+        real.check_mode(false).unwrap();
+
+        let win32 = Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        });
+        win32.check_mode(true).unwrap();
+        win32.check_mode(false).unwrap();
+
+        let flat_dos = Module::Windows(WindowsModule {
+            bits: 32,
+            flat_dos: true,
+            ..Default::default()
+        });
+        flat_dos.check_mode(true).unwrap();
+        flat_dos.check_mode(false).unwrap();
+
+        let win64 = Module::Windows(WindowsModule {
+            bits: 64,
+            ..Default::default()
+        });
+        win64.check_mode(true).unwrap();
+        win64.check_mode(false).unwrap();
+
+        // Also verify `State::generate` enforces `check_mode` for real-mode `--functions`.
+        let mut state = State {
+            module: real,
+            ..Default::default()
+        };
+        let code = [0xc3u8]; // ret
+        let instrs = iced_x86::Decoder::with_ip(16, &code, 0, iced_x86::DecoderOptions::NONE)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        state.blocks.insert(
+            0x8230,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("tc-check-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gen_err = state
+            .generate(false, true, false, dir.to_str().unwrap())
+            .expect_err("State::generate must refuse --functions on real-mode DOS");
+        assert!(gen_err.to_string().contains("--functions"), "{gen_err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

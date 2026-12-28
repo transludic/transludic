@@ -205,6 +205,337 @@ fn int31_000b_000c_descriptor() {
         call(&mut c, 0x000c);
         assert!(!cf(&c));
         assert_eq!(base(sel), 0x0020_0000);
+        // SEL_CODE reports a readable code descriptor (0xFA), and 0009h updates access rights.
+        c.cpu.regs.set_bx(SEL_CODE);
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.bytes[0x2005], 0xfa);
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.set_cx(u16::from_le_bytes([0xf0, 0xc0]));
+        call(&mut c, 0x0009);
+        assert!(!cf(&c));
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.bytes[0x2005], 0xf0);
+        assert_eq!(c.memory.bytes[0x2006], 0xcf);
+    });
+}
+
+/// VERR and VERW in flat DOS answer from the DOS host's descriptor table (Intel SDM vol. 2C
+/// VERR/VERW; H516): readable read-only data, writable data, readable/execute-only/conforming
+/// code, ring-0/system descriptors, and null/freed/unallocated selectors, for both register
+/// and memory operands, changing only ZF.
+#[test]
+fn verr_verw_dos_selectors() {
+    run(|| {
+        let mut c = ctx();
+        runtime::dos::set_hooks(runtime::dos::Hooks {
+            int: crate::flat::interrupt,
+            port_in: crate::flat::hw::port_in,
+            port_out: crate::flat::hw::port_out,
+            descriptor: crate::flat::dpmi::descriptor,
+        });
+        let alloc = |c: &mut Context| -> u16 {
+            c.cpu.regs.set_cx(1);
+            call(c, 0x0000);
+            assert!(!cf(c));
+            c.cpu.regs.get_ax()
+        };
+        let set_access = |c: &mut Context, sel: u16, access: u8| {
+            c.cpu.regs.set_bx(sel);
+            c.cpu.regs.set_cx(u16::from_le_bytes([access, 0xc0]));
+            call(c, 0x0009);
+            assert!(!cf(c));
+        };
+
+        let rw_data = alloc(&mut c);
+        let ro_data = alloc(&mut c);
+        set_access(&mut c, ro_data, 0xf0); // present, DPL 3, S=1, data, W=0
+        let xo_code = alloc(&mut c);
+        set_access(&mut c, xo_code, 0xf8); // present, DPL 3, S=1, code, R=0
+        let conf_code = alloc(&mut c);
+        set_access(&mut c, conf_code, 0x9e); // present, DPL 0, S=1, conforming readable code
+        let ring0_data = alloc(&mut c);
+        set_access(&mut c, ring0_data, 0x92); // present, DPL 0, S=1, writable data (CPL 3 > DPL 0)
+        let sys_desc = alloc(&mut c);
+        set_access(&mut c, sys_desc, 0xe9); // present, DPL 3, S=0 (system TSS)
+        // Alias of SEL_CODE is writable data (DPMI 000Ah); allocate before freeing `freed`
+        // so `freed` stays unallocated.
+        c.cpu.regs.set_bx(SEL_CODE);
+        call(&mut c, 0x000a);
+        assert!(!cf(&c));
+        let code_alias = c.cpu.regs.get_ax();
+        let freed = alloc(&mut c);
+        c.cpu.regs.set_bx(freed);
+        call(&mut c, 0x0001);
+        assert!(!cf(&c));
+
+        let cases = [
+            ("SEL_DATA (writable data)", SEL_DATA, true, true),
+            ("allocated writable data", rw_data, true, true),
+            ("code alias (writable data)", code_alias, true, true),
+            ("read-only data", ro_data, true, false),
+            ("SEL_CODE (readable code)", SEL_CODE, true, false),
+            ("execute-only code", xo_code, false, false),
+            ("conforming ring-0 readable code", conf_code, true, false),
+            ("non-conforming ring-0 data", ring0_data, false, false),
+            ("system descriptor (S=0)", sys_desc, false, false),
+            ("null selector 0", 0x0000, false, false),
+            ("null selector 3", 0x0003, false, false),
+            ("freed selector", freed, false, false),
+            ("unallocated selector", 0x1234, false, false),
+            ("past-table selector", 0xfffb, false, false),
+        ];
+
+        // 0x4000: verr dx; ret (0f 00 e2 c3), 0x4010: verw dx; ret (0f 00 ea c3),
+        // 0x4020: verr word ptr [esi]; ret (0f 00 26 c3),
+        // 0x4030: verw word ptr [esi]; ret (0f 00 2e c3).
+        let forms: [(u32, &[u8], bool); 4] = [
+            (0x4000, &[0x0f, 0x00, 0xe2, 0xc3], false),
+            (0x4010, &[0x0f, 0x00, 0xea, 0xc3], true),
+            (0x4020, &[0x0f, 0x00, 0x26, 0xc3], false),
+            (0x4030, &[0x0f, 0x00, 0x2e, 0xc3], true),
+        ];
+        for (pc, bytes, _) in forms {
+            c.memory.bytes[pc as usize..pc as usize + bytes.len()].copy_from_slice(bytes);
+        }
+
+        const OTHER_FLAGS: Flags = Flags::CF
+            .union(Flags::PF)
+            .union(Flags::SF)
+            .union(Flags::OF)
+            .union(Flags::DF);
+        let gprs = |c: &Context| {
+            let r = &c.cpu.regs;
+            [r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.esp, r.ebp]
+        };
+        for (what, sel, readable, writable) in cases {
+            for (pc, bytes, write) in forms {
+                let want_zf = if write { writable } else { readable };
+                for init_zf in [false, true] {
+                    let mut flags = OTHER_FLAGS;
+                    flags.set(Flags::ZF, init_zf);
+                    c.cpu.flags = flags;
+                    c.cpu.regs.eax = 0x1111_2222;
+                    c.cpu.regs.ecx = 0x3333_4444;
+                    c.cpu.regs.edx = 0x5a5a_0000 | sel as u32;
+                    c.cpu.regs.ebx = 0x7777_8888;
+                    c.cpu.regs.esi = 0x4100;
+                    c.cpu.regs.edi = 0x9999_aaaa;
+                    c.cpu.regs.esp = 0x5000;
+                    c.cpu.regs.ebp = 0xbbbb_cccc;
+                    c.memory.write::<u32>(0x4100, 0xa5a5_0000 | sel as u32);
+                    c.memory
+                        .write::<u32>(0x5000, runtime::RETURN_FROM_X86_ADDR32);
+                    let mut want_gprs = gprs(&c);
+                    want_gprs[6] = 0x5004; // ret popped the return address
+                    let next = runtime::interp_api::refused(&mut c, pc);
+                    assert_eq!(
+                        next,
+                        runtime::RETURN_FROM_X86_ADDR32,
+                        "{what} {bytes:02x?}: next pc"
+                    );
+                    assert_eq!(
+                        c.cpu.flags.contains(Flags::ZF),
+                        want_zf,
+                        "{what} {bytes:02x?} init_zf={init_zf}: ZF"
+                    );
+                    assert_eq!(
+                        c.cpu.flags & OTHER_FLAGS,
+                        OTHER_FLAGS,
+                        "{what} {bytes:02x?}: other flags changed"
+                    );
+                    assert_eq!(gprs(&c), want_gprs, "{what} {bytes:02x?}: regs changed");
+                }
+            }
+        }
+    });
+}
+
+/// DPMI descriptor consistency (H519): 0008h/0009h/000Bh/000Ch and `lsl` agree on limits and
+/// granularity; 000Ch rights round-trip and reset on free/re-alloc; TI (GDT vs LDT) distinguishes
+/// selectors; fixed selectors use ring 3 (matching CPL 3); `lar`/`lsl` enforce privilege and
+/// system-descriptor type lists.
+#[test]
+fn int31_0008_0009_000b_000c_limits_rights_ti_and_ring() {
+    use crate::flat::{SEL_BIOS_DATA, SEL_ENV, SEL_ISR_STACK, SEL_PSP};
+    run(|| {
+        let mut c = ctx();
+        runtime::dos::set_hooks(runtime::dos::Hooks {
+            int: crate::flat::interrupt,
+            port_in: crate::flat::hw::port_in,
+            port_out: crate::flat::hw::port_out,
+            descriptor: crate::flat::dpmi::descriptor,
+        });
+
+        // 1. Fixed LDT selectors are ring 3 (matching CPL 3 and allocated selectors).
+        for sel in [SEL_CODE, SEL_DATA, SEL_PSP, SEL_ENV, SEL_ISR_STACK] {
+            assert_eq!(sel & 7, 7, "fixed LDT selector {sel:#x} must be TI=1 RPL=3");
+        }
+        assert_eq!(SEL_BIOS_DATA, 0x40);
+
+        c.cpu.regs.set_cx(1);
+        call(&mut c, 0x0000);
+        assert!(!cf(&c));
+        let sel = c.cpu.regs.get_ax();
+        assert_eq!(sel & 7, 7);
+
+        // Building an access byte from `cs & 3` stores DPL 3 and passes verr/verw/lar/lsl.
+        let cs_dpl_access = (((SEL_CODE & 3) as u8) << 5) | 0x92;
+        assert_eq!(cs_dpl_access, 0xf2);
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.set_cx(u16::from_le_bytes([cs_dpl_access, 0xc0]));
+        call(&mut c, 0x0009);
+        assert!(!cf(&c));
+        assert!(runtime::dos::verify_selector(sel, false));
+        assert!(runtime::dos::verify_selector(sel, true));
+        assert!(runtime::dos::accessible_descriptor(sel, false).is_some());
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_some());
+
+        // 2. Limit consistency: 0009h CX=40F2h (G=0) -> 0008h FFFF:FFFF restores G=1 (4 GB)
+        //    in both 000Bh and lsl.
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.set_cx(0x40f2);
+        call(&mut c, 0x0009);
+        assert!(!cf(&c));
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read::<u16>(0x2000), 0xffff);
+        assert_eq!(c.memory.bytes[0x2006], 0x4f);
+        assert_eq!(
+            runtime::dos::descriptor(sel).map(|d| d.limit),
+            Some(0x000f_ffff)
+        );
+        c.cpu.regs.set_cx(0xffff);
+        c.cpu.regs.set_dx(0xffff);
+        call(&mut c, 0x0008);
+        assert!(!cf(&c));
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read::<u16>(0x2000), 0xffff);
+        assert_eq!(c.memory.bytes[0x2006], 0xcf);
+        assert_eq!(
+            runtime::dos::descriptor(sel).map(|d| d.limit),
+            Some(0xffff_ffff)
+        );
+        // Byte-granularity limit (64 KB) clears G.
+        c.cpu.regs.set_cx(0x0000);
+        c.cpu.regs.set_dx(0xffff);
+        call(&mut c, 0x0008);
+        assert!(!cf(&c));
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read::<u16>(0x2000), 0xffff);
+        assert_eq!(c.memory.bytes[0x2006], 0x40);
+        assert_eq!(
+            runtime::dos::descriptor(sel).map(|d| d.limit),
+            Some(0x0000_ffff)
+        );
+
+        // 3. Rights and limit set by 000Ch round-trip through 000Bh, verr/verw, and lsl.
+        let raw_desc = [0x34, 0x12, 0x78, 0x56, 0x34, 0xf0, 0xc5, 0x12];
+        c.memory.write::<[u8; 8]>(0x2000, raw_desc);
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x000c);
+        assert!(!cf(&c));
+        c.memory.write::<[u8; 8]>(0x2000, [0; 8]);
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(&c.memory.bytes[0x2000..0x2008], &raw_desc);
+        assert_eq!(
+            runtime::dos::descriptor(sel),
+            Some(runtime::dos::Descriptor {
+                limit: 0x5123_4fff,
+                rights: 0x00c0_f000,
+            })
+        );
+        assert!(runtime::dos::verify_selector(sel, false));
+        assert!(!runtime::dos::verify_selector(sel, true));
+
+        // 4. TI (GDT vs LDT) bit is checked: GDT counterpart of LDT `sel` does not match,
+        //    and LDT counterpart of GDT `SEL_BIOS_DATA` does not match.
+        let gdt_twin = sel & !4;
+        assert!(runtime::dos::descriptor(gdt_twin).is_none());
+        assert!(!runtime::dos::verify_selector(gdt_twin, false));
+        assert!(runtime::dos::accessible_descriptor(gdt_twin, false).is_none());
+        c.cpu.regs.set_bx(gdt_twin);
+        call(&mut c, 0x0001);
+        assert!(cf(&c), "freeing GDT twin of LDT selector must fail");
+        assert!(runtime::dos::descriptor(sel & !3).is_some()); // same LDT slot, RPL 0
+        assert!(runtime::dos::descriptor(SEL_BIOS_DATA).is_some());
+        assert!(runtime::dos::descriptor(SEL_BIOS_DATA | 7).is_none());
+
+        // 5. LAR and LSL enforce privilege and system-descriptor types (Intel SDM Tables 3-54/3-56).
+        let set_access = |c: &mut Context, access: u8| {
+            c.cpu.regs.set_bx(sel);
+            c.cpu.regs.set_cx(u16::from_le_bytes([access, 0xc0]));
+            call(c, 0x0009);
+            assert!(!cf(c));
+        };
+        // 0009h CL=92h (DPL 0 non-conforming data): verr, verw, lar, lsl all fail.
+        set_access(&mut c, 0x92);
+        assert!(!runtime::dos::verify_selector(sel, false));
+        assert!(!runtime::dos::verify_selector(sel, true));
+        assert!(runtime::dos::accessible_descriptor(sel, false).is_none());
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_none());
+        // 32-bit call gate (S=0, DPL 3, type 12 = 0xEC): lar succeeds, lsl/verr/verw fail.
+        set_access(&mut c, 0xec);
+        assert!(!runtime::dos::verify_selector(sel, false));
+        assert!(!runtime::dos::verify_selector(sel, true));
+        assert_eq!(
+            runtime::dos::accessible_descriptor(sel, false).map(|d| d.rights),
+            Some(0x00c0_ec00)
+        );
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_none());
+        // Available 32-bit TSS (S=0, DPL 3, type 9 = 0xE9): lar and lsl succeed, verr/verw fail.
+        set_access(&mut c, 0xe9);
+        assert!(!runtime::dos::verify_selector(sel, false));
+        assert!(!runtime::dos::verify_selector(sel, true));
+        assert!(runtime::dos::accessible_descriptor(sel, false).is_some());
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_some());
+        // 32-bit interrupt gate (S=0, DPL 3, type 14 = 0xEE): all four fail.
+        set_access(&mut c, 0xee);
+        assert!(runtime::dos::accessible_descriptor(sel, false).is_none());
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_none());
+        // Conforming ring-0 readable code (0x9E): verr, lar, lsl succeed; verw fails.
+        set_access(&mut c, 0x9e);
+        assert!(runtime::dos::verify_selector(sel, false));
+        assert!(!runtime::dos::verify_selector(sel, true));
+        assert!(runtime::dos::accessible_descriptor(sel, false).is_some());
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_some());
+        // Conforming ring-0 execute-only code (0x9C): lar, lsl succeed; verr, verw fail.
+        set_access(&mut c, 0x9c);
+        assert!(!runtime::dos::verify_selector(sel, false));
+        assert!(!runtime::dos::verify_selector(sel, true));
+        assert!(runtime::dos::accessible_descriptor(sel, false).is_some());
+        assert!(runtime::dos::accessible_descriptor(sel, true).is_some());
+
+        // 6. Freeing and re-allocating resets rights and limit to default 4 GB writable data.
+        c.cpu.regs.set_bx(sel);
+        call(&mut c, 0x0001);
+        assert!(!cf(&c));
+        assert!(runtime::dos::descriptor(sel).is_none());
+        c.cpu.regs.set_cx(1);
+        call(&mut c, 0x0000);
+        assert!(!cf(&c));
+        let reused = c.cpu.regs.get_ax();
+        assert_eq!(reused, sel);
+        c.cpu.regs.set_bx(reused);
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read::<u16>(0x2000), 0xffff);
+        assert_eq!(c.memory.bytes[0x2005], 0xf2);
+        assert_eq!(c.memory.bytes[0x2006], 0xcf);
+        assert_eq!(
+            runtime::dos::descriptor(reused),
+            Some(runtime::dos::Descriptor {
+                limit: 0xffff_ffff,
+                rights: 0x00c0_f200,
+            })
+        );
     });
 }
 

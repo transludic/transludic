@@ -140,8 +140,9 @@ struct Args {
     /// against runtime's vga_planar feature (also TC_VGA_PLANAR=1)
     #[argh(switch)]
     vga_planar: bool,
-    /// turn any IR-refused function into a translation error instead of falling back to the
-    /// interpreter (also TC_IR_STRICT=1)
+    /// 32-bit modules: turn any IR-refused function into a translation error instead of falling
+    /// back to the interpreter (also TC_IR_STRICT=1); 16-bit real-mode and 64-bit modules always
+    /// fail translation on any refused function
     #[argh(switch)]
     strict_ir: bool,
     /// with --layout: write a report of the program's unimplemented and stub imports and

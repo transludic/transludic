@@ -450,6 +450,56 @@ fn a_gap_in_the_rules_stops_the_build() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The same for an address that only a pushed return names (`push T; ret`): no call or jump of
+/// B's leads there, so what the module says it hands out is all the build has. The portable
+/// form is checked against a list that has T, so it is the register form's word that counts.
+#[test]
+fn a_pushed_return_to_a_block_the_lists_leave_out_stops_the_build() {
+    let dir = std::env::temp_dir().join(format!("tc-kept-push-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A's return address, which is an entry, and its loop head, which isn't.
+    for (to, fails) in [(0x40100au32, false), (0x401005, true)] {
+        let mut state = program(true);
+        let (part, kept) = kept_of(&state, None);
+        assert_eq!(kept.keeps(to), !fails);
+        state.taken.push(to);
+        state.taken.sort();
+        let (_, wider) = kept_of(&state, None);
+        assert!(wider.keeps(to));
+        let b = part.funcs.iter().find(|f| f.entry == B).unwrap();
+        let mut code = vec![0x68];
+        code.extend(to.to_le_bytes());
+        code.push(0xc3);
+        let mut decoder = iced_x86::Decoder::with_ip(32, &code, B as u64, 0);
+        let instrs = decoder
+            .iter()
+            .map(|iced| crate::Instr {
+                ip: IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        let ty = crate::BlockType::Instrs(instrs);
+        state.blocks.insert(B, crate::Block { name: None, ty });
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        cg.kept = Some(kept);
+        cg.wasm_kept = Some(wider);
+        let r = cg.try_ir(b, &part, &state.blocks);
+        let ir = super::tcir::Ir {
+            regions: vec![r.unwrap_or_else(|e| panic!("not lowered: {e:?}"))],
+            ..Default::default()
+        };
+        match cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None) {
+            Ok(()) => assert!(!fails, "{to:x}"),
+            Err(e) => assert!(
+                fails && format!("{e}").contains("0x401005 is handed to function 0x401000"),
+                "{to:x}: {e}"
+            ),
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Code in a data section that lies between two code sections (Module::in_data_section).
 /// What a direct call leads to there is a function like any other: lowered, called by its
 /// address, and entered at its start and where a stored word names a block of it, so none of

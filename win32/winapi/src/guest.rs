@@ -4,7 +4,7 @@
 //! the memory. (On Windows such a range is an access violation inside the function, which
 //! programs don't rely on; Wine's functions mostly check the pointers they're handed.)
 
-use runtime::Memory;
+use runtime::{Context, Memory};
 
 pub const ERROR_NOACCESS: u32 = 998;
 
@@ -201,6 +201,54 @@ fn range(addr: u32, len: usize) -> Option<usize> {
     }
     addr.checked_add(len32.saturating_sub(1))?;
     Some(runtime::fold(addr) as usize)
+}
+
+/// sizeof(void *) in the running program: 4, or 8 in a 64-bit one.
+#[inline]
+pub fn ptr_size(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode() { 8 } else { 4 }
+}
+
+/// The pointer-sized value (a pointer, SIZE_T, handle) at a program's pointer `at`; None if it
+/// isn't all guest memory, or is in the null page. A 32-bit program's is extended with zeros.
+pub fn read_ptr(ctx: &Context, at: u32) -> Option<u64> {
+    user_bytes(&ctx.memory, at, ptr_size(ctx) as usize)?;
+    Some(if ctx.cpu.long_mode() {
+        ctx.memory.read::<u64>(at)
+    } else {
+        u64::from(ctx.memory.read::<u32>(at))
+    })
+}
+
+/// Write a pointer-sized value at a program's pointer `at` (a 32-bit program gets the low
+/// half); false (nothing written) if it isn't all guest memory, or is in the null page.
+pub fn write_ptr(ctx: &mut Context, at: u32, value: u64) -> bool {
+    if user_bytes(&ctx.memory, at, ptr_size(ctx) as usize).is_none() {
+        return false;
+    }
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(at, value);
+    } else {
+        ctx.memory.write::<u32>(at, value as u32);
+    }
+    true
+}
+
+/// A handle as a 64-bit program has it. Windows defines INVALID_HANDLE_VALUE and the
+/// pseudo-handles as small negative numbers and the predefined registry keys as
+/// (HKEY)(ULONG_PTR)(LONG)0x80000000 and up (winreg.h): their upper half is all ones. Every
+/// other handle is extended with zeros.
+pub fn handle64(handle: u32) -> u64 {
+    if handle >= 0xffff_f000 || (0x8000_0000..=0x8000_0060).contains(&handle) {
+        handle as i32 as i64 as u64
+    } else {
+        u64::from(handle)
+    }
+}
+
+/// `write_ptr` of a handle (`handle64`).
+pub fn write_handle(ctx: &mut Context, at: u32, handle: u32) -> bool {
+    write_ptr(ctx, at, handle64(handle))
 }
 
 #[cfg(test)]
