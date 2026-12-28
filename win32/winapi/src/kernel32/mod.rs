@@ -334,6 +334,8 @@ mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_initonce_word;
+#[cfg(test)]
 mod tests_k32byhandle;
 #[cfg(test)]
 mod tests_k32byhandle2;

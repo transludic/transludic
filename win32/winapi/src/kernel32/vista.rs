@@ -292,7 +292,21 @@ pub(crate) fn rtl_run_once_begin(
                 } else {
                     1
                 };
-                if once_cas(ctx, once, 0, target) {
+                // The word can be neither 0 nor a state (never initialised: 0x1000, say). Wine
+                // doesn't return from this call then (kernel32/testdata/once_and_fds, rows
+                // "begin, flags 0/2, word 0x1000: no return within 3 s") and Microsoft only asks
+                // for an initialised structure: here the initialisation begins as for 0.
+                if once_cas(ctx, once, val, target) {
+                    if val != 0 {
+                        crate::faked::hit_dyn(
+                            "differs",
+                            "ntdll",
+                            &format!(
+                                "RtlRunOnceBeginInitialize: uninitialised word {val:#x} taken \
+                                 as 0 (Wine doesn't return)"
+                            ),
+                        );
+                    }
                     return STATUS_PENDING;
                 }
             }
