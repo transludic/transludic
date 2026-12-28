@@ -274,6 +274,7 @@ pub fn CreateDIBitmap(
 
 /// A DIB the application draws into directly: its pixels live in guest memory and are
 /// returned through ppvBits.
+// Wine: include/wingdi.h declares it; only the internal allocation call changed here.
 #[win32_derive::dllexport(nolock)]
 pub fn CreateDIBSection(
     ctx: &mut Context,
