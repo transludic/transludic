@@ -251,6 +251,21 @@ impl kernel32::State {
             self.list_exe(ctx);
         }
         super::session::seed_peb(&mut ctx.memory, peb_addr);
+        #[cfg(feature = "x64")]
+        if ctx.cpu.long_mode() {
+            self.peb64 = super::peb64::create(
+                ctx,
+                &super::peb64::Process {
+                    image_base: self.image_base,
+                    heap: self.process_heap.addr,
+                    command_line: self.command_line.command_line_16,
+                    command_line_len: chars.saturating_mul(2) as u16,
+                    environment: self.environ.get(),
+                    path: crate::program::find_by_base(self.image_base)
+                        .map_or(String::new(), |m| m.path.to_string()),
+                },
+            );
+        }
         self.init_thread(ctx, peb_addr);
         // A child process answers its parent's requests from here on (xproc.rs).
         super::xproc::serve_parent(ctx);
