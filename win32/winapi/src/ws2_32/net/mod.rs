@@ -3,6 +3,7 @@
 pub mod addr;
 pub mod calls;
 pub mod errors;
+pub mod names;
 pub mod options;
 pub mod select;
 pub mod sock;

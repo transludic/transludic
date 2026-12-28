@@ -138,6 +138,72 @@ pub struct Ready {
     pub hup: bool,
 }
 
+/// One IPv4 address of an interface, `flags` in Windows' IFF_ bits.
+pub struct HostInterface {
+    pub flags: u32,
+    pub addr: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+/// The machine's IPv4 interface addresses; none if the system won't say.
+pub fn interfaces() -> Vec<HostInterface> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `head` is written on success and freed below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Vec::new();
+    }
+    let v4 = |p: *const libc::sockaddr| {
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: every sockaddr of the list begins with its family.
+        let family = unsafe { std::ptr::addr_of!((*p).sa_family).read_unaligned() };
+        if i32::from(family) != libc::AF_INET {
+            return None;
+        }
+        // SAFETY: an AF_INET sockaddr is a sockaddr_in.
+        let a = unsafe { p.cast::<libc::sockaddr_in>().read_unaligned() };
+        Some(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()))
+    };
+    let mut list = Vec::new();
+    let mut at = head;
+    // SAFETY: the list's entries live until freeifaddrs.
+    while let Some(entry) = unsafe { at.as_ref() } {
+        if let Some(addr) = v4(entry.ifa_addr) {
+            let has = |bit: c_int| entry.ifa_flags & bit as u32 != 0;
+            let mut flags = 0;
+            for (host, windows) in [
+                (libc::IFF_UP, 1),
+                (libc::IFF_BROADCAST, 2),
+                (libc::IFF_LOOPBACK, 4),
+                (libc::IFF_POINTOPOINT, 8),
+                (libc::IFF_MULTICAST, 0x10),
+            ] {
+                if has(host) {
+                    flags |= windows;
+                }
+            }
+            let mask = v4(entry.ifa_netmask).unwrap_or(Ipv4Addr::BROADCAST);
+            list.push(HostInterface { flags, addr, mask });
+        }
+        at = entry.ifa_next;
+    }
+    // SAFETY: getifaddrs made this list, and no reference into it is left.
+    unsafe { libc::freeifaddrs(head) };
+    list
+}
+
+/// The system's host name.
+pub fn host_name() -> Option<Vec<u8>> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` has room for the length given.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    buf.get(..n).filter(|b| !b.is_empty()).map(<[u8]>::to_vec)
+}
+
 /// A host socket; the descriptor is closed when this is dropped, and only then, so whoever
 /// polls it holds it (through an Arc) and its number can't be given out again meanwhile.
 pub struct HostSocket {

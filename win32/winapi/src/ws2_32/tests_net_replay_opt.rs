@@ -436,6 +436,57 @@ fn wsa_row(
     p.push(format!("{name}: ret {r} err {e} bytes {n:08x}"));
 }
 
+/// Room for the interface list.
+const LIST: u32 = 0x15000;
+
+fn interface_rows(p: &mut Probe, s: u32) {
+    const SIO_GET_INTERFACE_LIST: u32 = 0x4004_747f;
+    for size in [0, 1, 75, 76, 2048] {
+        let name = format!("SIO_GET_INTERFACE_LIST out {size}");
+        wsa_row(
+            p,
+            &name,
+            s,
+            SIO_GET_INTERFACE_LIST,
+            (0, 0),
+            (LIST, size),
+            true,
+        );
+    }
+    put(p, COUNT, 0);
+    fill(&mut p.ctx, LIST, 2048, 0xcc);
+    let (r, _) =
+        p.call(|c| ws2_32::WSAIoctl(c, s, SIO_GET_INTERFACE_LIST, 0, 0, LIST, 2048, COUNT, 0, 0));
+    let n = word(p, COUNT);
+    p.push(format!(
+        "interface list: ret {r} entries {} rest {}",
+        n / 76,
+        n % 76
+    ));
+    for k in 0..(n / 76).min(8) {
+        let info = rd(&p.ctx, LIST + 76 * k, 76);
+        // The address's first byte.
+        if info.get(8) == Some(&127) {
+            p.push(format!(
+                "loopback flags {:08x} address {} broadcast {} netmask {}",
+                word(p, LIST + 76 * k),
+                hex(&info[4..28]),
+                hex(&info[28..52]),
+                hex(&info[52..76])
+            ));
+        }
+    }
+    wsa_row(
+        p,
+        "SIO_GET_INTERFACE_LIST NULL count",
+        s,
+        SIO_GET_INTERFACE_LIST,
+        (0, 0),
+        (LIST, 2048),
+        false,
+    );
+}
+
 fn wsa_ioctls(p: &mut Probe) {
     let s = p.udp();
     let t = p.tcp();
@@ -444,6 +495,7 @@ fn wsa_ioctls(p: &mut Probe) {
         put(p, INPUT + 4 * i as u32, v);
     }
     let none = (0, 0);
+    interface_rows(p, s);
     wsa_row(
         p,
         "SIO_KEEPALIVE_VALS in 8",
@@ -653,12 +705,6 @@ fn replay(long: bool, recording: &str) {
     p.row("setsockopt len 100000", |c| {
         ws2_32::setsockopt(c, s, SOL, SO_KEEPALIVE, INPUT, 100_000)
     });
-    // The interface list: with the host's own name, the next step.
-    let skip = [
-        "SIO_GET_INTERFACE_LIST",
-        "interface list:",
-        "loopback flags",
-    ];
     let differs = [
         // Microsoft: FIONREAD on a datagram socket is every queued datagram's bytes.
         (
@@ -704,7 +750,7 @@ fn replay(long: bool, recording: &str) {
              | get -1 err 10014 len 3 v 000000cccccccccc",
         ),
     ];
-    p.compare(recording, &skip, &differs);
+    p.compare(recording, &[], &differs);
 }
 
 #[test]

@@ -4,6 +4,7 @@
 
 use super::addr::{self, Reach, Use};
 use super::errors::*;
+use super::names;
 use super::sock::{self, Socket, State, Tcp, done, fail};
 use super::sys::{self, Want};
 use super::wait::{Waiting, Woke};
@@ -428,6 +429,7 @@ pub fn recvfrom(
     }
 }
 
+const SIO_GET_INTERFACE_LIST: u32 = 0x4004_747f;
 const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
 
 /// WSAIoctl's arguments after the socket.
@@ -480,6 +482,16 @@ fn do_wsa_ioctl(ctx: &mut Context, sock: &Arc<Socket>, args: &Ioctl) -> Result<(
         udp::SIO_UDP_CONNRESET => {
             udp::set_connreset(ctx, sock, args.input, args.input_len)?;
             put_u32(ctx, args.returned, 0)
+        }
+        SIO_GET_INTERFACE_LIST => {
+            put_u32(ctx, args.returned, 0)?;
+            let list = names::interface_list(reach());
+            let n = u32::try_from(list.len()).map_err(|_| WSAEFAULT)?;
+            if args.output_len < n || !crate::guest::write_user(&mut ctx.memory, args.output, &list)
+            {
+                return Err(WSAEFAULT);
+            }
+            put_u32(ctx, args.returned, n)
         }
         SIO_KEEPALIVE_VALS => {
             put_u32(ctx, args.returned, 0)?;

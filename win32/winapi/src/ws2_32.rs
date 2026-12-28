@@ -388,6 +388,10 @@ pub fn ntohs(_ctx: &mut Context, netshort: u32) -> u32 {
 // Wine: dlls/ws2_32/protocol.c gethostname
 #[win32_derive::dllexport]
 pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::names::gethostname(ctx, name, namelen);
+    }
     const HOST: &[u8] = b"localhost\0";
     if name == 0 || namelen < HOST.len() as i32 {
         return fail_with(WSAEFAULT);
@@ -407,6 +411,10 @@ pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
 // Wine: dlls/ws2_32/protocol.c gethostbyname (num_startup 0)
 #[win32_derive::dllexport]
 pub fn gethostbyname(_ctx: &mut Context, name: u32) -> u32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::names::gethostbyname(_ctx, name);
+    }
     crate::kernel32::set_last_error(WSANOTINITIALISED);
     0
 }
@@ -1182,6 +1190,8 @@ mod tests_net_close;
 mod tests_net_errors;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_mode;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_names;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_replay;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
