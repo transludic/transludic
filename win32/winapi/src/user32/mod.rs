@@ -23,6 +23,7 @@ mod cursor_file_tests;
 pub(crate) mod dce;
 mod default_item;
 mod draw_state;
+mod layered_update;
 mod lower_caret;
 #[cfg(test)]
 mod tests_dce;
@@ -36,6 +37,8 @@ mod tests_default_item;
 mod tests_draw_state;
 #[cfg(test)]
 mod tests_file_cursor_use;
+#[cfg(test)]
+mod tests_layered_update;
 #[cfg(test)]
 mod tests_lower_caret;
 pub use dce::*;
@@ -381,6 +384,7 @@ pub use dialog::*;
 pub use display::*;
 pub use draw_state::*;
 pub use extra::*;
+pub use layered_update::*;
 pub use lower_caret::*;
 // Explicit, so these names are exported in place of the glob-imported ones.
 mod section_copy;

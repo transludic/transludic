@@ -1,0 +1,179 @@
+// provenance: clean (the recorded rows of ticket 3625, probe doom30.c, and the API's documentation)
+//! UpdateLayeredWindow. Our windows have no transparency: the position, size and contents reach
+//! the window; a colour key or an alpha can't be shown and is logged.
+
+#![allow(non_snake_case)]
+
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
+use runtime::Context;
+
+use crate::gdi32::{self, HDC};
+use crate::user32::HWND;
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const ULW_COLORKEY: u32 = 1;
+const ULW_ALPHA: u32 = 2;
+const ULW_OPAQUE: u32 = 4;
+const AC_SRC_ALPHA: u8 = 1;
+const SWP_NOSIZE: u32 = 0x1;
+const SWP_NOMOVE: u32 = 0x2;
+const SWP_NOZORDER: u32 = 0x4;
+const SWP_NOACTIVATE: u32 = 0x10;
+const SRCCOPY: u32 = 0x00cc_0020;
+
+/// The windows SetLayeredWindowAttributes was called for: UpdateLayeredWindow refuses them
+/// until WS_EX_LAYERED has been cleared (we notice that only at an UpdateLayeredWindow call).
+static HAVE_ATTRIBUTES: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+pub(super) fn note_layered_attributes(hwnd: u32) {
+    HAVE_ATTRIBUTES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(hwnd);
+}
+
+fn fail(error: u32) -> bool {
+    crate::kernel32::set_last_error(error);
+    false
+}
+
+/// Two 32-bit numbers at `at` (a POINT or SIZE, the same for every program).
+fn pair(ctx: &Context, at: u32) -> Option<(i32, i32)> {
+    let b = crate::guest::user_bytes(&ctx.memory, at, 8)?;
+    let [a, b, c, d, e, f, g, h]: [u8; 8] = b.try_into().ok()?;
+    Some((
+        i32::from_le_bytes([a, b, c, d]),
+        i32::from_le_bytes([e, f, g, h]),
+    ))
+}
+
+/// Moves and sizes a WS_EX_LAYERED window and replaces its contents from `hdcSrc`. hdcDst only
+/// matters for palettes and is not used.
+///
+/// Wine: the recorded rows "UpdateLayeredWindow ...".
+#[win32_derive::dllexport(nolock)]
+pub fn UpdateLayeredWindow(
+    ctx: &mut Context,
+    hWnd: HWND,
+    _hdcDst: HDC,
+    pptDst: u32,
+    psize: u32,
+    hdcSrc: HDC,
+    pptSrc: u32,
+    _crKey: u32,
+    pblend: u32,
+    dwFlags: u32,
+) -> bool {
+    if !super::IsWindow(ctx, hWnd) || dwFlags & !(ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE) != 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let mut have = HAVE_ATTRIBUTES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let had = have.contains(&hWnd.to_raw());
+    drop(have);
+    if super::GetWindowLongA(ctx, hWnd, GWL_EXSTYLE) & WS_EX_LAYERED == 0 {
+        have = HAVE_ATTRIBUTES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        have.remove(&hWnd.to_raw());
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if had {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+
+    // Everything the program points at is read before anything changes.
+    let position = match pptDst {
+        0 => None,
+        at => match pair(ctx, at) {
+            Some(p) => Some(p),
+            None => return fail(ERROR_INVALID_PARAMETER),
+        },
+    };
+    let size = match psize {
+        0 => None,
+        at => match pair(ctx, at) {
+            Some((w, h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => return fail(ERROR_INVALID_PARAMETER),
+        },
+    };
+    let source = match pptSrc {
+        0 => (0, 0),
+        at => match pair(ctx, at) {
+            Some(p) => p,
+            None => return fail(ERROR_INVALID_PARAMETER),
+        },
+    };
+    let source_size = if hdcSrc.is_null() {
+        None
+    } else {
+        let bitmap = gdi32::lock()
+            .dcs
+            .get(hdcSrc)
+            .map(|dc| (dc.bitmap.1.width, dc.bitmap.1.height));
+        match bitmap {
+            Some((w, h)) => Some((
+                i32::try_from(w).unwrap_or(i32::MAX),
+                i32::try_from(h).unwrap_or(i32::MAX),
+            )),
+            None => return fail(ERROR_INVALID_HANDLE),
+        }
+    };
+    if pblend != 0 {
+        // BLENDFUNCTION: BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat.
+        let Some(&[_, _, alpha, format]) =
+            crate::guest::user_bytes(&ctx.memory, pblend, 4).and_then(|b| b.first_chunk::<4>())
+        else {
+            return fail(ERROR_INVALID_PARAMETER);
+        };
+        if dwFlags & ULW_ALPHA != 0 && (alpha != 255 || format & AC_SRC_ALPHA != 0) {
+            crate::faked::faked!(
+                "user32",
+                "UpdateLayeredWindow: the window is shown opaque (no alpha)",
+                kind = "differs"
+            );
+        }
+    }
+    if dwFlags & ULW_COLORKEY != 0 {
+        crate::faked::faked!(
+            "user32",
+            "UpdateLayeredWindow: the colour key's pixels are shown (no transparency)",
+            kind = "differs"
+        );
+    }
+
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if position.is_none() {
+        flags |= SWP_NOMOVE;
+    }
+    if size.is_none() {
+        flags |= SWP_NOSIZE;
+    }
+    if position.is_some() || size.is_some() {
+        let (x, y) = position.unwrap_or((0, 0));
+        let (w, h) = size.unwrap_or((0, 0));
+        super::SetWindowPos(ctx, hWnd, 0, x, y, w, h, flags);
+    }
+    if let Some((bw, bh)) = source_size {
+        let (w, h) = size.unwrap_or((bw.saturating_sub(source.0), bh.saturating_sub(source.1)));
+        let dc = super::GetDC(ctx, hWnd);
+        if dc.is_null() {
+            crate::faked::faked!(
+                "user32",
+                "UpdateLayeredWindow: the window has no DC, its contents are not shown",
+                kind = "differs"
+            );
+        } else {
+            gdi32::BitBlt(ctx, dc, 0, 0, w, h, hdcSrc, source.0, source.1, SRCCOPY);
+            super::ReleaseDC(ctx, hWnd, dc);
+        }
+    }
+    true
+}
