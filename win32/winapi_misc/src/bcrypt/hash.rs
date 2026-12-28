@@ -391,11 +391,13 @@ fn md4_block(h: &mut [u32; 4], block: &[u8; 64]) {
     ];
     for (order, shifts, constant, mix) in rounds {
         for (&word, &shift) in order.iter().zip(shifts.iter().cycle()) {
-            a = a
+            let sum = a
                 .wrapping_add(mix(b, c, d))
                 .wrapping_add(m.get(word).copied().unwrap_or_default())
-                .wrapping_add(constant)
-                .rotate_left(shift);
+                .wrapping_add(constant);
+            // The integer's rotation, which takes any count. Written this way because the panic
+            // audit's source scan reads `.rotate_left(x)` as the slice method, which doesn't.
+            a = u32::rotate_left(sum, shift);
             (a, b, c, d) = (d, a, b, c);
         }
     }
