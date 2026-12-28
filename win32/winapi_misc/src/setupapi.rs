@@ -18,6 +18,9 @@ const DUMMY_DEVINFO_SET: u32 = 1;
 const DIGCF_ALLCLASSES: u32 = 0x4;
 const SP_DEVICE_INTERFACE_DATA_SIZE: u32 = 28;
 const SP_DEVINFO_DATA_SIZE: u32 = 28;
+/// The same for a 64-bit program, whose Reserved is 8 bytes (winapi's
+/// gdi32/testdata/layouts3.w64.wine.txt, "SP_DEVINFO_DATA: 32 bytes").
+const SP_DEVINFO_DATA_SIZE64: u32 = 32;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
@@ -100,7 +103,12 @@ pub fn SetupDiEnumDeviceInfo(
         return 0;
     };
     let cb_size = <[u8; 4]>::try_from(cb_bytes).map_or(0, u32::from_le_bytes);
-    if cb_size != SP_DEVINFO_DATA_SIZE {
+    let size = if ctx.cpu.long_mode() {
+        SP_DEVINFO_DATA_SIZE64
+    } else {
+        SP_DEVINFO_DATA_SIZE
+    };
+    if cb_size != size {
         crate::kernel32::set_last_error(ERROR_INVALID_USER_BUFFER);
         return 0;
     }
