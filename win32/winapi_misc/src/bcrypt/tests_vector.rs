@@ -238,3 +238,6 @@ fn a_plain_hash_refuses_a_secret_of_0_bytes() {
         );
     }
 }
+
+#[path = "tests_chain.rs"]
+mod chain;
