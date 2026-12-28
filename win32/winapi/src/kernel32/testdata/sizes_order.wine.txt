@@ -1,0 +1,12 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7AFB0000: builtin
+# Views of an image section by their size, two wrong arguments at once, and sizes past 4 GB
+# ("max" is all ones, "big" 0x7f0000000000). "a bad handle" alone is MapViewOfFile. A
+# selection of the rows recorded, unchanged.
+image view of SizeOfImage: not 0, last error 3735928559, mapped SizeOfImage
+NtMapViewOfSection image view of SizeOfImage: 0, size SizeOfImage
+image view of SizeOfImage + 0x1000: not 0, last error 3735928559, mapped SizeOfImage
+NtMapViewOfSection image view of SizeOfImage + 0x1000: 0, size SizeOfImage
+a bad handle, offset 0x100, 0x1000 bytes: 0, last error 1132
+NtMapViewOfSection of a bad handle, offset 0x100, 0x1000 bytes, protection 0x4: 0xc0000220
+NtMapViewOfSection of a paging-file section of 0x1800, offset 0x100, 0x1000 bytes, protection 0x4: 0xc0000220
