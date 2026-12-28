@@ -353,7 +353,7 @@ pub fn GdipBitmapUnlockBits(ctx: &mut Context, bitmap: Uptr, data: Uptr) -> u32 
 
 /// GdipCreateBitmapFromStream: BMP, PNG and JPEG pictures.
 /// Wine: dlls/gdiplus/tests/image.c test_multiframegif; recorded runs of gdip22.c.
-/// faked!: GIF and ICO (NotImplemented), compressed BMPs.
+/// faked!: GIF, ICO, TIFF, WMF and EMF, and compressed BMPs (all NotImplemented).
 #[win32_derive::dllexport]
 pub fn GdipCreateBitmapFromStream(ctx: &mut Context, stream: Uptr, bitmap: Uptr) -> u32 {
     stream::from_stream(ctx, stream, bitmap)
