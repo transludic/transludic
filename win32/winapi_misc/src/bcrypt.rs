@@ -34,6 +34,8 @@ const STATUS_INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
 const STATUS_NOT_FOUND: u32 = 0xc000_0225;
 const STATUS_AUTH_TAG_MISMATCH: u32 = 0xc000_a002;
 
+/// Accepted as a documented flag, though BCryptOpenAlgorithmProvider's page says it is "only
+/// supported in kernel mode".
 const BCRYPT_PROV_DISPATCH: u32 = 0x01;
 const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x08;
 const BCRYPT_HASH_REUSABLE_FLAG: u32 = 0x20;
@@ -120,6 +122,9 @@ struct Key {
     modes: Modes,
     provider: u32,
     bits: u32,
+    /// What a CBC or CFB call without a vector goes on from: where the last successful call of
+    /// this key left the chain, or what the "IV" property set. Zeros in a new key.
+    chain: [u8; 16],
 }
 
 enum Object {
@@ -160,12 +165,7 @@ impl Table {
     }
 
     fn algorithm(&self, handle: Uptr) -> Result<Algorithm, u32> {
-        if (1..0x1000).contains(&handle.0) {
-            crate::faked::faked!(
-                "bcrypt",
-                "algorithm pseudo-handles (BCRYPT_*_ALG_HANDLE) are invalid handles"
-            );
-        }
+        note_pseudo_handle(handle);
         match self.objects.get(&number(handle)) {
             Some(Object::Algorithm(algorithm)) => Ok(*algorithm),
             _ => Err(STATUS_INVALID_HANDLE),
@@ -179,12 +179,31 @@ impl Table {
         }
     }
 
-    fn key(&self, handle: Uptr) -> Result<&Key, u32> {
-        match self.objects.get(&number(handle)) {
+    fn key(&mut self, handle: Uptr) -> Result<&mut Key, u32> {
+        match self.objects.get_mut(&number(handle)) {
             Some(Object::Key(key)) => Ok(key),
             _ => Err(STATUS_INVALID_HANDLE),
         }
     }
+}
+
+/// Logs a BCRYPT_*_ALG_HANDLE, which the table doesn't have.
+fn note_pseudo_handle(handle: Uptr) {
+    if (1..0x1000).contains(&handle.0) {
+        crate::faked::faked!(
+            "bcrypt",
+            "algorithm pseudo-handles (BCRYPT_*_ALG_HANDLE) are invalid handles"
+        );
+    }
+}
+
+/// STATUS_NOT_SUPPORTED for a property we don't set on the object.
+fn unsettable() -> u32 {
+    crate::faked::faked!(
+        "bcrypt",
+        "BCryptSetProperty: only ChainingMode and MessageBlockLength of AES, and a key's IV"
+    );
+    STATUS_NOT_SUPPORTED
 }
 
 fn status(result: Result<(), u32>) -> u32 {
@@ -308,8 +327,11 @@ fn property(object: &Object, name: &str, pointer_size: u32) -> Option<Vec<u8>> {
         bytes.resize(64, 0);
         bytes
     };
-    let cfb_segment =
-        |modes: Modes| (modes.chaining == Chaining::Cfb).then(|| dword(modes.segment));
+    // The default, 1, in the modes that don't use it.
+    let block_length = |modes: Modes| match modes.chaining {
+        Chaining::Cfb => dword(modes.segment),
+        _ => dword(1),
+    };
     match object {
         Object::Algorithm(Algorithm::Hash { alg, .. }) => match name {
             "AlgorithmName" => Some(wide_bytes(alg.name())),
@@ -322,13 +344,15 @@ fn property(object: &Object, name: &str, pointer_size: u32) -> Option<Vec<u8>> {
             "AlgorithmName" => Some(wide_bytes("AES")),
             "ObjectLength" => Some(dword(KEY_OBJECT)),
             "BlockLength" => Some(dword(16)),
+            // "An array of DWORDs" (CNG Property Identifiers): AES has the one block length.
+            "BlockSizeList" => Some(dword(16)),
             "ChainingMode" => Some(mode(*modes)),
             // BCRYPT_KEY_LENGTHS_STRUCT: minimum, maximum, step, in bits.
             "KeyLengths" => Some([128u32, 256, 64].into_iter().flat_map(dword).collect()),
             // BCRYPT_AUTH_TAG_LENGTHS_STRUCT, in bytes.
             "AuthTagLength" => (modes.chaining == Chaining::Gcm)
                 .then(|| [12u32, 16, 1].into_iter().flat_map(dword).collect()),
-            "MessageBlockLength" => cfb_segment(*modes),
+            "MessageBlockLength" => Some(block_length(*modes)),
             _ => None,
         },
         Object::Algorithm(Algorithm::Rng) => match name {
@@ -347,7 +371,7 @@ fn property(object: &Object, name: &str, pointer_size: u32) -> Option<Vec<u8>> {
             "BlockLength" => Some(dword(16)),
             "ChainingMode" => Some(mode(key.modes)),
             "KeyLength" | "KeyStrength" => Some(dword(key.bits)),
-            "MessageBlockLength" => cfb_segment(key.modes),
+            "MessageBlockLength" => Some(block_length(key.modes)),
             "ProviderHandle" => Some(handle(key.provider)),
             _ => None,
         },
@@ -362,6 +386,7 @@ fn get_property(
     out_len: u32,
     result: u32,
 ) -> Result<(), u32> {
+    note_pseudo_handle(object);
     let pointer_size = guest::ptr_size(ctx);
     let bytes = {
         let table = table();
@@ -371,7 +396,14 @@ fn get_property(
             .ok_or(STATUS_INVALID_HANDLE)?;
         require(name != 0 && result != 0, STATUS_INVALID_PARAMETER)?;
         let name = wide_string(ctx, name).ok_or(STATUS_INVALID_PARAMETER)?;
-        property(object, &name, pointer_size).ok_or(STATUS_NOT_SUPPORTED)?
+        let Some(bytes) = property(object, &name, pointer_size) else {
+            crate::faked::faked!(
+                "bcrypt",
+                "BCryptGetProperty: a property the object doesn't have here"
+            );
+            return Err(STATUS_NOT_SUPPORTED);
+        };
+        bytes
     };
     // A property is at most 64 bytes.
     let need = bytes.len() as u32;
@@ -407,7 +439,17 @@ fn set_segment(ctx: &Context, modes: &mut Modes, value: u32, len: u32) -> Result
     Ok(())
 }
 
+/// BCRYPT_INITIALIZATION_VECTOR: one block.
+fn set_chain(ctx: &Context, key: &mut Key, value: u32, len: u32) -> Result<(), u32> {
+    require(len == 16, STATUS_INVALID_PARAMETER)?;
+    key.chain = input(ctx, value, 16)?
+        .try_into()
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    Ok(())
+}
+
 fn set_property(ctx: &Context, object: Uptr, name: u32, value: u32, len: u32) -> Result<(), u32> {
+    note_pseudo_handle(object);
     let mut table = table();
     let object = table
         .objects
@@ -416,13 +458,14 @@ fn set_property(ctx: &Context, object: Uptr, name: u32, value: u32, len: u32) ->
     let name = wide_string(ctx, name).ok_or(STATUS_INVALID_PARAMETER)?;
     let modes = match object {
         Object::Algorithm(Algorithm::Aes(modes)) => modes,
+        Object::Key(key) if name == "IV" => return set_chain(ctx, key, value, len),
         Object::Key(key) => &mut key.modes,
-        _ => return Err(STATUS_NOT_SUPPORTED),
+        _ => return Err(unsettable()),
     };
     match name.as_str() {
         "ChainingMode" => set_chaining(ctx, modes, value),
         "MessageBlockLength" => set_segment(ctx, modes, value, len),
-        _ => Err(STATUS_NOT_SUPPORTED),
+        _ => Err(unsettable()),
     }
 }
 
@@ -450,7 +493,11 @@ fn create_hash(
         flags & !BCRYPT_HASH_REUSABLE_FLAG == 0,
         STATUS_INVALID_PARAMETER,
     )?;
-    require(hmac || secret_len == 0, STATUS_INVALID_PARAMETER)?;
+    // A plain hash takes no secret, not even one of no bytes.
+    require(
+        hmac || (secret == 0 && secret_len == 0),
+        STATUS_INVALID_PARAMETER,
+    )?;
     object_fits(object, object_len, HASH_OBJECT)?;
     let key = input(ctx, secret, secret_len)?;
     let hash = Hash {
@@ -546,6 +593,7 @@ fn generate_key(
         modes,
         provider: number(algorithm),
         bits: used.saturating_mul(8),
+        chain: [0; 16],
     };
     publish(ctx, result, Object::Key(Box::new(key)))
 }
@@ -557,7 +605,9 @@ fn duplicate_key(
     object: u32,
     object_len: u32,
 ) -> Result<(), u32> {
-    let twin = table().key(key)?.clone();
+    let mut twin = table().key(key)?.clone();
+    // Not documented: the copy starts with a new key's chain.
+    twin.chain = [0; 16];
     require(result != 0, STATUS_INVALID_PARAMETER)?;
     object_fits(object, object_len, KEY_OBJECT)?;
     publish(ctx, result, Object::Key(Box::new(twin)))
@@ -651,7 +701,8 @@ pub fn BCryptGetProperty(
     ))
 }
 
-/// BCryptSetProperty: ChainingMode and MessageBlockLength of an AES algorithm or key.
+/// BCryptSetProperty: ChainingMode and MessageBlockLength of an AES algorithm or key, and a
+/// key's IV (learn.microsoft.com/en-us/windows/win32/seccng/cng-property-identifiers).
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptsetproperty
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_aes; recorded runs of bcrypt15.c.
 /// faked: CCM and the other settable properties are STATUS_NOT_SUPPORTED.
@@ -782,7 +833,8 @@ pub fn BCryptGenerateSymmetricKey(
     ))
 }
 
-/// BCryptEncrypt with an AES key.
+/// BCryptEncrypt with an AES key. A CBC or CFB call without a vector goes on with the key's
+/// chain (Wine: recorded runs of bcrypt_vector.c).
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptencrypt
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_BCryptEncrypt; recorded runs of bcrypt15.c.
 /// faked: chained GCM calls (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG) are STATUS_NOT_SUPPORTED.
@@ -815,7 +867,7 @@ pub fn BCryptEncrypt(
     status(cipher::crypt(ctx, false, &call))
 }
 
-/// BCryptDecrypt with an AES key. After a wrong GCM tag the output has been written.
+/// BCryptDecrypt with an AES key. After a wrong GCM tag the output has been written, with zeros.
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptdecrypt
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_BCryptDecrypt; recorded runs of bcrypt15.c.
 /// faked: chained GCM calls (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG) are STATUS_NOT_SUPPORTED.
@@ -857,7 +909,7 @@ pub fn BCryptDestroyKey(ctx: &mut Context, hKey: Uptr) -> u32 {
     status(remove(hKey, |object| matches!(object, Object::Key(_))))
 }
 
-/// BCryptDuplicateKey: an independent copy, with the key's own chaining mode.
+/// BCryptDuplicateKey: an independent copy, with the key's own chaining mode and a new chain.
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptduplicatekey
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_BCryptGenerateSymmetricKey; recorded runs of bcrypt15.c.
 #[win32_derive::dllexport]

@@ -34,7 +34,7 @@ pub(super) struct Call {
 }
 
 pub(super) fn crypt(ctx: &mut Context, decrypt: bool, call: &Call) -> Result<(), u32> {
-    let table = table();
+    let mut table = table();
     let key = table.key(call.key)?;
     require(call.result != 0, STATUS_INVALID_PARAMETER)?;
     require(
@@ -83,6 +83,11 @@ fn block_at(ctx: &Context, addr: u32) -> Result<[u8; 16], u32> {
     Ok(block)
 }
 
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
 /// Runs `len` output bytes through `apply` in pieces: the input's first `input_len` bytes, then
 /// `fill`. The caller has checked both ranges.
 fn pieces(
@@ -95,29 +100,32 @@ fn pieces(
 ) -> Result<(), u32> {
     let mut buffer = [0u8; PIECE as usize];
     let mut done = 0u32;
-    while done < len {
+    let mut result = Ok(());
+    while result.is_ok() && done < len {
         let take = len.saturating_sub(done).min(PIECE);
-        let piece = buffer
-            .get_mut(..take as usize)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let Some(piece) = buffer.get_mut(..take as usize) else {
+            result = Err(STATUS_INVALID_PARAMETER);
+            break;
+        };
         piece.fill(fill);
         let from_input = input_len.saturating_sub(done).min(take);
         if from_input != 0
             && let Some(start) = piece.get_mut(..from_input as usize)
         {
-            fetch(ctx, call.input.wrapping_add(done), start)?;
+            result = fetch(ctx, call.input.wrapping_add(done), start);
         }
-        apply(piece);
-        output(ctx, call.output.wrapping_add(done), piece)?;
+        if result.is_ok() {
+            apply(piece);
+            result = output(ctx, call.output.wrapping_add(done), piece);
+        }
         done = done.wrapping_add(take);
     }
-    buffer.fill(0);
-    std::hint::black_box(&buffer);
-    Ok(())
+    wipe(&mut buffer);
+    result
 }
 
 /// ECB, CBC and CFB.
-fn blocks(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<(), u32> {
+fn blocks(ctx: &mut Context, key: &mut Key, decrypt: bool, call: &Call) -> Result<(), u32> {
     // Padding information belongs to the asymmetric and authenticated modes only.
     require(call.info == 0, STATUS_INVALID_PARAMETER)?;
     let modes = key.modes;
@@ -150,10 +158,11 @@ fn blocks(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<()
     if call.output == 0 {
         return Ok(());
     }
+    // Without a vector the call goes on where the key's last one ended.
     let mut iv = if call.iv != 0 {
         block_at(ctx, call.iv)?
     } else {
-        [0; 16]
+        key.chain
     };
     if padding && decrypt {
         unpad(ctx, key, mode, call, &mut iv)?;
@@ -170,6 +179,8 @@ fn blocks(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<()
     if call.iv != 0 {
         output(ctx, call.iv, &iv)?;
     }
+    // Only now: a size query or a failed call leaves the chain where it was.
+    key.chain = iv;
     Ok(())
 }
 
@@ -197,7 +208,26 @@ fn unpad(
     };
     let mut last = block_at(ctx, call.input.wrapping_add(before))?;
     key.aes.run(mode, true, &mut chain, &mut last);
-    let [.., count] = last;
+    let result = unpad_end(ctx, key, mode, call, iv, before, &last);
+    wipe(&mut last);
+    if result.is_ok() {
+        *iv = chain;
+    }
+    wipe(&mut chain);
+    result
+}
+
+/// The rest of `unpad`: `last` is the deciphered last block, after `before` bytes.
+fn unpad_end(
+    ctx: &mut Context,
+    key: &Key,
+    mode: Mode,
+    call: &Call,
+    iv: &mut [u8; 16],
+    before: u32,
+    last: &[u8; 16],
+) -> Result<(), u32> {
+    let [.., count] = *last;
     let keep = 16usize.checked_sub(usize::from(count));
     let (plain, pad) = keep
         .and_then(|keep| last.split_at_checked(keep))
@@ -217,9 +247,7 @@ fn unpad(
     pieces(ctx, call, before, before, 0, |piece| {
         key.aes.run(mode, true, iv, piece);
     })?;
-    output(ctx, call.output.wrapping_add(before), plain)?;
-    *iv = chain;
-    Ok(())
+    output(ctx, call.output.wrapping_add(before), plain)
 }
 
 /// BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, as far as it is used.
@@ -331,7 +359,14 @@ fn gcm(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<(), u
             .iter()
             .zip(&given)
             .fold(0u8, |seen, (a, b)| seen | (a ^ b));
-        require(difference == 0, STATUS_AUTH_TAG_MISMATCH)
+        if difference != 0 {
+            // No plain text of a message that isn't authentic stays with the program.
+            if call.output != 0 {
+                pieces(ctx, call, len, 0, 0, |_| {})?;
+            }
+            return Err(STATUS_AUTH_TAG_MISMATCH);
+        }
+        Ok(())
     } else {
         output(ctx, info.tag, made)
     }

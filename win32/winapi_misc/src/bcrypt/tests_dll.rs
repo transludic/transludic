@@ -72,7 +72,10 @@ impl Probe {
             wide,
             lines: Vec::new(),
         };
-        probe.ctx.cpu.long_mode = wide;
+        #[cfg(feature = "x64")]
+        {
+            probe.ctx.cpu.long_mode = wide;
+        }
         let key: Vec<u8> = (0..32u8)
             .map(|i| i.wrapping_mul(11).wrapping_add(1))
             .collect();
@@ -960,7 +963,451 @@ const CFB8: &str = "the message block length of CFB is 1 (BCRYPT_MESSAGE_BLOCK_L
                     15 bytes are whole blocks; Wine's test expects so of Windows";
 const EMPTY_GCM: &str = "BCryptDecrypt's documentation: a call without data is authenticated";
 
+/// A property the object doesn't have: BCryptGetProperty's documented status instead of
+/// STATUS_NOT_IMPLEMENTED.
+const NO_PROPERTY: &str = "BCryptGetProperty documents STATUS_NOT_SUPPORTED";
+
 const DIFFERS: &[Differs] = &[
+    differs(
+        "  MD2 BlockLength: c0000002, size 7777 ",
+        &["  MD2 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 ChainingMode: c0000002, size 7777 ",
+        &["  MD2 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 KeyLengths: c0000002, size 7777 ",
+        &["  MD2 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 AuthTagLength: c0000002, size 7777 ",
+        &["  MD2 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 ProviderHandle: c0000002, size 7777 ",
+        &["  MD2 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 BlockSizeList: c0000002, size 7777 ",
+        &["  MD2 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 KeyLength: c0000002, size 7777 ",
+        &["  MD2 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 KeyStrength: c0000002, size 7777 ",
+        &["  MD2 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 IV: c0000002, size 7777 ",
+        &["  MD2 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD2 Nosuch: c0000002, size 7777 ",
+        &["  MD2 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 BlockLength: c0000002, size 7777 ",
+        &["  MD4 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 ChainingMode: c0000002, size 7777 ",
+        &["  MD4 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 KeyLengths: c0000002, size 7777 ",
+        &["  MD4 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 AuthTagLength: c0000002, size 7777 ",
+        &["  MD4 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 ProviderHandle: c0000002, size 7777 ",
+        &["  MD4 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 BlockSizeList: c0000002, size 7777 ",
+        &["  MD4 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 KeyLength: c0000002, size 7777 ",
+        &["  MD4 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 KeyStrength: c0000002, size 7777 ",
+        &["  MD4 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 IV: c0000002, size 7777 ",
+        &["  MD4 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD4 Nosuch: c0000002, size 7777 ",
+        &["  MD4 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 BlockLength: c0000002, size 7777 ",
+        &["  MD5 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 ChainingMode: c0000002, size 7777 ",
+        &["  MD5 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 KeyLengths: c0000002, size 7777 ",
+        &["  MD5 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 AuthTagLength: c0000002, size 7777 ",
+        &["  MD5 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 ProviderHandle: c0000002, size 7777 ",
+        &["  MD5 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 BlockSizeList: c0000002, size 7777 ",
+        &["  MD5 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 KeyLength: c0000002, size 7777 ",
+        &["  MD5 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 KeyStrength: c0000002, size 7777 ",
+        &["  MD5 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 IV: c0000002, size 7777 ",
+        &["  MD5 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  MD5 Nosuch: c0000002, size 7777 ",
+        &["  MD5 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 BlockLength: c0000002, size 7777 ",
+        &["  SHA1 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 ChainingMode: c0000002, size 7777 ",
+        &["  SHA1 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 KeyLengths: c0000002, size 7777 ",
+        &["  SHA1 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 AuthTagLength: c0000002, size 7777 ",
+        &["  SHA1 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 ProviderHandle: c0000002, size 7777 ",
+        &["  SHA1 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 BlockSizeList: c0000002, size 7777 ",
+        &["  SHA1 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 KeyLength: c0000002, size 7777 ",
+        &["  SHA1 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 KeyStrength: c0000002, size 7777 ",
+        &["  SHA1 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 IV: c0000002, size 7777 ",
+        &["  SHA1 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA1 Nosuch: c0000002, size 7777 ",
+        &["  SHA1 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 BlockLength: c0000002, size 7777 ",
+        &["  SHA256 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 ChainingMode: c0000002, size 7777 ",
+        &["  SHA256 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 KeyLengths: c0000002, size 7777 ",
+        &["  SHA256 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 AuthTagLength: c0000002, size 7777 ",
+        &["  SHA256 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 ProviderHandle: c0000002, size 7777 ",
+        &["  SHA256 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 BlockSizeList: c0000002, size 7777 ",
+        &["  SHA256 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 KeyLength: c0000002, size 7777 ",
+        &["  SHA256 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 KeyStrength: c0000002, size 7777 ",
+        &["  SHA256 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 IV: c0000002, size 7777 ",
+        &["  SHA256 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA256 Nosuch: c0000002, size 7777 ",
+        &["  SHA256 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 BlockLength: c0000002, size 7777 ",
+        &["  SHA384 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 ChainingMode: c0000002, size 7777 ",
+        &["  SHA384 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 KeyLengths: c0000002, size 7777 ",
+        &["  SHA384 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 AuthTagLength: c0000002, size 7777 ",
+        &["  SHA384 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 ProviderHandle: c0000002, size 7777 ",
+        &["  SHA384 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 BlockSizeList: c0000002, size 7777 ",
+        &["  SHA384 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 KeyLength: c0000002, size 7777 ",
+        &["  SHA384 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 KeyStrength: c0000002, size 7777 ",
+        &["  SHA384 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 IV: c0000002, size 7777 ",
+        &["  SHA384 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA384 Nosuch: c0000002, size 7777 ",
+        &["  SHA384 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 BlockLength: c0000002, size 7777 ",
+        &["  SHA512 BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 ChainingMode: c0000002, size 7777 ",
+        &["  SHA512 ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 KeyLengths: c0000002, size 7777 ",
+        &["  SHA512 KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 AuthTagLength: c0000002, size 7777 ",
+        &["  SHA512 AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 ProviderHandle: c0000002, size 7777 ",
+        &["  SHA512 ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 BlockSizeList: c0000002, size 7777 ",
+        &["  SHA512 BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 KeyLength: c0000002, size 7777 ",
+        &["  SHA512 KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 KeyStrength: c0000002, size 7777 ",
+        &["  SHA512 KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 IV: c0000002, size 7777 ",
+        &["  SHA512 IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  SHA512 Nosuch: c0000002, size 7777 ",
+        &["  SHA512 Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  AES ProviderHandle: c0000002, size 7777 ",
+        &["  AES ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  AES BlockSizeList: c0000002, size 7777 ",
+        &["  AES BlockSizeList: 0, size 4 10000000"],
+        "BCRYPT_BLOCK_SIZE_LIST is documented for encryption algorithms",
+    ),
+    differs(
+        "  AES KeyLength: c0000002, size 7777 ",
+        &["  AES KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  AES KeyStrength: c0000002, size 7777 ",
+        &["  AES KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  AES IV: c0000002, size 7777 ",
+        &["  AES IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  AES Nosuch: c0000002, size 7777 ",
+        &["  AES Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG BlockLength: c0000002, size 7777 ",
+        &["  RNG BlockLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG ChainingMode: c0000002, size 7777 ",
+        &["  RNG ChainingMode: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG KeyLengths: c0000002, size 7777 ",
+        &["  RNG KeyLengths: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG AuthTagLength: c0000002, size 7777 ",
+        &["  RNG AuthTagLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG ProviderHandle: c0000002, size 7777 ",
+        &["  RNG ProviderHandle: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG BlockSizeList: c0000002, size 7777 ",
+        &["  RNG BlockSizeList: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG KeyLength: c0000002, size 7777 ",
+        &["  RNG KeyLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG KeyStrength: c0000002, size 7777 ",
+        &["  RNG KeyStrength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG IV: c0000002, size 7777 ",
+        &["  RNG IV: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "  RNG Nosuch: c0000002, size 7777 ",
+        &["  RNG Nosuch: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "AES key AlgorithmName: c0000002, size 7777 ",
+        &["AES key AlgorithmName: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
+    differs(
+        "AES key ObjectLength: c0000002, size 7777 ",
+        &["AES key ObjectLength: c00000bb, size 7777 "],
+        NO_PROPERTY,
+    ),
     differs(
         "open aes: c0000002, handle untouched",
         &["open aes: c0000225, handle untouched"],
@@ -1140,10 +1587,6 @@ fn expected(recording: &str) -> Vec<String> {
             assert!(!entry.why.is_empty());
             *used = true;
             rows.extend(entry.ours.iter().map(|r| r.to_string()));
-        } else if let Some(property) = row.strip_suffix(": c0000002, size 7777 ") {
-            // A property the object doesn't have: STATUS_NOT_SUPPORTED, BCryptGetProperty's
-            // documented status, instead of STATUS_NOT_IMPLEMENTED.
-            rows.push(format!("{property}: c00000bb, size 7777 "));
         } else {
             rows.push(row.to_string());
         }
@@ -1342,6 +1785,51 @@ fn long_data_in_place() {
     }
 }
 
+/// The plain text of a message with a wrong tag is cleared, also where it is deciphered in place.
+#[test]
+fn a_wrong_tag_leaves_no_plain_text() {
+    let mut p = Probe::new(false);
+    let aes = p.algorithm("AES", 0);
+    assert_eq!(p.set_mode(aes, "ChainingModeGCM"), 0);
+    let (_, key) = p.key(aes, KEY, 16);
+    let key = key.unwrap_or_default();
+    p.put(NONCE, &[0x42; 12]);
+    let buffer = 0x2_0000u32;
+    p.put(buffer, &[0x5a; 1200]);
+    p.info(None, 12, 0, 16);
+    let (status, _) = p.crypt(
+        Api::Encrypt,
+        key,
+        buffer,
+        1100,
+        INFO,
+        (0, 0),
+        buffer,
+        1100,
+        0,
+    );
+    assert_eq!(status, 0);
+    let mut tag = p.get(TAG, 16);
+    if let Some(first) = tag.first_mut() {
+        *first ^= 1;
+    }
+    p.put(TAG, &tag);
+    let (status, _) = p.crypt(
+        Api::Decrypt,
+        key,
+        buffer,
+        1100,
+        INFO,
+        (0, 0),
+        buffer,
+        1100,
+        0,
+    );
+    assert_eq!(status, STATUS_AUTH_TAG_MISMATCH);
+    assert_eq!(p.get(buffer, 1100), vec![0; 1100]);
+    assert_eq!(p.get(buffer + 1100, 100), vec![0x5a; 100]);
+}
+
 /// Lengths and pointers the program gets wrong fail without reading, writing or reserving.
 #[test]
 fn bad_arguments() {
@@ -1419,3 +1907,7 @@ fn a_pointer_above_4_gb_in_the_mode_information() {
     let (status, _) = p.crypt(Api::Encrypt, key, PLAIN, 16, INFO, (0, 0), CIPHER, 64, 0);
     assert_eq!(status, STATUS_INVALID_PARAMETER);
 }
+
+#[cfg(test)]
+#[path = "tests_vector.rs"]
+mod vector;

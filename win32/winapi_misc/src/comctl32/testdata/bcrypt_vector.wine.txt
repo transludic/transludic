@@ -1,0 +1,27 @@
+# wine: wine-12.0-rc1
+# bcrypt: build_module Loaded L"C:\\windows\\system32\\bcrypt.dll" at 7B650000: builtin
+new key, no vector: 0, 32 99f7a7828e6d3a2b0ffc901b4154362a2b8fec54eb634540036873945c49ca30
+again, no vector: 0, 32 2322be0238d2d68b27f1b3653900452b36e62fa967ddc307eb2458d701f2f4a9
+vector given: 0, 32 1f513480ac6b8b5160ff6f9952d10c4c767490523f5f8ed6603de9736fb300e4
+then none: 0, 16 04ff1f5af3aa36e03f6071f4934b1b14
+and none again: 0, 16 541f9f37f518160a20bab8536d60699f
+decrypt, vector given: 0, 32 5a5f50554e4344797277686d661b1c110a0f00053e3334292227d8ddd6cbccc1
+decrypt, then none: 0, 16 5a5f50554e4344797277686d661b1c11
+before a size query: 0, 32 1f513480ac6b8b5160ff6f9952d10c4c767490523f5f8ed6603de9736fb300e4
+size query: 0, 32 
+after a size query: 0, 16 04ff1f5af3aa36e03f6071f4934b1b14
+before a short output: 0, 32 1f513480ac6b8b5160ff6f9952d10c4c767490523f5f8ed6603de9736fb300e4
+short output: c0000023, 32 
+after a short output: 0, 16 04ff1f5af3aa36e03f6071f4934b1b14
+set IV: 0
+IV set: 0, 32 1f513480ac6b8b5160ff6f9952d10c4c767490523f5f8ed6603de9736fb300e4
+IV set, next call: 0, 16 04ff1f5af3aa36e03f6071f4934b1b14
+set IV again: 0
+IV set, decrypt: 0, 32 5a5f50554e4344797277686d661b1c110a0f00053e3334292227d8ddd6cbccc1
+set IV, 15 bytes: c000000d
+set IV, 17 bytes: c000000d
+MessageBlockLength, ChainingModeCBC: 0, size 4, 1
+MessageBlockLength, ChainingModeECB: 0, size 4, 1
+MessageBlockLength, ChainingModeGCM: 0, size 4, 1
+secret of 0 bytes, no HMAC: c000000d
+done

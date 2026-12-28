@@ -325,11 +325,14 @@ impl Hasher {
 
     /// The digest (`alg.digest_len()` bytes) of what was fed since the start.
     pub(super) fn digest(&self) -> Vec<u8> {
-        let digest = self.current.digest();
+        let mut digest = self.current.digest();
         match &self.outer {
             Some(outer) => {
                 let mut outer = outer.clone();
                 outer.update(&digest);
+                // HMAC's inner digest.
+                digest.fill(0);
+                std::hint::black_box(&digest);
                 outer.digest()
             }
             None => digest,
