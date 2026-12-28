@@ -672,14 +672,14 @@ pub fn ctime(ctx: &mut Context, t: u32) -> u32 {
 // Wine: dlls/msvcrt/time.c _ctime64_s (NULL out or len < 26: EINVAL, out untouched; else
 // out[0] = 0; NULL time or a negative one: EINVAL; then _localtime64_s and asctime_s).
 #[win32_derive::dllexport(cdecl)]
-pub fn _ctime64_s(ctx: &mut Context, out: u32, len: u32, t: u32) -> i32 {
+pub fn _ctime64_s(ctx: &mut Context, out: u32, #[size_t] len: u32, t: u32) -> i32 {
     let t = (t != 0).then(|| ctx.memory.read::<i64>(t));
     ctime_s(ctx, out, len, t)
 }
 
 // Wine: dlls/msvcrt/time.c _ctime32_s
 #[win32_derive::dllexport(cdecl)]
-pub fn _ctime32_s(ctx: &mut Context, out: u32, len: u32, t: u32) -> i32 {
+pub fn _ctime32_s(ctx: &mut Context, out: u32, #[size_t] len: u32, t: u32) -> i32 {
     let t = (t != 0).then(|| i64::from(ctx.memory.read::<i32>(t)));
     ctime_s(ctx, out, len, t)
 }
@@ -830,25 +830,25 @@ fn clock_text_s(ctx: &mut Context, buf: u32, size: u32, date: bool, wide: bool) 
 
 // Wine: dlls/msvcrt/time.c _strdate_s
 #[win32_derive::dllexport(cdecl)]
-pub fn _strdate_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
+pub fn _strdate_s(ctx: &mut Context, buf: u32, #[size_t] size: u32) -> i32 {
     clock_text_s(ctx, buf, size, true, false)
 }
 
 // Wine: dlls/msvcrt/time.c _strtime_s
 #[win32_derive::dllexport(cdecl)]
-pub fn _strtime_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
+pub fn _strtime_s(ctx: &mut Context, buf: u32, #[size_t] size: u32) -> i32 {
     clock_text_s(ctx, buf, size, false, false)
 }
 
 // Wine: dlls/msvcrt/time.c _wstrdate_s
 #[win32_derive::dllexport(cdecl)]
-pub fn _wstrdate_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
+pub fn _wstrdate_s(ctx: &mut Context, buf: u32, #[size_t] size: u32) -> i32 {
     clock_text_s(ctx, buf, size, true, true)
 }
 
 // Wine: dlls/msvcrt/time.c _wstrtime_s
 #[win32_derive::dllexport(cdecl)]
-pub fn _wstrtime_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
+pub fn _wstrtime_s(ctx: &mut Context, buf: u32, #[size_t] size: u32) -> i32 {
     clock_text_s(ctx, buf, size, false, true)
 }
 
@@ -860,7 +860,7 @@ pub fn _wstrtime_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
 // Microsoft's msvcrt.dll and msvcr71: a format that won't narrow is EILSEQ and 0 with `out`
 // untouched, and so is an empty result (strftime's 0); the buffer is max * 2.
 #[win32_derive::dllexport(cdecl)]
-pub fn wcsftime(ctx: &mut Context, out: u32, max: u32, format: u32, tm: u32) -> u32 {
+pub fn wcsftime(ctx: &mut Context, out: u32, #[size_t] max: u32, format: u32, tm: u32) -> u32 {
     let ms = ms_crt();
     if format == 0 {
         null_time("wcsftime");

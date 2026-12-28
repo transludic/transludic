@@ -509,3 +509,29 @@ fn create_icon_indirect_copies_non_display_depth_ddb_color() {
         },
     );
 }
+
+/// A 64-bit program's ICONINFO has 32 bytes, the bitmaps at +16 and +24 (Wine's recorded
+/// sizes: gdi32/testdata/layouts3.w64.wine.txt, "ICONINFO", "GetIconInfo", "CreateIconIndirect").
+#[cfg(feature = "x64")]
+#[test]
+fn icon_info_64() {
+    use crate::test_util::call_win64;
+    own(concat!(module_path!(), "::icon_info_64"), |ctx| {
+        let mask = bitmap(ctx, 16, 16, 1);
+        let color = bitmap(ctx, 16, 16, 32);
+        ctx.memory.write::<[u32; 4]>(INFO, [0, 3, 4, 0xcccc_cccc]);
+        ctx.memory
+            .write::<[u64; 2]>(INFO + 16, [mask.into(), color.into()]);
+        let icon = call_win64(ctx, CreateIconIndirect_win64, &[INFO.into()]);
+        assert_ne!(icon, 0);
+        ctx.memory
+            .write::<[u64; 5]>(OUT, [0xcccc_cccc_cccc_cccc; 5]);
+        let args = [icon, OUT.into()];
+        assert_eq!(call_win64(ctx, GetIconInfo_win64, &args), 1);
+        assert_eq!(ctx.memory.read::<[u32; 3]>(OUT), [0, 3, 4]);
+        for copy in ctx.memory.read::<[u64; 2]>(OUT + 16) {
+            assert!(copy != 0 && copy >> 32 == 0, "{copy:#x}");
+        }
+        assert_eq!(ctx.memory.read::<u64>(OUT + 32), 0xcccc_cccc_cccc_cccc);
+    });
+}

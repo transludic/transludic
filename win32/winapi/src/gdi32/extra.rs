@@ -161,7 +161,13 @@ pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return HBITMAP::null();
     }
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, pbm, 24) else {
+    // BITMAP: 24 bytes with bmBits at +20; 64-bit 32 bytes with it at +24.
+    let (size, bits_at) = if ctx.cpu.long_mode() {
+        (32, 24)
+    } else {
+        (24, 20)
+    };
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, pbm, size) else {
         crate::guest::bad_pointer("CreateBitmapIndirect", pbm);
         kernel32::set_last_error(87);
         return HBITMAP::null();
@@ -194,7 +200,7 @@ pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
     // bmWidthBytes at offset 12 is ignored by Windows and Wine.
     let planes = u32::from(read_u16(16));
     let bits_pixel = u32::from(read_u16(18));
-    let bits = read_u32(20);
+    let bits = read_u32(bits_at);
     CreateBitmap(ctx, width, height, planes, bits_pixel, bits)
 }
 
@@ -274,6 +280,7 @@ pub fn CreateDIBitmap(
 
 /// A DIB the application draws into directly: its pixels live in guest memory and are
 /// returned through ppvBits.
+// Wine: include/wingdi.h declares it; only the internal allocation call changed here.
 #[win32_derive::dllexport(nolock)]
 pub fn CreateDIBSection(
     ctx: &mut Context,
@@ -286,7 +293,7 @@ pub fn CreateDIBSection(
 ) -> HBITMAP {
     // Wine: dlls/win32u/dib.c NtGdiCreateDIBSection: *bits is NULL until the section is made.
     if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, 0);
+        crate::guest::write_ptr(ctx, ppvBits.addr, 0);
     }
     // bitmapinfo_from_user_bitmapinfo (no compression), then the usage and planes checks.
     let Some(info) = dib_header(&ctx.memory, pbmi.addr) else {
@@ -328,7 +335,7 @@ pub fn CreateDIBSection(
         return HBITMAP::null();
     };
     if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, pixels);
+        crate::guest::write_ptr(ctx, ppvBits.addr, pixels.into());
     }
     hbm
 }
@@ -350,12 +357,15 @@ pub(super) fn new_dib_section(ctx: &mut Context, mut bitmap: Bitmap) -> Option<(
     // region of their own, page-aligned.
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
     const PAGE_READWRITE: u32 = 4;
-    let pixels = kernel32::VirtualAlloc(
+    // (virtual_alloc_ex: VirtualAlloc itself reads a 64-bit program's size from this call's own
+    // arguments.)
+    let pixels = kernel32::virtual_alloc_ex(
         ctx,
         Ptr::new(0),
         size.max(4),
         MEM_COMMIT_RESERVE,
         PAGE_READWRITE,
+        false,
     );
     if pixels == 0 {
         return None;

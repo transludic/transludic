@@ -1,0 +1,53 @@
+# wine: wine-12.0-rc1
+# bcrypt: build_module Loaded L"C:\\windows\\system32\\bcrypt.dll" at 7B570000: builtin
+== ChainingModeCBC
+mode ChainingModeCBC: 0
+zero chain: 0, 16 99f7a7828e6d3a2b0ffc901b4154362a
+size query with a vector: 0, 16 
+  then none: 0, 16 99f7a7828e6d3a2b0ffc901b4154362a
+too small with a vector: c0000023, 16 
+  then none: 0, 16 99f7a7828e6d3a2b0ffc901b4154362a
+no data with a vector: 0, 0 
+  then none: 0, 16 1f513480ac6b8b5160ff6f9952d10c4c
+the vector's result: 0, 16 1f513480ac6b8b5160ff6f9952d10c4c
+15 bytes with a vector: c0000206, 15 
+  then none: 0, 16 99f7a7828e6d3a2b0ffc901b4154362a
+bad padding with a vector: c0000001, 32 
+  then none: 0, 16 aeb3a9db72432375e61bad0bb5ca29d0
+set IV: 0
+mode ChainingModeCFB: 0
+  other mode, none: 0, 16 143c7b917f7eb872a23aa19f37b1b295
+mode ChainingModeCBC: 0
+IV then CBC, none: 0, 16 1f513480ac6b8b5160ff6f9952d10c4c
+one call: 0, 16 1f513480ac6b8b5160ff6f9952d10c4c
+mode ChainingModeECB: 0
+  ECB between: 0, 16 99f7a7828e6d3a2b0ffc901b4154362a
+mode ChainingModeCBC: 0
+  CBC, none: 0, 16 4f94c71b8c866fc066c6c5365aed40c9
+== ChainingModeCFB
+mode ChainingModeCFB: 0
+zero chain: 0, 16 05754dd02bc664c9427fd6b9841162d7
+size query with a vector: 0, 16 
+  then none: 0, 16 05754dd02bc664c9427fd6b9841162d7
+too small with a vector: c0000023, 16 
+  then none: 0, 16 05754dd02bc664c9427fd6b9841162d7
+no data with a vector: 0, 0 
+  then none: 0, 16 143c7b917f7eb872a23aa19f37b1b295
+the vector's result: 0, 16 143c7b917f7eb872a23aa19f37b1b295
+15 bytes with a vector: c0000206, 15 
+  then none: 0, 16 05754dd02bc664c9427fd6b9841162d7
+bad padding with a vector: c0000001, 32 
+  then none: 0, 16 d0f451668a5baccb3a278d77d0c720a5
+set IV: 0
+mode ChainingModeCFB: 0
+  other mode, none: 0, 16 143c7b917f7eb872a23aa19f37b1b295
+mode ChainingModeCBC: 0
+IV then CBC, none: 0, 16 1f513480ac6b8b5160ff6f9952d10c4c
+one call: 0, 16 143c7b917f7eb872a23aa19f37b1b295
+mode ChainingModeECB: 0
+  ECB between: 0, 16 99f7a7828e6d3a2b0ffc901b4154362a
+mode ChainingModeCBC: 0
+  CBC, none: 0, 16 3f9a33f731ca7aa3aafb7d9696e464be
+mode ChainingModeGCM: 0
+set IV on a GCM key: 0
+done

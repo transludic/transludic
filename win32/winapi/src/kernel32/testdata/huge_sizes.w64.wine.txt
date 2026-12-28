@@ -1,0 +1,64 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 00006F130DB80000: builtin
+# ntdll: build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 00006F130DCE0000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006F130CF10000: builtin
+malloc huge: 0, last error 8, errno 12
+calloc 1 huge: 0, last error 8, errno 0
+realloc huge: 0, last error 8, errno 0
+HeapAlloc huge: 0, last error 8, errno 0
+HeapAlloc zeroed huge: 0, last error 8, errno 0
+HeapAlloc of a fixed heap huge: 0, last error 8, errno 0
+HeapReAlloc huge: 0, last error 8, errno 0
+HeapReAlloc in place huge: 0, last error 8, errno 0
+the block's size after it: 16
+LocalAlloc fixed huge: 0, last error 8, errno 0
+LocalAlloc moveable huge: 0, last error 8, errno 0
+GlobalAlloc fixed huge: 0, last error 8, errno 0
+GlobalAlloc moveable huge: 0, last error 8, errno 0
+GlobalReAlloc huge: 0, last error 8, errno 0
+its size after it: 16
+VirtualAlloc reserve huge: 0, last error 87, errno 0
+VirtualAlloc commit huge: 0, last error 87, errno 0
+HeapCreate initial huge: not 0, last error 3735928559, errno 0
+HeapCreate maximum huge: not 0, last error 3735928559, errno 0
+VirtualProtect huge: 0, last error 87, errno 0
+protection after it: 0x4, size 0x3000
+VirtualFree decommit huge: 0, last error 87, errno 0
+state after it: 0x1000
+VirtualLock huge: 0, last error 5, errno 0
+VirtualQuery length huge: not 0, last error 3735928559, errno 0
+malloc max: 0, last error 8, errno 12
+calloc 1 max: 0, last error 8, errno 0
+realloc max: 0, last error 8, errno 0
+HeapAlloc max: 0, last error 8, errno 0
+HeapAlloc zeroed max: 0, last error 8, errno 0
+HeapAlloc of a fixed heap max: 0, last error 8, errno 0
+HeapReAlloc max: 0, last error 8, errno 0
+HeapReAlloc in place max: 0, last error 8, errno 0
+the block's size after it: 16
+LocalAlloc fixed max: 0, last error 8, errno 0
+LocalAlloc moveable max: 0, last error 8, errno 0
+GlobalAlloc fixed max: 0, last error 8, errno 0
+GlobalAlloc moveable max: 0, last error 8, errno 0
+GlobalReAlloc max: 0, last error 8, errno 0
+its size after it: 16
+VirtualAlloc reserve max: 0, last error 87, errno 0
+VirtualAlloc commit max: 0, last error 87, errno 0
+HeapCreate initial max: not 0, last error 3735928559, errno 0
+HeapCreate maximum max: not 0, last error 3735928559, errno 0
+VirtualProtect max: not 0, last error 3735928559, errno 0
+protection after it: 0x4, size 0x3000
+VirtualFree decommit max: not 0, last error 3735928559, errno 0
+state after it: 0x2000
+VirtualLock max: not 0, last error 3735928559, errno 0
+VirtualQuery length max: not 0, last error 3735928559, errno 0
+calloc whose product wraps: 0, last error 3735928559, errno 12
+calloc whose product wraps to 0: 0, last error 3735928559, errno 12
+MapViewOfFile huge: 0, last error 5, errno 0
+MapViewOfFile max: 0, last error 5, errno 0
+CreateFileMapping of 2^62 bytes: not 0, last error 0, errno 0
+CreateFileMapping of 2^62 bytes, reserved: not 0, last error 0, errno 0
+ReadProcessMemory huge: 0, last error 998, errno 0
+read 0
+WriteProcessMemory huge: 0, last error 299, errno 0
+written 0

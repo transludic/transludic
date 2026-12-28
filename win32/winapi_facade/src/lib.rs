@@ -10,11 +10,11 @@
 pub use d3dx9::d3dx9_27;
 // win32/winapi_misc: the small leaf DLLs (crate split X1).
 pub use misc::{
-    avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
-    iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32, netapi32, oleacc,
-    oleaut32, pdh, powrprof, rpcrt4, setupapi, shcore, shfolder, shlwapi, shlwapi_stream, tapi32,
-    urlmon, uxtheme, version, wininet, winspool, wintrust, wmvcore, wnaspi32, wtsapi32,
-    x3daudio1_1, xinput1_3, xinput1_4,
+    avifil32, avrt, bcrypt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep,
+    gdiplus, imagehlp, iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32,
+    netapi32, oleacc, oleaut32, pdh, powrprof, rpcrt4, setupapi, shcore, shfolder, shlwapi,
+    shlwapi_stream, tapi32, urlmon, uxtheme, version, wininet, winspool, wintrust, wmvcore,
+    wnaspi32, wtsapi32, x3daudio1_1, xinput1_3, xinput1_4,
 };
 #[cfg(all(feature = "vulkan", not(target_family = "wasm")))]
 pub use vulkan_1;
@@ -266,6 +266,10 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("wbemprox", wbemprox::IWbemServices::EXPORTS),
     ("wbemprox", wbemprox::IEnumWbemClassObject::EXPORTS),
     ("wbemprox", wbemprox::IWbemClassObject::EXPORTS),
+    // bcrypt, for a program that loads it by name; last, so no program's builtins renumber.
+    ("bcrypt", bcrypt::EXPORTS),
+    // gdiplus likewise; new entries go after it.
+    ("gdiplus", gdiplus::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may

@@ -75,7 +75,7 @@ struct Provider {
 }
 
 #[derive(Clone, Copy)]
-enum HashAlg {
+pub enum HashAlg {
     Md5,
     Sha1,
     Sha256,
@@ -109,7 +109,7 @@ impl HashAlg {
 }
 
 #[derive(Clone)]
-enum HashState {
+pub enum HashState {
     Md5 {
         h: [u32; 4],
         block: [u8; 64],
@@ -131,7 +131,7 @@ enum HashState {
 }
 
 impl HashState {
-    fn new(alg: HashAlg) -> Self {
+    pub fn new(alg: HashAlg) -> Self {
         match alg {
             HashAlg::Md5 => Self::Md5 {
                 h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
@@ -169,7 +169,7 @@ impl HashState {
         }
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         match self {
             Self::Md5 {
                 h,
@@ -192,7 +192,7 @@ impl HashState {
         }
     }
 
-    fn finalize(&self) -> Vec<u8> {
+    pub fn finalize(&self) -> Vec<u8> {
         match self {
             Self::Md5 {
                 h,

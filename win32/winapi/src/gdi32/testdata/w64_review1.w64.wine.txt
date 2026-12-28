@@ -1,0 +1,98 @@
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 00006FB0CC5F0000: builtin
+# comctl32: build_module Loaded L"C:\\windows\\system32\\comctl32.dll" at 00006FB0CD630000: builtin
+null pen count 4: 0, written to 0, first cccccccc cccccccc
+null pen count 15: 0, written to 0, first cccccccc cccccccc
+null pen count 16: 16, written to 16, first 05000000 01000000
+null pen count 20: 16, written to 16, first 05000000 01000000
+null pen count 24: 16, written to 16, first 05000000 01000000
+null pen count 27: 16, written to 16, first 05000000 01000000
+null pen count 28: 16, written to 16, first 05000000 01000000
+null pen count 29: 16, written to 16, first 05000000 01000000
+null pen count 31: 16, written to 16, first 05000000 01000000
+null pen count 32: 32, written to 32, first 05000000 00000000
+null pen count 33: 16, written to 16, first 05000000 01000000
+null pen count 40: 16, written to 16, first 05000000 01000000
+null pen count 64: 16, written to 16, first 05000000 01000000
+null pen NULL: 16
+solid pen count 4: 0, written to 0, first cccccccc cccccccc
+solid pen count 15: 0, written to 0, first cccccccc cccccccc
+solid pen count 16: 16, written to 16, first 00000000 03000000
+solid pen count 20: 16, written to 16, first 00000000 03000000
+solid pen count 24: 16, written to 16, first 00000000 03000000
+solid pen count 27: 16, written to 16, first 00000000 03000000
+solid pen count 28: 16, written to 16, first 00000000 03000000
+solid pen count 29: 16, written to 16, first 00000000 03000000
+solid pen count 31: 16, written to 16, first 00000000 03000000
+solid pen count 32: 16, written to 16, first 00000000 03000000
+solid pen count 33: 16, written to 16, first 00000000 03000000
+solid pen count 40: 16, written to 16, first 00000000 03000000
+solid pen count 64: 16, written to 16, first 00000000 03000000
+solid pen NULL: 16
+ext pen count 4: 0, written to 0, first cccccccc cccccccc
+ext pen count 15: 0, written to 0, first cccccccc cccccccc
+ext pen count 16: 0, written to 0, first cccccccc cccccccc
+ext pen count 20: 0, written to 0, first cccccccc cccccccc
+ext pen count 24: 0, written to 0, first cccccccc cccccccc
+ext pen count 27: 0, written to 0, first cccccccc cccccccc
+ext pen count 28: 28, written to 28, first 00000100 03000000
+ext pen count 29: 28, written to 28, first 00000100 03000000
+ext pen count 31: 28, written to 28, first 00000100 03000000
+ext pen count 32: 28, written to 28, first 00000100 03000000
+ext pen count 33: 28, written to 28, first 00000100 03000000
+ext pen count 40: 28, written to 28, first 00000100 03000000
+ext pen count 64: 28, written to 28, first 00000100 03000000
+ext pen NULL: 28
+user pen count 4: 0, written to 0, first cccccccc cccccccc
+user pen count 15: 0, written to 0, first cccccccc cccccccc
+user pen count 16: 0, written to 0, first cccccccc cccccccc
+user pen count 20: 0, written to 0, first cccccccc cccccccc
+user pen count 24: 0, written to 0, first cccccccc cccccccc
+user pen count 27: 0, written to 0, first cccccccc cccccccc
+user pen count 28: 0, written to 0, first cccccccc cccccccc
+user pen count 29: 0, written to 0, first cccccccc cccccccc
+user pen count 31: 0, written to 0, first cccccccc cccccccc
+user pen count 32: 0, written to 0, first cccccccc cccccccc
+user pen count 33: 0, written to 0, first cccccccc cccccccc
+user pen count 40: 36, written to 36, first 07000100 03000000
+user pen count 64: 36, written to 36, first 07000100 03000000
+user pen NULL: 36
+brush count 4: 4, written to 4, first 00000000 cccccccc
+brush count 8: 8, written to 8, first 00000000 01020300
+brush count 11: 11, written to 11, first 00000000 01020300
+brush count 12: 12, written to 12, first 00000000 01020300
+brush count 13: 13, written to 13, first 00000000 01020300
+brush count 15: 15, written to 15, first 00000000 01020300
+brush count 16: 16, written to 16, first 00000000 01020300
+brush count 17: 16, written to 16, first 00000000 01020300
+brush count 32: 16, written to 16, first 00000000 01020300
+brush NULL: 16
+dib count 23: 0, written to 0, first cccccccc cccccccc
+dib count 24: 0, written to 0, first cccccccc cccccccc
+dib count 31: 0, written to 0, first cccccccc cccccccc
+dib count 32: 32, written to 32, first 00000000 20000000
+dib count 83: 32, written to 32, first 00000000 20000000
+dib count 84: 32, written to 32, first 00000000 20000000
+dib count 103: 32, written to 32, first 00000000 20000000
+dib count 104: 104, written to 104, first 00000000 20000000
+dib count 120: 104, written to 104, first 00000000 20000000
+dib NULL: 32
+ddb count 23: 0, written to 0, first cccccccc cccccccc
+ddb count 24: 0, written to 0, first cccccccc cccccccc
+ddb count 31: 0, written to 0, first cccccccc cccccccc
+ddb count 32: 32, written to 32, first 00000000 20000000
+ddb count 83: 32, written to 32, first 00000000 20000000
+ddb count 84: 32, written to 32, first 00000000 20000000
+ddb count 103: 32, written to 32, first 00000000 20000000
+ddb count 104: 32, written to 32, first 00000000 20000000
+ddb count 120: 32, written to 32, first 00000000 20000000
+ddb NULL: 32
+ImageList_Add of 32x16 to a 16x16 list: 0
+ImageList_GetImageCount: 2
+ImageList_AddMasked of 32x16: 2
+ImageList_GetImageCount: 4
+ImageList_Replace 0: 1
+pattern brush: 1
+pattern brush, upper half set: 1
+hatched brush, upper half set: 1, 16
+  lbHatch 0 1

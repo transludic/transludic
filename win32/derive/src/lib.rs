@@ -367,6 +367,12 @@ fn classify(sig: &Signature, block: &Block, explicit: bool) -> u8 {
 /// `#[dllexport(nolock)]`: accepted for compatibility; `WINAPI_GIL` is retired in parallel mode
 /// (#2978), so every `#[dllexport]` enters via `gil::enter_nolock` (taking the cooperative turn
 /// under `Mode::Turn`, and running with fine-grained subsystem locks under `Mode::Parallel`).
+///
+/// An argument marked `#[size_t]` is a SIZE_T (or size_t) the body takes as a `u32`. The
+/// 32-bit wrapper is as for any `u32`; the Win64 one reads the whole slot and gives the body
+/// `u32::MAX` for a value that doesn't fit (`winapi::size32`): no guest block is that large, so
+/// the body refuses it instead of working with the low half. `#[size_t(nothing)]`, for a
+/// copy's or a fill's length, gives 0 instead (`winapi::size32_or_nothing`).
 #[proc_macro_attribute]
 pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let mut cdecl = false;
@@ -436,6 +442,12 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         };
         f.block.stmts.insert(0, api_lock_guard);
         f.block.stmts.insert(0, api_lock_const);
+        // The argument marks are this macro's own: the function itself is emitted without.
+        for arg in f.sig.inputs.iter_mut() {
+            if let FnArg::Typed(arg) = arg {
+                arg.attrs.retain(|a| !a.path().is_ident("size_t"));
+            }
+        }
         tokens = quote!(#f).into();
     }
     let stub_const = format_ident!("{}_STUB", func.sig.ident);
@@ -449,6 +461,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let return_addr = format_ident!("return_addr");
     let u32_ty = syn::parse::<syn::Type>(quote!(u32).into()).unwrap();
     args.push((&return_addr, &u32_ty));
+    // For each of `args`, the Win64 reader its `#[size_t]` mark asks for.
+    let mut size_marks: Vec<Option<proc_macro2::Ident>> = vec![None];
     for arg in func.sig.inputs.iter().skip(1) {
         // A builtin's arguments are plain `name: Type` (no `self`, no patterns): a compile
         // error naming the argument otherwise.
@@ -466,6 +480,15 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             .into();
         };
         args.push((&name.ident, &*arg.ty));
+        let mark = arg.attrs.iter().find(|a| a.path().is_ident("size_t"));
+        size_marks.push(mark.map(|a| {
+            // The only argument there is: `#[size_t(nothing)]`.
+            if matches!(a.meta, syn::Meta::List(_)) {
+                format_ident!("size32_or_nothing")
+            } else {
+                format_ident!("size32")
+            }
+        }));
     }
 
     // generate
@@ -527,8 +550,13 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 });
                 // The type takes what it needs of the slot: the low half for 32-bit values and
                 // addresses (below 4 GB), all of it for the pointer-sized Uptr and Iptr.
-                fetch_args64.push(quote! {
-                    let #arg = <#ty>::from_abi64(ctx.memory.read::<u64>(sp + #offset64));
+                fetch_args64.push(match &size_marks[i] {
+                    Some(read) => quote! {
+                        let #arg: #ty = ::winapi::#read(ctx.memory.read::<u64>(sp + #offset64));
+                    },
+                    None => quote! {
+                        let #arg = <#ty>::from_abi64(ctx.memory.read::<u64>(sp + #offset64));
+                    },
                 });
                 // (An f32 on the stack has no more than the 4 bytes.)
                 if !matches!(ty, Type::Path(p) if p.path.is_ident("f32")) {

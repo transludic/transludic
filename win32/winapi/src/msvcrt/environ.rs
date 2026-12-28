@@ -514,13 +514,13 @@ pub fn _wputenv_s(ctx: &mut Context, name: u32, value: u32) -> i32 {
 // EINVAL with *ret_len 0; buf[0] = 0; a NULL name is "not set"; too small: ERANGE without
 // errno and the buffer left empty).
 #[win32_derive::dllexport(cdecl)]
-pub fn getenv_s(ctx: &mut Context, ret_len: u32, buf: u32, len: u32, name: u32) -> i32 {
+pub fn getenv_s(ctx: &mut Context, ret_len: u32, buf: u32, #[size_t] len: u32, name: u32) -> i32 {
     getenv_s_any(ctx, ret_len, buf, len, name, Width::Narrow)
 }
 
 // Wine: dlls/msvcrt/environ.c _wgetenv_s
 #[win32_derive::dllexport(cdecl)]
-pub fn _wgetenv_s(ctx: &mut Context, ret_len: u32, buf: u32, len: u32, name: u32) -> i32 {
+pub fn _wgetenv_s(ctx: &mut Context, ret_len: u32, buf: u32, #[size_t] len: u32, name: u32) -> i32 {
     getenv_s_any(ctx, ret_len, buf, len, name, Width::Wide)
 }
 

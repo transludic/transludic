@@ -294,13 +294,13 @@ fn fullpath(ctx: &mut Context, wide: bool, buf: u32, rel: u32, size: u32) -> u32
 
 // Wine: dlls/msvcrt/dir.c _fullpath
 #[win32_derive::dllexport(cdecl)]
-pub fn _fullpath(ctx: &mut Context, buf: u32, rel: u32, size: u32) -> u32 {
+pub fn _fullpath(ctx: &mut Context, buf: u32, rel: u32, #[size_t] size: u32) -> u32 {
     fullpath(ctx, false, buf, rel, size)
 }
 
 // Wine: dlls/msvcrt/dir.c _wfullpath
 #[win32_derive::dllexport(cdecl)]
-pub fn _wfullpath(ctx: &mut Context, buf: u32, rel: u32, size: u32) -> u32 {
+pub fn _wfullpath(ctx: &mut Context, buf: u32, rel: u32, #[size_t] size: u32) -> u32 {
     fullpath(ctx, true, buf, rel, size)
 }
 
