@@ -870,9 +870,10 @@ fn localhost_hostent(ctx: &mut Context) -> u32 {
     let at = |field: u32| h.wrapping_add(field);
     crate::guest::write_ptr(ctx, h, name.into());
     crate::guest::write_ptr(ctx, at(size), aliases.into());
-    ctx.memory.write::<u16>(at(2 * size), 2); // AF_INET
-    ctx.memory.write::<u16>(at(2 * size + 2), 4);
-    crate::guest::write_ptr(ctx, at(3 * size), list.into());
+    ctx.memory.write::<u16>(at(size.wrapping_mul(2)), 2); // AF_INET
+    ctx.memory
+        .write::<u16>(at(size.wrapping_mul(2).wrapping_add(2)), 4);
+    crate::guest::write_ptr(ctx, at(size.wrapping_mul(3)), list.into());
     crate::guest::write_ptr(ctx, list, addr.into());
     ctx.memory
         .write::<u32>(addr, u32::from_le_bytes([127, 0, 0, 1]));
