@@ -17,6 +17,7 @@ use crate::guest;
 
 mod codec;
 mod format;
+mod hbitmap;
 mod image;
 mod lock;
 mod stream;
@@ -43,6 +44,7 @@ pub const EXPORTS: &[&str] = &[
     "GdipFree",
     "GdipCreateBitmapFromScan0",
     "GdipCreateBitmapFromStream",
+    "GdipCreateBitmapFromHBITMAP",
     "GdipCloneImage",
     "GdipDisposeImage",
     "GdipGetImageWidth",
@@ -324,4 +326,19 @@ pub fn GdipBitmapUnlockBits(ctx: &mut Context, bitmap: Uptr, data: Uptr) -> u32 
 #[win32_derive::dllexport]
 pub fn GdipCreateBitmapFromStream(ctx: &mut Context, stream: Uptr, bitmap: Uptr) -> u32 {
     stream::from_stream(ctx, stream, bitmap)
+}
+
+/// Recorded rows `HBITMAP` of gdip22.c; the format for each depth: Wine:
+/// dlls/gdiplus/tests/image.c (test_GdipCreateBitmapFromHBITMAP). faked!: the palette argument
+/// isn't used.
+#[win32_derive::dllexport]
+pub fn GdipCreateBitmapFromHBITMAP(ctx: &mut Context, hbm: Uptr, hpal: Uptr, bitmap: Uptr) -> u32 {
+    if hpal.0 != 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "gdiplus",
+            "GdipCreateBitmapFromHBITMAP: the HPALETTE is not used"
+        );
+    }
+    hbitmap::from_hbitmap(ctx, hbm, bitmap)
 }
