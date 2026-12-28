@@ -536,6 +536,7 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
             crate::calls64::name_at(last),
             all.join(" ")
         );
+        crate::calls64::say_read();
         // Safety: ends the process.
         unsafe { libc::_exit(101) };
     }
@@ -546,6 +547,7 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
             at - alias,
             crate::calls64::name_at(last)
         );
+        crate::calls64::say_read();
         // Safety: ends the process.
         unsafe { libc::_exit(101) };
     }
@@ -569,6 +571,7 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
             crate::calls64::running().unwrap_or("none on this thread")
         );
         line.say();
+        // (No say_read: it allocates, and the fault may be in malloc itself.)
     }
     // Safety: OLD was filled before this handler was installed and isn't written since.
     unsafe {

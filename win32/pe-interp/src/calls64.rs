@@ -59,9 +59,10 @@ fn state(name: &str) -> Option<State64> {
     i.ok().map(|i| winapi::STATES64[i].1)
 }
 
-/// The functions called that are right by reading only.
+/// The functions called that are right by reading only. (A crash says it too, before it ends the
+/// process without atexit's functions.)
 #[cfg(unix)]
-extern "C" fn say_read() {
+pub extern "C" fn say_read() {
     let Some(calls) = CALLS.get() else { return };
     let names: Vec<&str> = calls
         .iter()
@@ -180,7 +181,7 @@ fn note(ctx: &Context, call: &Call) {
         }
         if winapi::vulkan_1::mapped_by_driver(v) {
             let what = format!(
-                "pe-interp: {}: argument {} is memory mapped by Vulkan ({v:#x}), which our functions can't reach yet (deusex-web issue 3571)",
+                "pe-interp: {}: argument {} is memory mapped by Vulkan ({v:#x}), which our functions can't reach yet (issue 3571)",
                 call.name,
                 i + 1
             );
