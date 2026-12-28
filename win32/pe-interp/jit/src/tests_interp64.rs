@@ -1923,6 +1923,11 @@ fn locked_instructions_are_atomic() {
 
 const BUILTIN_AT: u32 = 0x7ff0_1000;
 
+thread_local! {
+    /// How often a callback came back to `calls_back`.
+    static CAME_BACK: Cell<u32> = const { Cell::new(0) };
+}
+
 /// Our function: 1 for 0, else what the program's own at rdx makes of the number, and 100.
 fn calls_back(ctx: &mut Context) -> Cont {
     assert_eq!(ctx.pop64(), runtime::RETURN_FROM_X86_ADDR32 as u64);
@@ -1932,6 +1937,7 @@ fn calls_back(ctx: &mut Context) -> Cont {
         let f = ctx.indirect32(f);
         let saved = ctx.cpu64.regs.rsp;
         ctx.call_x64(f, &[n]);
+        CAME_BACK.set(CAME_BACK.get() + 1);
         ctx.cpu64.regs.rsp = saved;
         ctx.cpu64.regs.rax += 100;
     }
@@ -1990,6 +1996,77 @@ fn a_callback_in_a_callback() {
     }
     let r = &guest.ctx.cpu64.regs;
     assert_eq!((r.rax, r.rbx, r.rsp), (g, 0x1234, l.top + 8));
+}
+
+/// A longjmp out of callbacks, `deep` of them: the functions of ours between it and the setjmp
+/// don't go on, and the program does, up to its return (runtime `left_callback64`).
+#[test]
+fn a_longjmp_out_of_a_callback() {
+    let l = lay();
+    let mut guest = Guest::new(&l, &[(l.base as u32 + 16, run64 as FuncFn)]);
+    guest.ctx.blocks = CodeMap::made(&[
+        (BUILTIN_AT, calls_back as ContFn),
+        (
+            runtime::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as ContFn,
+        ),
+    ]);
+    for deep in 1..4u32 {
+        let program = move |a: &mut A, l: &Lay| {
+            let mut f = a.create_label();
+            let (mut out, mut main, mut landed) =
+                (a.create_label(), a.create_label(), a.create_label());
+            a.jmp(main)?;
+            a.db(&[0xcc; 14])?;
+            // f(n): f(n - 1) through our function, or the longjmp.
+            a.set_label(&mut f)?;
+            a.dec(ecx)?;
+            a.je(out)?;
+            a.sub(rsp, 0x28)?;
+            a.lea(rdx, qword_ptr(f))?;
+            a.call(qword_ptr(l.data))?;
+            a.int3()?;
+            a.set_label(&mut out)?;
+            a.mov(rsp, qword_ptr(l.data + 8))?;
+            a.jmp(landed)?;
+            a.set_label(&mut main)?;
+            a.mov(rax, BUILTIN_AT as u64)?;
+            a.mov(qword_ptr(l.data), rax)?;
+            // The thread's stack, in the TEB.
+            a.mov(rax, l.top + 0x200)?;
+            a.mov(qword_ptr(l.data + GS + 8), rax)?;
+            a.mov(rax, l.top - 0x4000)?;
+            a.mov(qword_ptr(l.data + GS + 16), rax)?;
+            a.sub(rsp, 0x28)?;
+            a.mov(qword_ptr(l.data + 8), rsp)?;
+            a.lea(rdx, qword_ptr(f))?;
+            a.mov(ecx, deep)?;
+            a.call(qword_ptr(l.data))?;
+            a.int3()?;
+            a.set_label(&mut landed)?;
+            a.xor(ecx, ecx)?;
+            a.call(qword_ptr(l.data))?;
+            a.lea(rbx, qword_ptr(rax + 0x40))?;
+            a.add(rsp, 0x28)?;
+            a.ret()
+        };
+        CAME_BACK.set(0);
+        let (_, end) = run_one(&mut guest, case("longjmp", program));
+        assert_eq!((end, CAME_BACK.get()), (None, 0), "{deep} deep");
+        let r = &guest.ctx.cpu64.regs;
+        assert_eq!((r.rax, r.rbx, r.rsp), (1, 0x41, l.top + 8), "{deep} deep");
+    }
+    // A return address that a function of ours would cut to 32 bits.
+    let program = |a: &mut A, l: &Lay| {
+        a.mov(rax, l.base + (1 << 32))?;
+        a.push(rax)?;
+        a.xor(ecx, ecx)?;
+        a.mov(eax, BUILTIN_AT)?;
+        a.jmp(rax)
+    };
+    let (_, end) = run_one(&mut guest, case("a return above 4 GB", program));
+    let want = format!("no code at {:#x}", l.base + (1 << 32));
+    assert!(end.as_ref().is_some_and(|m| m.contains(&want)), "{end:?}");
 }
 
 thread_local! {

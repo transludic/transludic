@@ -237,13 +237,17 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                     return pc;
                 }
                 if ctx.find_block(pc).is_some() {
-                    // TODO(lane/callback64): here and after the call, leave if left_callback64().
+                    // A longjmp left the callback this runs: call_x64's to handle.
+                    if ctx.left_callback64() {
+                        return pc;
+                    }
+                    returns_below_4g(ctx, from);
                     ctx.cpu.fpu.to_plain();
                     pc = match BUILTIN.get() {
                         Some(f) => f(ctx, pc),
-                        None => ctx.dispatch(pc),
+                        None => ctx.builtin_caught64(pc),
                     };
-                    if entry.left_by_call(ctx, pc) {
+                    if entry.left_by_call(ctx, pc) || ctx.left_callback64() {
                         return pc;
                     }
                     (last, called) = (None, false);
@@ -325,6 +329,18 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
             break;
         }
         last = Some(b);
+    }
+}
+
+/// A function of ours answers with 32 bits of its return address: another half than 0 ends the
+/// run here, at the call.
+fn returns_below_4g(ctx: &Context, from: u32) {
+    let rsp = ctx.cpu64.regs.rsp;
+    if isa64::readable(ctx, rsp) {
+        let to = ctx.memory.read::<u64>(rsp as u32);
+        if to >> 32 != 0 {
+            isa64::no_code(ctx, to, from);
+        }
     }
 }
 
