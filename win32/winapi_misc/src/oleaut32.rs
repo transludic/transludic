@@ -9,6 +9,8 @@ use runtime::Context;
 
 mod date;
 pub use date::*;
+mod date_typelib;
+pub use date_typelib::*;
 mod errorinfo;
 pub use errorinfo::*;
 mod numparse_wine;
@@ -22,6 +24,20 @@ pub use variant_ops::*;
 #[cfg(test)]
 #[path = "oleaut32/tests_date.rs"]
 mod tests_date;
+#[cfg(test)]
+#[path = "oleaut32/tests_date_typelib.rs"]
+mod tests_date_typelib;
+#[cfg(test)]
+#[path = "oleaut32/tests_doom_rev1.rs"]
+mod tests_doom_rev1;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_sys_alloc_string_len.rs"]
+mod tests_sys_alloc_string_len;
+
+#[cfg(all(test, feature = "x64"))]
+#[path = "oleaut32/tests_sys_alloc_string_len_x64.rs"]
+mod tests_sys_alloc_string_len_x64;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_variant_ops.rs"]
@@ -58,6 +74,14 @@ mod tests_var_i8;
 #[cfg(test)]
 #[path = "oleaut32/tests_safearray_record.rs"]
 mod tests_safearray_record;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_w64.rs"]
+mod tests_w64;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_w64_review1.rs"]
+mod tests_w64_review1;
 
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
@@ -245,7 +269,14 @@ pub fn ordinal9(ctx: &mut Context, pvarg: u32) -> u32 {
         return DISP_E_BADVARTYPE;
     }
     let mut hr = 0; // S_OK
-    if vt & VT_BYREF == 0 {
+    // A 64-bit program's pointer value is 8 bytes: one above 4 GB is nothing of ours to free.
+    let foreign = ctx.cpu.long_mode()
+        && (vt & VT_ARRAY != 0 || matches!(vt, VT_BSTR | VT_DISPATCH | VT_UNKNOWN))
+        && word(ctx, pvarg.wrapping_add(12)).is_some_and(|upper| upper != 0);
+    if foreign && vt & VT_BYREF == 0 {
+        crate::guest::bad_pointer("VariantClear", value);
+    }
+    if vt & VT_BYREF == 0 && !foreign {
         if vt & VT_ARRAY != 0 {
             hr = SafeArrayDestroy(ctx, value);
         } else if vt == VT_BSTR {
@@ -339,7 +370,7 @@ pub fn ordinal5(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
     if new == 0 {
         return 0;
     }
-    crate::guest::write_bytes(&mut ctx.memory, pbstr, &new.to_le_bytes());
+    crate::guest::write_ptr(ctx, pbstr, new.into());
     1
 }
 
@@ -374,7 +405,7 @@ pub fn ordinal3(ctx: &mut Context, pbstr: u32, psz: u32) -> u32 {
         return 0;
     }
     ordinal6(ctx, old);
-    if !crate::guest::write_user(&mut ctx.memory, pbstr, &new.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pbstr, new.into()) {
         ordinal6(ctx, new);
         return 0;
     }
@@ -506,12 +537,16 @@ pub fn ordinal10(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     const VT_CLSID: u16 = 72;
     const VT_ARRAY: u16 = 0x2000;
     const VT_BYREF: u16 = 0x4000;
-    let Some(src) = crate::guest::user_bytes(&ctx.memory, pvargSrc, 16)
-        .and_then(|b| <[u8; 16]>::try_from(b).ok())
-    else {
+    // A VARIANT is 16 bytes, in a 64-bit program 24.
+    let wide = ctx.cpu.long_mode();
+    let size: usize = if wide { 24 } else { 16 };
+    let mut src = [0u8; 24];
+    let Some(theirs) = crate::guest::user_bytes(&ctx.memory, pvargSrc, size) else {
         crate::guest::bad_pointer("VariantCopy", pvargSrc);
         return DISP_E_BADVARTYPE;
     };
+    src.iter_mut().zip(theirs).for_each(|(d, s)| *d = *s);
+    let src = src.get(..size).unwrap_or_default();
     let word = |at: std::ops::Range<usize>| {
         src.get(at)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
@@ -524,7 +559,7 @@ pub fn ordinal10(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     if pvargSrc == pvargDest {
         return 0;
     }
-    let Some(dest_vt) = crate::guest::user_bytes(&ctx.memory, pvargDest, 16)
+    let Some(dest_vt) = crate::guest::user_bytes(&ctx.memory, pvargDest, size)
         .and_then(|b| b.get(..2))
         .and_then(|b| <[u8; 2]>::try_from(b).ok())
         .map(u16::from_le_bytes)
@@ -540,21 +575,29 @@ pub fn ordinal10(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     if hr != 0 {
         return hr;
     }
-    crate::guest::write_user(&mut ctx.memory, pvargDest, &src);
+    crate::guest::write_user(&mut ctx.memory, pvargDest, src);
     if vt & VT_BYREF != 0 {
         return 0;
     }
     let value = word(8..12);
+    // A pointer above 4 GB is copied whole and is nothing of ours to copy or AddRef.
+    if wide
+        && word(12..16) != 0
+        && (vt & VT_ARRAY != 0 || matches!(vt, VT_BSTR | VT_DISPATCH | VT_UNKNOWN))
+    {
+        if vt == VT_DISPATCH || vt == VT_UNKNOWN {
+            return 0;
+        }
+        crate::guest::bad_pointer("VariantCopy", value);
+        crate::guest::write_user(&mut ctx.memory, pvargDest, &0u16.to_le_bytes());
+        return 0x8007_0057; // E_INVALIDARG
+    }
     match vt {
         VT_BSTR => {
             // A NULL BSTR copies as an empty one (SysAllocStringByteLen(NULL, 0)).
             let n = ordinal149(ctx, value);
             let copy = ordinal150(ctx, value, n);
-            crate::guest::write_user(
-                &mut ctx.memory,
-                pvargDest.wrapping_add(8),
-                &copy.to_le_bytes(),
-            );
+            crate::guest::write_ptr(ctx, pvargDest.wrapping_add(8), copy.into());
             if copy == 0 {
                 return E_OUTOFMEMORY;
             }

@@ -243,7 +243,7 @@ fn tls_get_set_free_concurrent_without_teb_aliasing() {
             assert!(super::TlsFree(&mut ctx, slot));
             for i in 0..WORKERS {
                 ctx.cpu.regs.fs_base = TEB_BASE + (i as u32) * TEB_STRIDE;
-                assert_eq!(super::TlsGetValue(&mut ctx, slot), 0);
+                assert_eq!(super::TlsGetValue(&mut ctx, slot).low(), 0);
             }
         },
     );

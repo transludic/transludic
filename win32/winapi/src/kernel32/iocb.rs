@@ -48,6 +48,7 @@ pub(super) fn note_overlapped(handle: u32) {
 
 /// CreateFile opened `handle` with FILE_FLAG_OVERLAPPED (iocp.rs: only such a file gets a port).
 pub(super) fn is_overlapped(handle: u32) -> bool {
+    let handle = crate::handle::key_of(handle);
     OVERLAPPED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -82,7 +83,7 @@ pub fn BindIoCompletionCallback(
     Function: u32,
     _Flags: u32,
 ) -> bool {
-    let raw = FileHandle.to_raw();
+    let raw = crate::handle::key_of(FileHandle.to_raw());
     if !matches!(lock().objects.get(FileHandle), Some(Object::File(_))) {
         set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
@@ -108,6 +109,7 @@ pub fn BindIoCompletionCallback(
 /// ioqueue_thread_proc: the callback gets RtlNtStatusToDosError(status) and, unless the status is
 /// STATUS_SUCCESS, 0 bytes.
 pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
+    let handle = crate::handle::key_of(handle);
     // A completion port associated with the handle gets a packet too (iocp.rs).
     super::iocp::completed(ctx, handle, ov, status, bytes);
     let Some(func) = BOUND

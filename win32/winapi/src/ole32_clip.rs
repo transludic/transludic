@@ -63,6 +63,7 @@ const CF_OEMTEXT: u32 = 7;
 const CF_UNICODETEXT: u32 = 13;
 const CF_ENHMETAFILE: u32 = 14;
 const CF_HDROP: u32 = 15;
+const CF_LOCALE: u32 = 16;
 
 /// IDataObject's vtable slots (objidl.idl).
 const ADDREF: u32 = 1;
@@ -557,7 +558,8 @@ pub fn uninitialize() {
 // Wine: dlls/ole32/clipboard.c get_tymed_from_nonole_cf
 fn tymed_of_nonole_cf(cf: u32) -> u32 {
     match cf {
-        0xc000.. | CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_HDROP => {
+        // (CF_LOCALE: Windows' answer, a todo_wine line of ole32's clipboard.c.)
+        0xc000.. | CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_HDROP | CF_LOCALE => {
             TYMED_ISTREAM | TYMED_HGLOBAL
         }
         CF_ENHMETAFILE => TYMED_ENHMF,

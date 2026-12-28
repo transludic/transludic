@@ -38,7 +38,7 @@ fn fill(ctx: &mut runtime::Context, at: u32, len: u32, byte: u8) {
 }
 
 fn update(ctx: &mut runtime::Context, attr: u32, value: u32, size: u32) -> bool {
-    UpdateProcThreadAttribute(ctx, LIST, 0, attr, value, size, 0, 0)
+    UpdateProcThreadAttribute(ctx, LIST, 0, attr, value, crate::Uptr(size.into()), 0, 0)
 }
 
 fn expect_entry(ctx: &mut runtime::Context, i: u32, attr: u32, size: u32, value: u32) {

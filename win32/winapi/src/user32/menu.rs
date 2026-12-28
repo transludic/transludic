@@ -47,11 +47,11 @@ const MENU_BASE: u32 = 0x00e0_0004;
 const ERROR_INVALID_MENU_HANDLE: u32 = 1401;
 
 #[derive(Clone, Default)]
-struct Item {
-    f_type: u32,
-    f_state: u32,
-    id: u32,
-    submenu: u32,
+pub(super) struct Item {
+    pub(super) f_type: u32,
+    pub(super) f_state: u32,
+    pub(super) id: u32,
+    pub(super) submenu: u32,
     /// None: no text (a separator, bitmap or owner-drawn item).
     text: Option<Vec<u16>>,
     /// dwItemData (MIIM_DATA; MF_OWNERDRAW's argument).
@@ -64,11 +64,11 @@ struct Item {
 }
 
 #[derive(Default)]
-struct Menu {
+pub(super) struct Menu {
     popup: bool,
     /// MF_SYSMENU: a window's system menu or its popup (GetSystemMenu).
     sys: bool,
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
     /// MENUINFO's dwStyle, cyMax, hbrBack, dwContextHelpID and dwMenuData (Get/SetMenuInfo).
     style: u32,
     cy_max: u32,
@@ -83,14 +83,14 @@ struct Menu {
 }
 
 #[derive(Default)]
-struct Menus {
-    menus: BTreeMap<u32, Menu>,
+pub(super) struct Menus {
+    pub(super) menus: BTreeMap<u32, Menu>,
     next: u32,
 }
 
 static MENUS: Mutex<Option<Menus>> = Mutex::new(None);
 
-fn with_menus<R>(f: impl FnOnce(&mut Menus) -> R) -> R {
+pub(super) fn with_menus<R>(f: impl FnOnce(&mut Menus) -> R) -> R {
     let mut m = MENUS.lock().unwrap_or_else(|e| e.into_inner());
     f(m.get_or_insert_with(Menus::default))
 }

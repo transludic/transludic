@@ -405,7 +405,9 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;
-pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr};
+pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr, whole_size, win64_arg};
+#[cfg(feature = "x64")]
+pub use dllexport::{size32, size32_or_nothing};
 pub use handle::{HANDLE, Handles};
 // The type of the public `kernel32::State::process_heap` (com::new_object allocates from it).
 pub use heap::Heap;
@@ -629,6 +631,55 @@ pub fn run(exe: &EXEData) {
     start(&mut ctx, exe);
 }
 
+/// The recorded runs of ticket 3625 (Wine 12, 32- and 64-bit: the probes doom30.c, undec.c and
+/// more.c),
+/// for the tests of winapi and of the split-out crates.
+#[cfg(any(test, feature = "test-util"))]
+pub mod recorded3625 {
+    pub const DOOM: &str = include_str!("user32/testdata/doom30.wine.txt");
+    pub const DOOM64: &str = include_str!("user32/testdata/doom30.w64.wine.txt");
+    pub const UNDEC: &str = include_str!("user32/testdata/undec.wine.txt");
+    pub const UNDEC64: &str = include_str!("user32/testdata/undec.w64.wine.txt");
+    pub const MORE: &str = include_str!("user32/testdata/more.wine.txt");
+    pub const MORE64: &str = include_str!("user32/testdata/more.w64.wine.txt");
+
+    /// What follows "`label`: " on the `nth` line (from 0) that starts with it.
+    #[track_caller]
+    pub fn nth(text: &'static str, label: &str, nth: usize) -> &'static str {
+        let found = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(label)?.strip_prefix(": "))
+            .nth(nth);
+        match found {
+            Some(rest) => rest,
+            None => panic!("no row {label:?} number {nth}"),
+        }
+    }
+
+    /// What follows "`label`: " on the first line that starts with it.
+    #[track_caller]
+    pub fn row(text: &'static str, label: &str) -> &'static str {
+        nth(text, label, 0)
+    }
+
+    /// The picture under the row `label`: its 14 lines of 24 pixels.
+    #[track_caller]
+    pub fn picture(text: &'static str, label: &str) -> Vec<&'static str> {
+        let mut lines = text.lines();
+        let found = lines.any(|l| {
+            l.strip_prefix(label)
+                .is_some_and(|rest| rest.starts_with(": "))
+        });
+        assert!(found, "no row {label:?}");
+        let rows: Vec<&'static str> = lines.take(14).map(str::trim).collect();
+        assert!(
+            rows.len() == 14 && rows.iter().all(|r| r.len() == 24),
+            "no picture under {label:?}"
+        );
+        rows
+    }
+}
+
 /// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
 /// only code is a return address (`RET`) for the wrappers to jump to.
 // Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
@@ -685,6 +736,29 @@ pub mod test_util {
             _ => 0x2000 + n * 0x100,
         }
     }
+    /// A callback of 64-bit code (Win64: rcx, rdx, r8, r9): it leaves its four register
+    /// arguments, 8 bytes each, at SEEN_64 (also for a thread without ON_CALLBACK), returns 1,
+    /// and runs ON_CALLBACK (address CALLBACK_64, no stack slots), which may set rax instead.
+    #[cfg(feature = "x64")]
+    pub const CALLBACK_64: u32 = 0x1700;
+    #[cfg(feature = "x64")]
+    pub const SEEN_64: u32 = 0x3800;
+    #[cfg(feature = "x64")]
+    fn callback_64(ctx: &mut Context) -> Cont {
+        let r = &ctx.cpu64.regs;
+        let args = [r.rcx, r.rdx, r.r8, r.r9];
+        for (k, v) in (0u32..).zip(args) {
+            ctx.memory.write::<u64>(SEEN_64 + 8 * k, v);
+        }
+        ctx.cpu64.regs.rax = 1;
+        let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
+        if let Some(f) = f.as_mut() {
+            f(ctx, CALLBACK_64, [0; 5]);
+        }
+        ON_CALLBACK.with(|c| *c.borrow_mut() = f);
+        ctx.cpu64.regs.rsp += 8; // the return address (to the host)
+        Cont(ret, 0)
+    }
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -709,7 +783,7 @@ pub mod test_util {
         ctx.return_from_x86()
     }
     /// In address order, as the code map's binary-search fallback needs (issue 0767).
-    static BLOCKS: [(u32, ContFn); 14] = [
+    static BLOCKS: &[(u32, ContFn)] = &[
         (RET, ret),
         (CALLBACK_A, callback_at::<CALLBACK_A, 5>),
         (CALLBACK_B, callback_at::<CALLBACK_B, 5>),
@@ -717,6 +791,8 @@ pub mod test_util {
         (CALLBACK_C, callback_at::<CALLBACK_C, 0>),
         (CALLBACK_1, callback_at::<CALLBACK_1, 1>),
         (CALLBACK_3, callback_at::<CALLBACK_3, 3>),
+        #[cfg(feature = "x64")]
+        (CALLBACK_64, callback_64),
         (CALLBACK_0, callback_at::<CALLBACK_0, 0>),
         (CALLBACK_2, callback_at::<CALLBACK_2, 2>),
         (CALLBACK_5, callback_at::<CALLBACK_5, 5>),
@@ -786,7 +862,7 @@ pub mod test_util {
             0,
             1,
             mem,
-            runtime::CodeMap::made(&BLOCKS),
+            runtime::CodeMap::made(BLOCKS),
             runtime::CodeMap::EMPTY,
         );
         ctx.cpu.regs.esp = STACK;

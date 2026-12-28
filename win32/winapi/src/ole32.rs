@@ -1,6 +1,8 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
+mod app_calls;
+pub use app_calls::*;
 mod dragdrop;
 pub use dragdrop::*;
 mod malloc;
@@ -10,7 +12,11 @@ pub use propvariant::*;
 mod security;
 pub use security::*;
 #[cfg(test)]
+mod tests_app_calls;
+#[cfg(test)]
 mod tests_com_misc;
+#[cfg(test)]
+mod tests_doom_rev1;
 #[cfg(test)]
 mod tests_malloc;
 #[cfg(test)]
@@ -290,7 +296,11 @@ pub fn CoRegisterMessageFilter(
     })
     .unwrap_or(0);
     if lplpMessageFilter != 0 {
-        ctx.memory.write::<u32>(lplpMessageFilter, old);
+        if ctx.cpu.long_mode() {
+            ctx.memory.write::<u64>(lplpMessageFilter, old.into());
+        } else {
+            ctx.memory.write::<u32>(lplpMessageFilter, old);
+        }
     } else if old != 0 {
         crate::ole32_inproc::call_method(ctx, old, 2, &[]);
     }
@@ -435,19 +445,29 @@ pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
     }
     // A STGMEDIUM in the null page, or past guest memory, is a bad pointer (Windows faults):
     // nothing is freed, Released or reset.
-    let Some(m) = crate::guest::user_bytes(&ctx.memory, pmedium, 12)
-        .and_then(|b| <[u8; 12]>::try_from(b).ok())
-    else {
+    // A 64-bit program's is 24 bytes, its two pointers at +8 and +16 (gdi32's
+    // testdata/layouts3.w64.wine.txt "STGMEDIUM").
+    let wide = ctx.cpu.long_mode();
+    let size: usize = if wide { 24 } else { 12 };
+    let Some(m) = crate::guest::user_bytes(&ctx.memory, pmedium, size) else {
         crate::guest::bad_pointer("ReleaseStgMedium", pmedium);
         return;
     };
-    let word = |at: std::ops::Range<usize>| {
-        m.get(at)
+    let word = |at: usize| {
+        m.get(at..at.saturating_add(4))
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map_or(0, u32::from_le_bytes)
     };
-    let (tymed, handle, unk) = (word(0..4), word(4..8), word(8..12));
-    let mine = unk == 0 && handle != 0;
+    let (handle_at, unk_at) = if wide { (8, 16) } else { (4, 8) };
+    let (tymed, mut handle, unk) = (word(0), word(handle_at), word(unk_at));
+    // A pointer above 4 GB is nothing of ours: neither freed nor called.
+    let (far_handle, far_unk) = (wide && word(12) != 0, wide && word(20) != 0);
+    if far_handle {
+        crate::guest::bad_pointer("ReleaseStgMedium", handle);
+        handle = 0;
+    }
+    let releaser = unk != 0 || far_unk;
+    let mine = !releaser && handle != 0;
     match tymed {
         TYMED_HGLOBAL if mine => {
             crate::kernel32::GlobalFree(ctx, crate::Ptr::new(handle));
@@ -457,7 +477,7 @@ pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
             crate::guest::bad_pointer("ReleaseStgMedium", handle);
         }
         TYMED_FILE if handle != 0 => {
-            if unk == 0 {
+            if !releaser {
                 crate::kernel32::DeleteFileW(ctx, crate::Ptr::new(handle));
             }
             CoTaskMemFree(ctx, handle);
@@ -487,13 +507,11 @@ pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
         _ => {}
     }
     crate::guest::write_user(&mut ctx.memory, pmedium, &0u32.to_le_bytes());
-    if unk != 0 {
-        guest_method(ctx, unk, RELEASE, &[]);
-        crate::guest::write_user(
-            &mut ctx.memory,
-            pmedium.wrapping_add(8),
-            &0u32.to_le_bytes(),
-        );
+    if releaser {
+        if !far_unk {
+            guest_method(ctx, unk, RELEASE, &[]);
+        }
+        crate::guest::write_ptr(ctx, pmedium.wrapping_add(unk_at as u32), 0);
     }
 }
 
@@ -1157,7 +1175,7 @@ pub fn CoInitializeEx(ctx: &mut Context, _pvReserved: u32, dwCoInit: u32) -> u32
 // provenance: wine-informed dlls/combase/malloc.c allocator_Alloc
 // Wine: dlls/combase/malloc.c allocator_Alloc (HeapAlloc(GetProcessHeap()))
 #[win32_derive::dllexport]
-pub fn CoTaskMemAlloc(ctx: &mut Context, cb: u32) -> u32 {
+pub fn CoTaskMemAlloc(ctx: &mut Context, #[size_t] cb: u32) -> u32 {
     let heap = crate::kernel32::GetProcessHeap(ctx);
     crate::kernel32::HeapAlloc(ctx, heap, crate::kernel32::HEAP_FLAGS::empty(), cb)
 }
@@ -1166,7 +1184,7 @@ pub fn CoTaskMemAlloc(ctx: &mut Context, cb: u32) -> u32 {
 // provenance: wine-informed dlls/combase/malloc.c allocator_Realloc
 // Wine: dlls/combase/malloc.c allocator_Realloc
 #[win32_derive::dllexport]
-pub fn CoTaskMemRealloc(ctx: &mut Context, pv: u32, cb: u32) -> u32 {
+pub fn CoTaskMemRealloc(ctx: &mut Context, pv: u32, #[size_t] cb: u32) -> u32 {
     let heap = crate::kernel32::GetProcessHeap(ctx);
     let none = crate::kernel32::HEAP_FLAGS::empty();
     if pv == 0 {
@@ -1271,11 +1289,11 @@ pub fn StringFromCLSID(ctx: &mut Context, rclsid: u32, lplpsz: u32) -> u32 {
     }
     let buf = CoTaskMemAlloc(ctx, CHARS_IN_GUID.wrapping_mul(2));
     if buf == 0 {
-        crate::guest::write_user(&mut ctx.memory, lplpsz, &0u32.to_le_bytes());
+        crate::guest::write_ptr(ctx, lplpsz, 0);
         return E_OUTOFMEMORY;
     }
     StringFromGUID2(ctx, rclsid, buf, CHARS_IN_GUID as i32);
-    if !crate::guest::write_user(&mut ctx.memory, lplpsz, &buf.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, lplpsz, buf.into()) {
         CoTaskMemFree(ctx, buf);
         crate::guest::bad_pointer("StringFromCLSID", lplpsz);
         return E_INVALIDARG;
@@ -1420,7 +1438,7 @@ pub fn CreateStreamOnHGlobal(
 pub fn GetHGlobalFromStream(ctx: &mut Context, pstm: u32, phglobal: u32) -> u32 {
     let r = crate::ole32_stg::get_hglobal_from_stream(ctx, pstm, phglobal);
     if phglobal != 0 {
-        crate::guest::write_user(&mut ctx.memory, phglobal, &r.unwrap_or(0).to_le_bytes());
+        crate::guest::write_ptr(ctx, phglobal, r.unwrap_or(0).into());
     }
     r.err().unwrap_or(0)
 }
@@ -1454,9 +1472,9 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
     if phglobal == 0 {
         return E_INVALIDARG;
     }
-    crate::guest::write_user(&mut ctx.memory, phglobal, &0u32.to_le_bytes());
+    crate::guest::write_ptr(ctx, phglobal, 0);
     if let Some(h) = crate::ole32_stg::hglobal_of_lockbytes(plkbyt) {
-        crate::guest::write_user(&mut ctx.memory, phglobal, &h.to_le_bytes());
+        crate::guest::write_ptr(ctx, phglobal, h.into());
         return if h == 0 { E_INVALIDARG } else { 0 };
     }
     // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole.
@@ -1471,7 +1489,7 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         if h == 0 {
             out = E_INVALIDARG;
         } else {
-            crate::guest::write_user(&mut ctx.memory, phglobal, &h.to_le_bytes());
+            crate::guest::write_ptr(ctx, phglobal, h.into());
             let p = crate::kernel32::GlobalLock(ctx, h);
             out = guest_method(ctx, plkbyt, 3, &[0, 0, p, size, st.wrapping_add(72)])
                 .unwrap_or(0x8000_4005);
@@ -1805,6 +1823,9 @@ mod refusal_tests;
 #[cfg(test)]
 #[path = "ole32_run_tests.rs"]
 mod run_tests;
+#[cfg(test)]
+#[path = "ole32_w64_tests.rs"]
+mod w64_tests;
 
 #[cfg(test)]
 #[path = "ole32_propvariant_tests.rs"]

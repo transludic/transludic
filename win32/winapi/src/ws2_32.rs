@@ -10,6 +10,7 @@
 
 #![allow(non_snake_case, unused_variables)]
 
+use crate::Uptr;
 use runtime::Context;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -290,15 +291,22 @@ pub fn select(
 // provenance: wine-informed dlls/ws2_32/socket.c __WSAFDIsSet
 // Wine: dlls/ws2_32/socket.c __WSAFDIsSet
 #[win32_derive::dllexport]
-pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+pub fn __WSAFDIsSet(ctx: &mut Context, fd: Uptr, set: u32) -> i32 {
     #[cfg(all(unix, not(target_family = "wasm")))]
     if net::sock::on() {
-        return net::select::is_set(ctx, fd, set) as i32;
+        // (No socket's value has more than 32 bits.)
+        return u32::try_from(fd.0).is_ok_and(|fd| net::select::is_set(ctx, fd, set)) as i32;
     }
-    let n = ctx.memory.read::<u32>(set).min(64);
-    (0..n)
-        .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
-        .any(|a| ctx.memory.read::<u32>(a) == fd) as i32
+    let Some(n) =
+        crate::guest::user_bytes(&ctx.memory, set, 4).map(|_| ctx.memory.read::<u32>(set))
+    else {
+        return 0;
+    };
+    // fd_array is at +4, in a 64-bit program at +8 with 8-byte SOCKETs, compared whole.
+    let size = crate::guest::ptr_size(ctx);
+    (0..n.min(64))
+        .filter_map(|i| set.checked_add(size)?.checked_add(i.checked_mul(size)?))
+        .any(|a| crate::guest::read_ptr(ctx, a) == Some(fd.0)) as i32
 }
 // provenance: wine-informed dlls/ws2_32/socket.c ioctlsocket
 // Wine: dlls/ws2_32/socket.c ioctlsocket (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
@@ -433,7 +441,7 @@ pub fn getaddrinfo(
     pHints: u32,
     ppResult: u32,
 ) -> i32 {
-    if ppResult != 0 && !crate::guest::write_user(&mut ctx.memory, ppResult, &0u32.to_le_bytes()) {
+    if ppResult != 0 && !crate::guest::write_ptr(ctx, ppResult, 0) {
         crate::guest::bad_pointer("getaddrinfo", ppResult);
     }
     // Microsoft first: WSANOTINITIALISED before WSAStartup, whatever the arguments (Windows
@@ -1177,7 +1185,7 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
 // Wine: dlls/ws2_32/socket.c __WSAFDIsSet
 /// __WSAFDIsSet (ordinal 151).
 #[win32_derive::dllexport]
-pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
+pub fn ordinal151(ctx: &mut Context, s: Uptr, set: u32) -> i32 {
     __WSAFDIsSet(ctx, s, set)
 }
 

@@ -115,6 +115,7 @@ pub(super) fn forget(handle: u32) {
 }
 
 fn opened(handle: u32) -> Option<Opened> {
+    let handle = crate::handle::key_of(handle);
     let guard = OPENED.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().and_then(|m| m.get(&handle)).copied()
 }

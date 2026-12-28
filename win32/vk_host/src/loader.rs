@@ -11,9 +11,17 @@ use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-/// The loader library, or a driver that can stand in for it.
+/// The loader library, or a driver that can stand in for it. macOS finds neither by its name alone
+/// where Homebrew puts them: /opt/homebrew on Apple silicon, /usr/local on Intel.
 const LIBRARIES: &[&CStr] = if cfg!(target_os = "macos") {
-    &[c"libvulkan.1.dylib", c"libMoltenVK.dylib"]
+    &[
+        c"libvulkan.1.dylib",
+        c"/opt/homebrew/lib/libvulkan.1.dylib",
+        c"/usr/local/lib/libvulkan.1.dylib",
+        c"libMoltenVK.dylib",
+        c"/opt/homebrew/lib/libMoltenVK.dylib",
+        c"/usr/local/lib/libMoltenVK.dylib",
+    ]
 } else {
     &[c"libvulkan.so.1"]
 };
@@ -62,15 +70,28 @@ pub fn open() -> bool {
 }
 
 fn load() -> Option<Library> {
-    for name in LIBRARIES {
+    open_first(LIBRARIES)
+}
+
+/// The first of these that is a Vulkan library, its functions put in the slots.
+fn open_first(names: &[&CStr]) -> Option<Library> {
+    let mut why = Vec::new();
+    for name in names {
         // SAFETY: runs the library's constructors, as any program linked with it does.
         let p = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if p.is_null() {
+            // SAFETY: dlerror returns null or a string valid until this thread's next dl call.
+            let e = unsafe {
+                let e = libc::dlerror();
+                (!e.is_null()).then(|| CStr::from_ptr(e).to_string_lossy().into_owned())
+            };
+            why.push(e.unwrap_or_else(|| format!("{name:?} not opened")));
             continue;
         }
         let lib = Library(p);
         if lib.symbol("vkGetInstanceProcAddr").is_none() {
             log::error!("vulkan: {name:?} has no vkGetInstanceProcAddr, not used");
+            why.push(format!("{name:?} isn't Vulkan"));
             continue;
         }
         for (name, slot) in NAMES.iter().zip(&SLOTS) {
@@ -78,16 +99,12 @@ fn load() -> Option<Library> {
                 slot.store(f, Relaxed);
             }
         }
+        log::info!("vulkan: {name:?} opened");
         return Some(lib);
     }
-    // SAFETY: dlerror returns null or a string valid until this thread's next dl call.
-    let why = unsafe {
-        let e = libc::dlerror();
-        (!e.is_null()).then(|| CStr::from_ptr(e).to_string_lossy().into_owned())
-    };
     log::error!(
         "vulkan: no Vulkan loader on this machine ({}): no instance can be created",
-        why.unwrap_or_default()
+        why.join("; ")
     );
     None
 }
@@ -262,4 +279,18 @@ pub(crate) unsafe fn device_function<C: Caller>(
 /// Whether the library has the command, for the few that an old one may lack.
 pub(crate) fn exports(cmd: Cmd) -> bool {
     matches!(LIBRARY.get(), Some(Some(l)) if l.symbol(cmd.name()).is_some())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libraries_that_are_missing_or_not_vulkan_are_passed_over() {
+        let useless: [&CStr; 2] = [c"/nowhere/libvulkan.so.1", c"libc.so.6"];
+        assert!(open_first(&useless).is_none());
+        let [missing, not_vulkan] = useless;
+        // (libvulkan1 is needed by tests/layout.rs too.)
+        assert!(open_first(&[missing, not_vulkan, c"libvulkan.so.1"]).is_some());
+    }
 }

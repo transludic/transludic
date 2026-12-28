@@ -203,7 +203,10 @@ fn msg_wait_for_multiple_objects() {
                 }))
             });
             let me = crate::kernel32::GetCurrentThread(ctx);
-            assert_ne!(crate::kernel32::QueueUserAPC(ctx, CALLBACK_1, me, 0), 0);
+            assert_ne!(
+                crate::kernel32::QueueUserAPC(ctx, CALLBACK_1, me, crate::Uptr(0)),
+                0
+            );
             assert_eq!(msg_wait_ex(ctx, 0, QS_POSTMESSAGE, 0), WAIT_TIMEOUT);
 
             // But even with MWMO_ALERTABLE window events are preferred.

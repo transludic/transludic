@@ -561,6 +561,8 @@ fn query_dir(
     restart: bool,
     out: &mut [u8],
 ) -> Result<(), u32> {
+    // One cursor per directory object, whichever handle asks.
+    let handle = crate::handle::key_of(handle);
     let mut cursors = CURSORS.lock().unwrap_or_else(|e| e.into_inner());
     let cursors = cursors.get_or_insert_with(Default::default);
     let fresh = restart || cursors.get(&handle).is_none_or(|c| c.dir != dir);

@@ -53,6 +53,7 @@ const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
 const STATUS_ALREADY_COMMITTED: u32 = 0xc000_0021;
 const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
 const STATUS_FREE_VM_NOT_AT_BASE: u32 = 0xc000_009f;
+const STATUS_UNABLE_TO_FREE_VM: u32 = 0xc000_001a;
 const STATUS_MEMORY_NOT_ALLOCATED: u32 = 0xc000_00a0;
 const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
 const STATUS_INVALID_PARAMETER_3: u32 = 0xc000_00f1;
@@ -552,7 +553,7 @@ fn alloc_here(
             .saturating_sub(1)
             > limit
         {
-            let _ = super::VirtualFree(ctx, crate::Ptr::new(got), 0, MEM_RELEASE);
+            let _ = super::virtual_free(got, 0, MEM_RELEASE);
             return [STATUS_NO_MEMORY, base, size];
         }
     }
@@ -595,6 +596,12 @@ fn free_here(ctx: &mut Context, addr: u32, size: u32, ty: u32) -> [u32; 3] {
         return [STATUS_INVALID_PARAMETER, addr, size];
     }
     let whole = alloc_size(info.alloc_base);
+    // Bytes running past the allocation's end (testdata/sizes_plain.wine.txt
+    // "NtFreeVirtualMemory release of 0x100000: 0xc000001a").
+    let asked_end = u64::from(addr).saturating_add(u64::from(size));
+    if size != 0 && asked_end > u64::from(info.alloc_base).saturating_add(u64::from(whole)) {
+        return [STATUS_UNABLE_TO_FREE_VM, addr, size];
+    }
     // What goes: the pages from `base` through the last byte; with 0 bytes a release is the
     // whole allocation and a decommit reports 0 (Windows 10 1709 on; earlier the allocation).
     let freed = match (size, ty) {
@@ -617,12 +624,13 @@ fn free_here(ctx: &mut Context, addr: u32, size: u32, ty: u32) -> [u32; 3] {
     }
     super::set_last_error(0);
     // A decommit takes the bytes asked for (from `addr`); a release, or 0 bytes, the base.
-    let at = if ty == MEM_DECOMMIT && size != 0 {
-        addr
+    // VirtualFree releases a whole allocation: no size.
+    let (at, len) = if ty == MEM_DECOMMIT && size != 0 {
+        (addr, size)
     } else {
-        base
+        (base, 0)
     };
-    if !super::VirtualFree(ctx, crate::Ptr::new(at), size, ty) {
+    if !super::virtual_free(at, u64::from(len), ty) {
         let status = match super::last_error() {
             87 => STATUS_INVALID_PARAMETER,
             487 => STATUS_FREE_VM_NOT_AT_BASE,
@@ -726,14 +734,19 @@ fn remote(pid: u32, kind: u32, words: &[u32]) -> [u32; 3] {
     }
 }
 
-/// The u32 at a program's pointer, or None (where Windows faults).
+/// The PVOID or SIZE_T at a program's pointer, or None (where Windows faults). A 64-bit
+/// program's value past 4 GB is u32::MAX: no address or size that large can be had here.
 fn read_user(ctx: &Context, at: u32) -> Option<u32> {
-    let b = crate::guest::user_bytes(&ctx.memory, at, 4)?;
-    Some(u32::from_le_bytes(b.try_into().ok()?))
+    let v = crate::guest::read_ptr(ctx, at)?;
+    Some(u32::try_from(v).unwrap_or(u32::MAX))
 }
 
 fn write_user(ctx: &mut Context, at: u32, v: u32) {
-    let _ = crate::guest::write_user(&mut ctx.memory, at, &v.to_le_bytes());
+    let size = crate::guest::ptr_size(ctx) as usize;
+    let bytes = u64::from(v).to_le_bytes();
+    if let Some(bytes) = bytes.get(..size) {
+        let _ = crate::guest::write_user(&mut ctx.memory, at, bytes);
+    }
 }
 
 /// ntdll NtAllocateVirtualMemory: in this process or a child's (the request runs there, with
@@ -759,6 +772,14 @@ pub(crate) fn nt_allocate(
         write_user(ctx, size_ptr, n);
     }
     status
+}
+
+/// The status of a handle that names no process whose memory can be worked on.
+pub(crate) fn process_status(process: u32) -> Option<u32> {
+    match target(process) {
+        Target::Bad(status) => Some(status),
+        _ => None,
+    }
 }
 
 /// NtAllocateVirtualMemory's work, on values: (status, base, size). A CREATE_SUSPENDED child
@@ -802,9 +823,13 @@ pub(crate) fn nt_free(
     size_ptr: u32,
     ty: u32,
 ) -> u32 {
-    let (Some(addr), Some(size)) = (read_user(ctx, base_ptr), read_user(ctx, size_ptr)) else {
+    let (Some(addr), Some(size)) = (
+        read_user(ctx, base_ptr),
+        crate::guest::read_ptr(ctx, size_ptr),
+    ) else {
         return STATUS_ACCESS_VIOLATION;
     };
+    let size = super::system::free_size(addr, size, ty);
     let [status, base, n] = free(ctx, process, addr, size, ty);
     if status == STATUS_SUCCESS {
         write_user(ctx, base_ptr, base);

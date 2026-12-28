@@ -29,11 +29,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use runtime::{Context, Memory};
 
 use crate::{
+    Uptr,
     gdi32::{
         self, Bitmap, HDC, HGDIOBJ, Object, State,
         font::{self, LogFont, Realized, TextMetric},
     },
-    guest,
+    guest, kernel32,
 };
 
 pub const TRANSPARENT: i32 = 1;
@@ -3688,7 +3689,7 @@ fn enum_structs(e: &EnumEntry, ansi: bool) -> (Vec<u8>, Vec<u8>) {
 /// Wine: dlls/win32u/font.c font_EnumFonts and dlls/gdi32/text.c EnumFontFamiliesExW: each
 /// family once (its first face) without a name, else every face of the named family (or of
 /// its substitute), in each charset asked for that the face has; the callback's last answer.
-fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, ansi: bool) -> i32 {
+fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: Uptr, ansi: bool) -> i32 {
     let charset = lf.as_ref().map_or(font::DEFAULT_CHARSET, |l| l.charset);
     let name = lf
         .as_ref()
@@ -3755,6 +3756,28 @@ fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, a
     }
     let callback = ctx.indirect32(proc_);
     let mut ret = 1;
+    if ctx.cpu.long_mode() {
+        // 64-bit code's stack isn't at esp: the structures are in a block of their own.
+        let Some(at) = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, 0x500)
+        else {
+            return 0;
+        };
+        let ntm_at = at.wrapping_add(0x400);
+        for e in &entries {
+            let (elf, ntm) = enum_structs(e, ansi);
+            guest::write_bytes(&mut ctx.memory, at, &elf);
+            guest::write_bytes(&mut ctx.memory, ntm_at, &ntm);
+            let args = [at.into(), ntm_at.into(), e.font_type.into(), lparam.0];
+            ret = kernel32::call_with_values(ctx, callback, &args) as i32;
+            if ret == 0 {
+                break;
+            }
+        }
+        kernel32::lock().process_heap.free(&mut ctx.memory, at);
+        return ret;
+    }
     for e in &entries {
         let (elf, ntm) = enum_structs(e, ansi);
         // The structures live below the stack pointer for the call (Wine passes its own
@@ -3765,7 +3788,7 @@ fn enum_fonts(ctx: &mut Context, lf: Option<LogFont>, proc_: u32, lparam: u32, a
         guest::write_bytes(&mut ctx.memory, elf_at, &elf);
         guest::write_bytes(&mut ctx.memory, ntm_at, &ntm);
         ctx.cpu.regs.esp = ntm_at.wrapping_sub(16);
-        ret = ctx.call_guest(callback, &[elf_at, ntm_at, e.font_type, lparam]) as i32;
+        ret = ctx.call_guest(callback, &[elf_at, ntm_at, e.font_type, lparam.low()]) as i32;
         ctx.cpu.regs.esp = saved_esp;
         if ret == 0 {
             break;
@@ -3799,7 +3822,7 @@ pub fn EnumFontFamiliesExW(
     _hdc: HDC,
     lpLogfont: u32,
     lpProc: u32,
-    lParam: u32,
+    lParam: Uptr,
     _dwFlags: u32,
 ) -> i32 {
     let lf = read_logfont(ctx, lpLogfont, false);
@@ -3813,7 +3836,7 @@ pub fn EnumFontFamiliesExA(
     _hdc: HDC,
     lpLogfont: u32,
     lpProc: u32,
-    lParam: u32,
+    lParam: Uptr,
     _dwFlags: u32,
 ) -> i32 {
     let lf = read_logfont(ctx, lpLogfont, true);
@@ -3860,7 +3883,7 @@ pub fn EnumFontFamiliesW(
     _hdc: HDC,
     lpszFamily: u32,
     lpProc: u32,
-    lParam: u32,
+    lParam: Uptr,
 ) -> i32 {
     match family_logfont(read_cstr_w(ctx, lpszFamily)) {
         Ok(lf) => enum_fonts(ctx, lf, lpProc, lParam, false),
@@ -3875,7 +3898,7 @@ pub fn EnumFontFamiliesA(
     _hdc: HDC,
     lpszFamily: u32,
     lpProc: u32,
-    lParam: u32,
+    lParam: Uptr,
 ) -> i32 {
     match family_logfont(read_cstr_a(ctx, lpszFamily)) {
         Ok(lf) => enum_fonts(ctx, lf, lpProc, lParam, true),
@@ -3885,13 +3908,13 @@ pub fn EnumFontFamiliesA(
 
 // Wine: dlls/gdi32/text.c EnumFontsW (EnumFontFamiliesW)
 #[win32_derive::dllexport(nolock)]
-pub fn EnumFontsW(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: u32) -> i32 {
+pub fn EnumFontsW(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: Uptr) -> i32 {
     EnumFontFamiliesW(ctx, hdc, lpLogfont, lpProc, lParam)
 }
 
 // Wine: dlls/gdi32/text.c EnumFontsA (EnumFontFamiliesA)
 #[win32_derive::dllexport(nolock)]
-pub fn EnumFontsA(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: u32) -> i32 {
+pub fn EnumFontsA(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: Uptr) -> i32 {
     EnumFontFamiliesA(ctx, hdc, lpLogfont, lpProc, lParam)
 }
 
@@ -4318,7 +4341,7 @@ mod tests {
         });
         let esp = ctx.cpu.regs.esp;
         assert_eq!(
-            EnumFontFamiliesW(&mut ctx, HDC::null(), 0, CALLBACK_4, 7),
+            EnumFontFamiliesW(&mut ctx, HDC::null(), 0, CALLBACK_4, Uptr(7)),
             1
         );
         assert_eq!(ctx.cpu.regs.esp, esp);
@@ -4363,7 +4386,7 @@ mod tests {
             .flat_map(|c| c.to_le_bytes())
             .collect();
         guest::write_bytes(&mut ctx.memory, STR, &name);
-        EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, 0);
+        EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, Uptr(0));
         let styles: Vec<String> = seen.borrow().iter().map(|e| e.1.clone()).collect();
         assert_eq!(styles, ["Regular", "Bold", "Italic", "Bold Italic"]);
         assert!(seen.borrow().iter().all(|e| e.0 == "Arial"));
@@ -4376,7 +4399,7 @@ mod tests {
             .flat_map(|c| c.to_le_bytes())
             .collect();
         guest::write_bytes(&mut ctx.memory, STR, &name);
-        EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, 0);
+        EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, Uptr(0));
         assert_eq!(seen.borrow().len(), 2);
         assert!(seen.borrow().iter().all(|e| e.0 == "MS Shell Dlg 2"));
 
@@ -4384,14 +4407,14 @@ mod tests {
         seen.borrow_mut().clear();
         stop_after.set(2);
         assert_eq!(
-            EnumFontFamiliesW(&mut ctx, HDC::null(), 0, CALLBACK_4, 0),
+            EnumFontFamiliesW(&mut ctx, HDC::null(), 0, CALLBACK_4, Uptr(0)),
             0
         );
         assert_eq!(seen.borrow().len(), 2);
         // An empty name: nothing, 1.
         guest::write_bytes(&mut ctx.memory, STR, &[0, 0]);
         assert_eq!(
-            EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, 0),
+            EnumFontFamiliesW(&mut ctx, HDC::null(), STR, CALLBACK_4, Uptr(0)),
             1
         );
         ON_CALLBACK.with(|c| *c.borrow_mut() = None);

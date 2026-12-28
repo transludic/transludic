@@ -1,0 +1,36 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 00006F71A4920000: builtin
+# kernel32/ole32 calls of a 64-bit program with sizes past 4 GB. "huge" is 0x7fffffffffff0000,
+# "max" all ones, "low 16" 0x7fff000000000010, "low 0" 0x7fff000000000000, "more than is free"
+# 0x7f0000000000. A selection of the rows recorded, unchanged.
+VirtualFreeEx decommit max: not 0, last error 3735928559, errno 0
+  after it: state 0x2000, protection 0
+VirtualFree release low 16: 0, last error 87, errno 0
+  after it: state 0x1000, protection 0x4
+NtFreeVirtualMemory decommit low 16: 0xc000001a
+  after it: state 0x1000, protection 0x4
+NtFreeVirtualMemory release low 16: 0xc000001a
+VirtualAllocEx of a bad process huge: 0, last error 6, errno 0
+VirtualFree decommit of free memory low 16: 0, last error 487, errno 0
+VirtualProtect of a reserved page max: 0, last error 487, errno 0
+  old 0x1
+VirtualProtect of free memory max: 0, last error 87, errno 0
+  old 0x1
+MapViewOfFile of a bad handle huge: 0, last error 6, errno 0
+MapViewOfFile at offset 0x100 huge: 0, last error 1132, errno 0
+MapViewOfFileEx at a misaligned address huge: 0, last error 1132, errno 0
+NtMapViewOfSection huge: 0xc000001f
+NtMapViewOfSection of 4 GB + 16: 0xc000001f
+VirtualUnlock huge: 0, last error 5, errno 0
+VirtualUnlock max: not 0, last error 3735928559, errno 0
+IsBadReadPtr of 4 GB: not 0, last error 3735928559, errno 0
+IsBadReadPtr low 0: not 0, last error 3735928559, errno 0
+CoTaskMemAlloc low 16: 0, last error 8, errno 0
+CoTaskMemRealloc low 16: 0, last error 8, errno 0
+  the block after it: 16 bytes, 0123456789abcdef
+CoTaskMemRealloc low 0: 0, last error 8, errno 0
+  the block after it: 16 bytes, 0123456789abcdef
+CoTaskMemRealloc of NULL low 16: 0, last error 8, errno 0
+IMalloc::Alloc low 16: 0, last error 8, errno 0
+IMalloc::Realloc low 16: 0, last error 8, errno 0
+VirtualAlloc reserve of more than is free: 0, last error 8, errno 0

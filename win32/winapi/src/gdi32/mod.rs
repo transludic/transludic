@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::LockedState};
 
+pub(crate) mod anydepth;
 mod bitmap;
 pub use bitmap::*;
 mod blends;
@@ -32,6 +33,14 @@ mod print;
 pub use print::*;
 mod dibits;
 pub use dibits::*;
+mod shape_regions;
+pub use shape_regions::*;
+#[cfg(test)]
+pub(crate) mod tests_canvas3625;
+#[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
+mod tests_shape_regions;
 
 pub type HGDIOBJ = HANDLE;
 pub type HBRUSH = HGDIOBJ;
@@ -422,6 +431,12 @@ mod pen_dash;
 mod scan_fill;
 mod stroke;
 #[cfg(test)]
+mod tests_blit_depths;
+#[cfg(all(test, feature = "x64"))]
+mod tests_blit_depths_x64;
+#[cfg(test)]
+mod tests_blit_sinks;
+#[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
 mod tests_char_dimensions;
@@ -447,6 +462,8 @@ mod tests_far_dashes;
 mod tests_fix_brush_org;
 #[cfg(test)]
 mod tests_font_conformance;
+#[cfg(all(test, feature = "x64"))]
+mod tests_gamma_ramp_x64;
 #[cfg(test)]
 mod tests_gdi_misc_apis;
 #[cfg(test)]
@@ -501,6 +518,10 @@ mod tests_symbol_cmap;
 mod tests_text_cp;
 #[cfg(test)]
 mod tests_text_cp_bench;
+#[cfg(test)]
+mod tests_w64_gdi;
+#[cfg(test)]
+mod tests_w64_review1;
 #[cfg(test)]
 mod tests_wmf_caps;
 mod wide_line;

@@ -1,0 +1,681 @@
+# wine: wine-12.0-rc1
+# gdiplus: build_module Loaded L"C:\\windows\\system32\\gdiplus.dll" at 7A050000: builtin
+# windowscodecs: build_module Loaded L"C:\\windows\\system32\\windowscodecs.dll" at 797C0000: builtin
+before startup: create 0, NULL 0; alloc NULL 0
+startup NULL token 2
+startup NULL input 2
+startup version 0 17
+startup version 2 0
+startup version 4 17
+startup without a thread, no output 2
+startup without a thread 0, hooks 1 1
+startup 0, token set 1
+alloc 1
+create 5 x 3 format 30101: 0, NULL 0
+  new 30101: 0 0 0 0, 5 x 3 format 30101 palette size 16
+  palette 0, flags 2 count 2: ff000000 ffffffff
+  palette, 4 bytes too small: 5
+  new 30101, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 4
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 30402: 0, NULL 0
+  new 30402: 0 0 0 0, 5 x 3 format 30402 palette size 72
+  palette 0, flags 0 count 16: ff000000 ff800000 ff008000 ff808000 ff000080 ff800080 ff008080 ff808080 ffc0c0c0 ffff0000 ff00ff00 ffffff00 ff0000ff ffff00ff ff00ffff ffffffff
+  palette, 4 bytes too small: 5
+  new 30402, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 4
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 30803: 0, NULL 0
+  new 30803: 0 0 0 0, 5 x 3 format 30803 palette size 1032
+  palette 0, flags 4 count 256: ff000000 ff800000 ff008000 ff808000 ff000080 ff800080 ff008080 ff808080 ffc0c0c0 ffff0000 ff00ff00 ffffff00 ff0000ff ffff00ff ff00ffff ffffffff 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 ff000000 ff000033 ff000066 ff000099 ff0000cc ff0000ff ff003300 ff003333 ff003366 ff003399 ff0033cc ff0033ff ff006600 ff006633 ff006666 ff006699 ff0066cc ff0066ff ff009900 ff009933 ff009966 ff009999 ff0099cc ff0099ff ff00cc00 ff00cc33 ff00cc66 ff00cc99 ff00cccc ff00ccff ff00ff00 ff00ff33 ff00ff66 ff00ff99 ff00ffcc ff00ffff ff330000 ff330033 ff330066 ff330099 ff3300cc ff3300ff ff333300 ff333333 ff333366 ff333399 ff3333cc ff3333ff ff336600 ff336633 ff336666 ff336699 ff3366cc ff3366ff ff339900 ff339933 ff339966 ff339999 ff3399cc ff3399ff ff33cc00 ff33cc33 ff33cc66 ff33cc99 ff33cccc ff33ccff ff33ff00 ff33ff33 ff33ff66 ff33ff99 ff33ffcc ff33ffff ff660000 ff660033 ff660066 ff660099 ff6600cc ff6600ff ff663300 ff663333 ff663366 ff663399 ff6633cc ff6633ff ff666600 ff666633 ff666666 ff666699 ff6666cc ff6666ff ff669900 ff669933 ff669966 ff669999 ff6699cc ff6699ff ff66cc00 ff66cc33 ff66cc66 ff66cc99 ff66cccc ff66ccff ff66ff00 ff66ff33 ff66ff66 ff66ff99 ff66ffcc ff66ffff ff990000 ff990033 ff990066 ff990099 ff9900cc ff9900ff ff993300 ff993333 ff993366 ff993399 ff9933cc ff9933ff ff996600 ff996633 ff996666 ff996699 ff9966cc ff9966ff ff999900 ff999933 ff999966 ff999999 ff9999cc ff9999ff ff99cc00 ff99cc33 ff99cc66 ff99cc99 ff99cccc ff99ccff ff99ff00 ff99ff33 ff99ff66 ff99ff99 ff99ffcc ff99ffff ffcc0000 ffcc0033 ffcc0066 ffcc0099 ffcc00cc ffcc00ff ffcc3300 ffcc3333 ffcc3366 ffcc3399 ffcc33cc ffcc33ff ffcc6600 ffcc6633 ffcc6666 ffcc6699 ffcc66cc ffcc66ff ffcc9900 ffcc9933 ffcc9966 ffcc9999 ffcc99cc ffcc99ff ffcccc00 ffcccc33 ffcccc66 ffcccc99 ffcccccc ffccccff ffccff00 ffccff33 ffccff66 ffccff99 ffccffcc ffccffff ffff0000 ffff0033 ffff0066 ffff0099 ffff00cc ffff00ff ffff3300 ffff3333 ffff3366 ffff3399 ffff33cc ffff33ff ffff6600 ffff6633 ffff6666 ffff6699 ffff66cc ffff66ff ffff9900 ffff9933 ffff9966 ffff9999 ffff99cc ffff99ff ffffcc00 ffffcc33 ffffcc66 ffffcc99 ffffcccc ffffccff ffffff00 ffffff33 ffffff66 ffffff99 ffffffcc ffffffff
+  palette, 4 bytes too small: 5
+  new 30803, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 8
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 21005: 0, NULL 0
+  new 21005: 0 0 0 0, 5 x 3 format 21005 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 21005, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 12
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 21006: 0, NULL 0
+  new 21006: 0 0 0 0, 5 x 3 format 21006 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 21006, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 12
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 61007: 0, NULL 0
+  new 61007: 0 0 0 0, 5 x 3 format 61007 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 61007, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 12
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 21808: 0, NULL 0
+  new 21808: 0 0 0 0, 5 x 3 format 21808 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 21808, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 16
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 22009: 0, NULL 0
+  new 22009: 0 0 0 0, 5 x 3 format 22009 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 22009, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 20
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 26200a: 0, NULL 0
+  new 26200a: 0 0 0 0, 5 x 3 format 26200a palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 26200a, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 20
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format e200b: 0, NULL 0
+  new e200b: 0 0 0 0, 5 x 3 format e200b palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new e200b, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 20
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 101004: 0, NULL 0
+  new 101004: 0 0 0 0, 5 x 3 format 101004 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 101004, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 12
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 10300c: 0, NULL 0
+  new 10300c: 0 0 0 0, 5 x 3 format 10300c palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 10300c, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+    ff000000 ff000000 ff000000 ff000000 ff000000
+  unlock 0
+  own format, no rectangle: 0, 5 x 3 stride 32
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 0: 0, NULL 0
+  new 0: 0 0 0 0, 5 x 3 format 0 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 0, read as 26200a: 6, 0 x 0 stride 0 format 0
+  own format, no rectangle: 0, 5 x 3 stride 16
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 5 x 3 format 12345: 0, NULL 0
+  new 12345: 0 0 0 0, 5 x 3 format 12345 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  new 12345, read as 26200a: 6, 0 x 0 stride 0 format 0
+  own format, no rectangle: 0, 5 x 3 stride 24
+  lock twice: 8
+  unlock twice: 8
+  graphics: 0, NULL 0
+  dispose 0
+create 0 x 3: 2, NULL 1
+create -1 x 3: 2, NULL 1
+create bits, stride 0: 2, NULL 0
+create bits, stride 18: 2, NULL 1
+create bits, stride 12 (too small): 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 26200a palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+create bits, stride -20: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 26200a palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+create no bits, stride 18: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 26200a palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+create NULL result: 2
+bits of 21808, read as 21808: 0, 5 x 3 stride 20 format 21808
+    55300b c49f7a 330ee9 a27d58 11ecc7
+    3914ef a8835e 17f2cd 86613c f5d0ab
+    1df8d3 8c6742 fbd6b1 6a4520 d9b48f
+  unlock 0
+bits of 21808, read as 22009: 0, 5 x 3 stride 20 format 22009
+    0055300b 00c49f7a 00330ee9 00a27d58 0011ecc7
+    003914ef 00a8835e 0017f2cd 0086613c 00f5d0ab
+    001df8d3 008c6742 00fbd6b1 006a4520 00d9b48f
+  unlock 0
+bits of 21808, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff55300b ffc49f7a ff330ee9 ffa27d58 ff11ecc7
+    ff3914ef ffa8835e ff17f2cd ff86613c fff5d0ab
+    ff1df8d3 ff8c6742 fffbd6b1 ff6a4520 ffd9b48f
+  unlock 0
+bits of 21808, read as e200b: 0, 5 x 3 stride 20 format e200b
+    ff55300b ffc49f7a ff330ee9 ffa27d58 ff11ecc7
+    ff3914ef ffa8835e ff17f2cd ff86613c fff5d0ab
+    ff1df8d3 ff8c6742 fffbd6b1 ff6a4520 ffd9b48f
+  unlock 0
+bits of 21808, read as 21006: 0, 5 x 3 stride 12 format 21006
+    5181 c4ef 307d a3eb 1778
+    38bd ac0b 1799 8307 f695
+    1fda 8b28 feb6 6a24 ddb1
+  unlock 0
+bits of 21808, read as 21005: 0, 5 x 3 stride 12 format 21005
+    28c1 626f 183d 51eb 0bb8
+    1c5d 560b 0bd9 4187 7b55
+    0ffa 4588 7f56 3504 6ed1
+  unlock 0
+bits of 21808, read as 61007: 0, 5 x 3 stride 12 format 61007
+    a8c1 e26f 983d d1eb 8bb8
+    9c5d d60b 8bd9 c187 fb55
+    8ffa c588 ff56 b504 eed1
+  unlock 0
+bits of 22009, read as 21808: 0, 5 x 3 stride 16 format 21808
+    55300b e9c49f 7d5833 11ecc7 a5805b
+    3914ef cda883 613c17 f5d0ab 89643f
+    1df8d3 b18c67 4520fb d9b48f 6d4823
+  unlock 0
+bits of 22009, read as 22009: 0, 5 x 3 stride 20 format 22009
+    7a55300b 0ee9c49f a27d5833 3611ecc7 caa5805b
+    5e3914ef f2cda883 86613c17 1af5d0ab ae89643f
+    421df8d3 d6b18c67 6a4520fb fed9b48f 926d4823
+  unlock 0
+bits of 22009, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff55300b ffe9c49f ff7d5833 ff11ecc7 ffa5805b
+    ff3914ef ffcda883 ff613c17 fff5d0ab ff89643f
+    ff1df8d3 ffb18c67 ff4520fb ffd9b48f ff6d4823
+  unlock 0
+bits of 22009, read as e200b: 0, 5 x 3 stride 20 format e200b
+    ff55300b ffe9c49f ff7d5833 ff11ecc7 ffa5805b
+    ff3914ef ffcda883 ff613c17 fff5d0ab ff89643f
+    ff1df8d3 ffb18c67 ff4520fb ffd9b48f ff6d4823
+  unlock 0
+bits of 22009, read as 21006: 0, 5 x 3 stride 12 format 21006
+    5181 ee33 7ac6 1778 a40b
+    38bd cd50 61e2 f695 8b27
+    1fda b46c 411f ddb1 6a44
+  unlock 0
+bits of 22009, read as 21005: 0, 5 x 3 stride 12 format 21005
+    28c1 7713 3d66 0bb8 520b
+    1c5d 66b0 30e2 7b55 4587
+    0ffa 5a2c 209f 6ed1 3524
+  unlock 0
+bits of 22009, read as 61007: 0, 5 x 3 stride 12 format 61007
+    a8c1 f713 bd66 8bb8 d20b
+    9c5d e6b0 b0e2 fb55 c587
+    8ffa da2c a09f eed1 b524
+  unlock 0
+bits of 26200a, read as 21808: 0, 5 x 3 stride 16 format 21808
+    55300b e9c49f 7d5833 11ecc7 a5805b
+    3914ef cda883 613c17 f5d0ab 89643f
+    1df8d3 b18c67 4520fb d9b48f 6d4823
+  unlock 0
+bits of 26200a, read as 22009: 0, 5 x 3 stride 20 format 22009
+    7a55300b 0ee9c49f a27d5833 3611ecc7 caa5805b
+    5e3914ef f2cda883 86613c17 1af5d0ab ae89643f
+    421df8d3 d6b18c67 6a4520fb fed9b48f 926d4823
+  unlock 0
+bits of 26200a, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    7a55300b 0ee9c49f a27d5833 3611ecc7 caa5805b
+    5e3914ef f2cda883 86613c17 1af5d0ab ae89643f
+    421df8d3 d6b18c67 6a4520fb fed9b48f 926d4823
+  unlock 0
+bits of 26200a, read as e200b: 0, 5 x 3 stride 20 format e200b
+    7a291705 0e0d0b09 a24f3820 3604322a ca836548
+    5e150758 f2c39f7c 8633200c 1a191511 ae5d442b
+    42084037 d6957556 6a1d0d68 fed8b38e 923e2914
+  unlock 0
+bits of 26200a, read as 21006: 0, 5 x 3 stride 12 format 21006
+    5181 ee33 7ac6 1778 a40b
+    38bd cd50 61e2 f695 8b27
+    1fda b46c 411f ddb1 6a44
+  unlock 0
+bits of 26200a, read as 21005: 0, 5 x 3 stride 12 format 21005
+    28c1 7713 3d66 0bb8 520b
+    1c5d 66b0 30e2 7b55 4587
+    0ffa 5a2c 209f 6ed1 3524
+  unlock 0
+bits of 26200a, read as 61007: 0, 5 x 3 stride 12 format 61007
+    28c1 7713 bd66 0bb8 d20b
+    1c5d e6b0 b0e2 7b55 c587
+    0ffa da2c 209f eed1 b524
+  unlock 0
+bits of e200b, read as 21808: 0, 5 x 3 stride 16 format 21808
+    b16416 ffffff c48a50 50ffff d0a172
+    9a36ff d8b18a b8722b ffffff c8925c
+    70ffff d2a67a a54cff d9b48f be7d3d
+  unlock 0
+bits of e200b, read as 22009: 0, 5 x 3 stride 20 format 22009
+    7a55300b 0ee9c49f a27d5833 3611ecc7 caa5805b
+    5e3914ef f2cda883 86613c17 1af5d0ab ae89643f
+    421df8d3 d6b18c67 6a4520fb fed9b48f 926d4823
+  unlock 0
+bits of e200b, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    7ab16416 0effffff a2c48a50 3650ffff cad0a172
+    5e9a36ff f2d8b18a 86b8722b 1affffff aec8925c
+    4270ffff d6d2a67a 6aa54cff fed9b48f 92be7d3d
+  unlock 0
+bits of e200b, read as e200b: 0, 5 x 3 stride 20 format e200b
+    7a55300b 0ee9c49f a27d5833 3611ecc7 caa5805b
+    5e3914ef f2cda883 86613c17 1af5d0ab ae89643f
+    421df8d3 d6b18c67 6a4520fb fed9b48f 926d4823
+  unlock 0
+bits of e200b, read as 21006: 0, 5 x 3 stride 12 format 21006
+    b322 ffff c44a 57ff d50e
+    99bf dd91 bb85 ffff cc8b
+    77ff d52f a27f ddb1 bbe7
+  unlock 0
+bits of e200b, read as 21005: 0, 5 x 3 stride 12 format 21005
+    5982 7fff 622a 2bff 6a8e
+    4cdf 6ed1 5dc5 7fff 664b
+    3bff 6a8f 513f 6ed1 5de7
+  unlock 0
+bits of e200b, read as 61007: 0, 5 x 3 stride 12 format 61007
+    5982 7fff e22a 2bff ea8e
+    4cdf eed1 ddc5 7fff e64b
+    3bff ea8f 513f eed1 dde7
+  unlock 0
+bits of 21006, read as 21808: 0, 5 x 3 stride 16 format 21808
+    31005a 7b49ad c692ff 08df4a 5a049c
+    109e7b 5ac7ce ad1018 f7596b 3982bd
+    ff189c 4241ef 8c8e39 d6d78c 211cde
+  unlock 0
+bits of 21006, read as 22009: 0, 5 x 3 stride 20 format 22009
+    0031005a 007b49ad 00c692ff 0008df4a 005a049c
+    00109e7b 005ac7ce 00ad1018 00f7596b 003982bd
+    00ff189c 004241ef 008c8e39 00d6d78c 00211cde
+  unlock 0
+bits of 21006, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff31005a ff7b49ad ffc692ff ff08df4a ff5a049c
+    ff109e7b ff5ac7ce ffad1018 fff7596b ff3982bd
+    ffff189c ff4241ef ff8c8e39 ffd6d78c ff211cde
+  unlock 0
+bits of 21006, read as e200b: 0, 5 x 3 stride 20 format e200b
+    ff31005a ff7b49ad ffc692ff ff08df4a ff5a049c
+    ff109e7b ff5ac7ce ffad1018 fff7596b ff3982bd
+    ffff189c ff4241ef ff8c8e39 ffd6d78c ff211cde
+  unlock 0
+bits of 21006, read as 21006: 0, 5 x 3 stride 20 format 21006
+    300b 7a55 c49f 0ee9 5833
+    14ef 5e39 a883 f2cd 3c17
+    f8d3 421d 8c67 d6b1 20fb
+  unlock 0
+bits of 21006, read as 21005: 0, 5 x 3 stride 12 format 21005
+    180b 3d35 625f 0769 2c13
+    0a6f 2f19 5443 796d 1e17
+    7c73 211d 4627 6b51 107b
+  unlock 0
+bits of 21006, read as 61007: 0, 5 x 3 stride 12 format 61007
+    980b bd35 e25f 8769 ac13
+    8a6f af19 d443 f96d 9e17
+    fc73 a11d c627 eb51 907b
+  unlock 0
+bits of 21005, read as 21808: 0, 5 x 3 stride 16 format 21808
+    63005a f791ad 8c22ff 18bb4a b5089c
+    293b7b bd88ce 522218 e7b36b 7b00bd
+    f7339c 8480ef 181939 adaa8c 423bde
+  unlock 0
+bits of 21005, read as 22009: 0, 5 x 3 stride 20 format 22009
+    0063005a 00f791ad 008c22ff 0018bb4a 00b5089c
+    00293b7b 00bd88ce 00522218 00e7b36b 007b00bd
+    00f7339c 008480ef 00181939 00adaa8c 00423bde
+  unlock 0
+bits of 21005, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff63005a fff791ad ff8c22ff ff18bb4a ffb5089c
+    ff293b7b ffbd88ce ff522218 ffe7b36b ff7b00bd
+    fff7339c ff8480ef ff181939 ffadaa8c ff423bde
+  unlock 0
+bits of 21005, read as e200b: 0, 5 x 3 stride 20 format e200b
+    ff63005a fff791ad ff8c22ff ff18bb4a ffb5089c
+    ff293b7b ffbd88ce ff522218 ffe7b36b ff7b00bd
+    fff7339c ff8480ef ff181939 ffadaa8c ff423bde
+  unlock 0
+bits of 21005, read as 21006: 0, 5 x 3 stride 12 format 21006
+    600b f495 891f 1dc9 b053
+    29cf bc59 5103 e58d 7817
+    f193 841d 18c7 ad51 41db
+  unlock 0
+bits of 21005, read as 21005: 0, 5 x 3 stride 20 format 21005
+    300b 7a55 c49f 0ee9 5833
+    14ef 5e39 a883 f2cd 3c17
+    f8d3 421d 8c67 d6b1 20fb
+  unlock 0
+bits of 21005, read as 61007: 0, 5 x 3 stride 12 format 61007
+    b00b fa55 c49f 8ee9 d833
+    94ef de39 a883 f2cd bc17
+    f8d3 c21d 8c67 d6b1 a0fb
+  unlock 0
+bits of 61007, read as 21808: 0, 5 x 3 stride 16 format 21808
+    63005a f791ad 8c22ff 18bb4a b5089c
+    293b7b bd88ce 522218 e7b36b 7b00bd
+    f7339c 8480ef 181939 adaa8c 423bde
+  unlock 0
+bits of 61007, read as 22009: 0, 5 x 3 stride 20 format 22009
+    0063005a 00f791ad 008c22ff 0018bb4a 00b5089c
+    00293b7b 00bd88ce 00522218 00e7b36b 007b00bd
+    00f7339c 008480ef 00181939 00adaa8c 00423bde
+  unlock 0
+bits of 61007, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    0063005a 00f791ad ff8c22ff 0018bb4a 00b5089c
+    00293b7b 00bd88ce ff522218 ffe7b36b 007b00bd
+    fff7339c 008480ef ff181939 ffadaa8c 00423bde
+  unlock 0
+bits of 61007, read as e200b: 0, 5 x 3 stride 20 format e200b
+    00000000 00000000 ff8c22ff 00000000 00000000
+    00000000 00000000 ff522218 ffe7b36b 00000000
+    fff7339c 00000000 ff181939 ffadaa8c 00000000
+  unlock 0
+bits of 61007, read as 21006: 0, 5 x 3 stride 12 format 21006
+    600b f495 891f 1dc9 b053
+    29cf bc59 5103 e58d 7817
+    f193 841d 18c7 ad51 41db
+  unlock 0
+bits of 61007, read as 21005: 0, 5 x 3 stride 12 format 21005
+    300b 7a55 449f 0ee9 5833
+    14ef 5e39 2883 72cd 3c17
+    78d3 421d 0c67 56b1 20fb
+  unlock 0
+bits of 61007, read as 61007: 0, 5 x 3 stride 20 format 61007
+    300b 7a55 c49f 0ee9 5833
+    14ef 5e39 a883 f2cd 3c17
+    f8d3 421d 8c67 d6b1 20fb
+  unlock 0
+write a part as 24 bits: 0, 3 x 2 stride 12
+  after, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 ff202020 ff202020 ff202020 00000000
+    00000000 ff505050 ff505050 ff505050 00000000
+  unlock 0
+own buffer: 0, same buffer 1 stride 16
+  after, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 80123456 ff202020 ff202020 00000000
+    00000000 ff505050 ff505050 ff505050 00000000
+  unlock 0
+lock 0,0,6,3: 2
+lock -1,0,2,2: 2
+lock 0,0,0,0: 0
+lock 5,0,1,1: 2
+lock 0,0,5,4: 2
+lock flags 0: 0
+lock NULL image 2, NULL data 2, unlock not locked 8
+clone 0, other object 1
+  clone: 0 0 0 0, 5 x 3 format 26200a palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  clone, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 80123456 ff202020 ff202020 00000000
+    00000000 ff505050 ff505050 ff505050 00000000
+  unlock 0
+  clone, original disposed, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    00000000 00000000 00000000 00000000 00000000
+    00000000 80123456 ff202020 ff202020 00000000
+    00000000 ff505050 ff505050 ff505050 00000000
+  unlock 0
+stream, png rgba: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 26200a palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  it, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e 40c80050
+    ff0064c8 ff3264aa ff64648c ff96646e 40c86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e 40c8c850
+  unlock 0
+  clone 0
+  clone, original disposed, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e 40c80050
+    ff0064c8 ff3264aa ff64648c ff96646e 40c86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e 40c8c850
+  unlock 0
+stream, png rgb: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 21808 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  it, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e ffc80050
+    ff0064c8 ff3264aa ff64648c ff96646e ffc86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e ffc8c850
+  unlock 0
+  clone 0
+  clone, original disposed, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e ffc80050
+    ff0064c8 ff3264aa ff64648c ff96646e ffc86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e ffc8c850
+  unlock 0
+stream, png palette: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 30803 palette size 24
+  palette 0, flags 0 count 4: ffff0000 ff00ff00 ff0000ff ff090807
+  palette, 4 bytes too small: 5
+  it, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ffff0000 ff00ff00 ff0000ff ff090807 ffff0000
+    ff00ff00 ff0000ff ff090807 ffff0000 ff00ff00
+    ff0000ff ff090807 ffff0000 ff00ff00 ff0000ff
+  unlock 0
+  clone 0
+  clone, original disposed, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ffff0000 ff00ff00 ff0000ff ff090807 ffff0000
+    ff00ff00 ff0000ff ff090807 ffff0000 ff00ff00
+    ff0000ff ff090807 ffff0000 ff00ff00 ff0000ff
+  unlock 0
+stream, bmp 24: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 21808 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  it, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e ffc80050
+    ff0064c8 ff3264aa ff64648c ff96646e ffc86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e ffc8c850
+  unlock 0
+  clone 0
+  clone, original disposed, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e ffc80050
+    ff0064c8 ff3264aa ff64648c ff96646e ffc86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e ffc8c850
+  unlock 0
+stream, no picture: 1, NULL 0
+stream, cut short: 1, NULL 0
+stream, empty: 2, NULL 0
+stream, png, stream at 3: 0, NULL 0
+  it: 0 0 0 0, 5 x 3 format 21808 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  it, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e ffc80050
+    ff0064c8 ff3264aa ff64648c ff96646e ffc86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e ffc8c850
+  unlock 0
+  clone 0
+  clone, original disposed, read as 26200a: 0, 5 x 3 stride 20 format 26200a
+    ff0000c8 ff3200aa ff64008c ff96006e ffc80050
+    ff0064c8 ff3264aa ff64648c ff96646e ffc86450
+    ff00c8c8 ff32c8aa ff64c88c ff96c86e ffc8c850
+  unlock 0
+stream NULL: 2
+from HBITMAP: 0
+  it: 0 0 0 0, 12 x 6 format 22009 palette size 12
+  palette 0, flags 0 count 0:
+  palette, 4 bytes too small: 0
+  it, read as 26200a: 0, 12 x 6 stride 48 format 26200a
+    ff102030 ff112233 ff122436 ff132639 ff14283c ff152a3f ff162c42 ff172e45 ff183048 ff19324b ff1a344e ff1b3651
+    ff1c3854 ff1d3a57 ff1e3c5a ff1f3e5d ff204060 ff214263 ff224466 ff234669 ff24486c ff254a6f ff264c72 ff274e75
+    ff285078 ff29527b ff2a547e ff2b5681 ff2c5884 ff2d5a87 ff2e5c8a ff2f5e8d ff306090 ff316293 ff326496 ff336699
+    ff34689c ff356a9f ff366ca2 ff376ea5 ff3870a8 ff3972ab ff3a74ae ff3b76b1 ff3c78b4 ff3d7ab7 ff3e7cba ff3f7ebd
+    ff4080c0 ff4182c3 ff4284c6 ff4386c9 ff4488cc ff458acf ff468cd2 ff478ed5 ff4890d8 ff4992db ff4a94de ff4b96e1
+    ff4c98e4 ff4d9ae7 ff4e9cea ff4f9eed ff50a0f0 ff51a2f3 ff52a4f6 ff53a6f9 ff54a8fc ff55aaff ff56ad02 ff57af05
+  unlock 0
+  it, HBITMAP changed, read as 26200a: 0, 12 x 6 stride 48 format 26200a
+    ff102030 ff112233 ff122436 ff132639 ff14283c ff152a3f ff162c42 ff172e45 ff183048 ff19324b ff1a344e ff1b3651
+    ff1c3854 ff1d3a57 ff1e3c5a ff1f3e5d ff204060 ff214263 ff224466 ff234669 ff24486c ff254a6f ff264c72 ff274e75
+    ff285078 ff29527b ff2a547e ff2b5681 ff2c5884 ff2d5a87 ff2e5c8a ff2f5e8d ff306090 ff316293 ff326496 ff336699
+    ff34689c ff356a9f ff366ca2 ff376ea5 ff3870a8 ff3972ab ff3a74ae ff3b76b1 ff3c78b4 ff3d7ab7 ff3e7cba ff3f7ebd
+    ff4080c0 ff4182c3 ff4284c6 ff4386c9 ff4488cc ff458acf ff468cd2 ff478ed5 ff4890d8 ff4992db ff4a94de ff4b96e1
+    ff4c98e4 ff4d9ae7 ff4e9cea ff4f9eed ff50a0f0 ff51a2f3 ff52a4f6 ff53a6f9 ff54a8fc ff55aaff ff56ad02 ff57af05
+  unlock 0
+from NULL HBITMAP: 2
+from HDC: 0
+draw at 1,1: 0
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 ff0000 64e464 0000ff c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 d6d6d6 808080 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+draw at -1,5: 0
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    64e464 0000ff c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+draw 3 x 2 at 2,1: 0
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 ff0000 64e464 0000ff c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 d6d6d6 808080 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+interpolation -1: 2
+interpolation 0: 0
+interpolation 1: 0
+interpolation 2: 0
+interpolation 3: 0
+interpolation 4: 0
+interpolation 5: 0
+interpolation 6: 0
+interpolation 7: 0
+interpolation 8: 2
+draw 9 x 6, nearest neighbour (5): 0
+    c8c8c8 ff0000 ff0000 64e464 64e464 64e464 0000ff 0000ff 0000ff c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 ff0000 ff0000 64e464 64e464 64e464 0000ff 0000ff 0000ff c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 d6d6d6 d6d6d6 d6d6d6 808080 808080 808080 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 d6d6d6 d6d6d6 d6d6d6 808080 808080 808080 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 d6d6d6 d6d6d6 d6d6d6 808080 808080 808080 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+draw 9 x 6, bilinear (3): 0
+    c8c8c8 ff0000 cb4c22 989843 64e464 439898 224ccb 0000ff 4343ed 8585da c8c8c8 c8c8c8
+    c8c8c8 ed4343 cb775b aaaa72 8adf8a 6aa2a2 4a67bb 2a2ad4 5f5fd0 9393cc c8c8c8 c8c8c8
+    c8c8c8 da8585 cca294 bebea2 afdaaf 91adad 7482ac 5555aa 7c7cb4 a1a1be c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 cdcdcd d1d1d1 d6d6d6 b9b9b9 9c9c9c 808080 989898 b0b0b0 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 cbcbcb cecece d1d1d1 bebebe ababab 989898 a8a8a8 b8b8b8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 cacaca cbcbcb cdcdcd c3c3c3 bababa b0b0b0 b8b8b8 c0c0c0 c8c8c8 c8c8c8
+draw 9 x 6, high quality bicubic (7): 0
+    c8c8c8 ff0000 cb4c22 989843 64e464 439898 224ccb 0000ff 4343ed 8585da c8c8c8 c8c8c8
+    c8c8c8 ed4343 cb775b aaaa72 8adf8a 6aa2a2 4a67bb 2a2ad4 5f5fd0 9393cc c8c8c8 c8c8c8
+    c8c8c8 da8585 cca294 bebea2 afdaaf 91adad 7482ac 5555aa 7c7cb4 a1a1be c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 cdcdcd d1d1d1 d6d6d6 b9b9b9 9c9c9c 808080 989898 b0b0b0 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 cbcbcb cecece d1d1d1 bebebe ababab 989898 a8a8a8 b8b8b8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 cacaca cbcbcb cdcdcd c3c3c3 bababa b0b0b0 b8b8b8 c0c0c0 c8c8c8 c8c8c8
+draw 0 x 6: 0
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+draw -9 x 6: 0
+    c8c8c8 c8c8c8 c8c8c8 0000ff 0000ff 0000ff 64e464 64e464 64e464 ff0000 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 0000ff 0000ff 0000ff 64e464 64e464 64e464 ff0000 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 808080 808080 808080 d6d6d6 d6d6d6 d6d6d6 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 808080 808080 808080 d6d6d6 d6d6d6 d6d6d6 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 808080 808080 808080 d6d6d6 d6d6d6 d6d6d6 c8c8c8 c8c8c8 c8c8c8
+    c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8 c8c8c8
+draw NULL graphics 2, NULL image 2
+delete graphics 0, NULL 2
+draw into a bitmap: 0
+  it, read as 26200a: 0, 6 x 4 stride 24 format 26200a
+    00000000 00000000 00000000 00000000 00000000 00000000
+    00000000 ffff0000 8000ff00 ff0000ff 00000000 00000000
+    00000000 00000000 40ffffff ff808080 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000 00000000
+  unlock 0
+  and again at 2,1, read as 26200a: 0, 6 x 4 stride 24 format 26200a
+    00000000 00000000 00000000 00000000 00000000 00000000
+    00000000 ffff0000 ffff0000 ff00807f ff0000ff 00000000
+    00000000 00000000 40ffffff ff9f9f9f ff808080 00000000
+    00000000 00000000 00000000 00000000 00000000 00000000
+  unlock 0
+from NULL HDC: 3
+NULL image: width 2, dispose 2, clone 2, graphics 2, format 2
+done

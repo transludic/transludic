@@ -1,0 +1,31 @@
+# wine: wine-12.0-rc1
+# ole32: build_module Loaded L"C:\\windows\\system32\\ole32.dll" at 00006F20BE4C0000: builtin
+# setupapi: build_module Loaded L"C:\\windows\\system32\\setupapi.dll" at 00006F20BEBE0000: builtin
+size of OLEINPLACEFRAMEINFO 32
+  TranslateAccelerator: msg 100 wParam 74 id 101
+F5: 0
+  TranslateAccelerator: msg 100 wParam 75 id 102
+F6, the frame says S_FALSE: 1
+F7: 1
+WM_KEYUP F5: 1
+  TranslateAccelerator: msg 104 wParam 74 id 101
+WM_SYSKEYDOWN F5: 0
+no entries: 1
+  TranslateAccelerator: msg 100 wParam 74 id 101
+cb 4: 0
+an interface: 1, error deadbeef; size of the detail structure 8, of the data 32
+detail, size query: 0, error 7a, size 170
+detail, fits: 1, error deadbeef, size 170
+  path starts \\?\, needed - length 6
+detail, one byte short: 0, error 7a, size 170
+detail, exact: 1, error deadbeef, size 170
+detail, cbSize 5: 0, error 6f8, size 7
+detail, NULL with a length: 0, error 6f8, size 7
+detail, with device data: 1, error deadbeef, size 170
+  instance set 1
+detail, data cbSize 4: 0, error 57, size 7
+detail, never enumerated: 0, error 57, size 7
+detail, NULL data: 0, error 57, size 7
+detail, NULL set: 0, error 6, size 7
+detail, bad set: 0, error 6, size 7
+done

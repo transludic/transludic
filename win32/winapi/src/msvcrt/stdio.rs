@@ -460,14 +460,10 @@ fn fd_close(ctx: &mut Context, fd: i32) -> bool {
         return false;
     };
     match f.target {
-        // The OS handle goes with the descriptor unless DuplicateHandle made another reference
-        // to it (the same value: kernel32's count, review of 4cb25af6).
+        // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicate of the handle keeps the
+        // file open).
         Target::File(h) => {
-            if !kernel32::take_duplicate(h) {
-                kernel32::lock_io(h)
-                    .objects
-                    .remove(crate::HANDLE::from_raw(h));
-            }
+            kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
         }
         // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicated pipe end stays open).
         Target::Pipe(h) => {
@@ -769,8 +765,15 @@ pub fn setvbuf(_ctx: &mut Context, _file: u32, _buf: u32, mode: i32, _size: u32)
     if matches!(mode, 0 | 0x40 | 4) { 0 } else { -1 }
 }
 
+// Wine: include/msvcrt/stdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
-pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
+pub fn fread(
+    ctx: &mut Context,
+    buf: u32,
+    #[size_t] size: u32,
+    #[size_t] count: u32,
+    file: u32,
+) -> u32 {
     let total = size.saturating_mul(count);
     if total == 0 {
         return 0;
@@ -781,7 +784,13 @@ pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u
 // Wine: dlls/msvcrt/file.c fwrite (_fwrite_nolock: size * count bytes, the count of whole items
 // written).
 #[win32_derive::dllexport(cdecl)]
-pub fn fwrite(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
+pub fn fwrite(
+    ctx: &mut Context,
+    buf: u32,
+    #[size_t] size: u32,
+    #[size_t] count: u32,
+    file: u32,
+) -> u32 {
     let total = size.saturating_mul(count);
     if total == 0 {
         return 0;

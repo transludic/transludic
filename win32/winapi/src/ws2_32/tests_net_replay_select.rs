@@ -164,10 +164,10 @@ fn sets(p: &mut Probe) {
 
     big_set(p, READ_SET, 65, [0, 0, 0]);
     slot(p, READ_SET, 64, v);
-    let r = i32::from(ws2_32::__WSAFDIsSet(&mut p.ctx, v, READ_SET) != 0);
+    let r = i32::from(ws2_32::__WSAFDIsSet(&mut p.ctx, crate::Uptr(u64::from(v)), READ_SET) != 0);
     p.push(format!("__WSAFDIsSet: 65th of 65 {r}"));
     wr(&mut p.ctx, READ_SET, &64u32.to_le_bytes());
-    let r = i32::from(ws2_32::__WSAFDIsSet(&mut p.ctx, v, READ_SET) != 0);
+    let r = i32::from(ws2_32::__WSAFDIsSet(&mut p.ctx, crate::Uptr(u64::from(v)), READ_SET) != 0);
     p.push(format!("__WSAFDIsSet: past the count {r}"));
     for s in [u, v, empty, sender] {
         p.close(s);

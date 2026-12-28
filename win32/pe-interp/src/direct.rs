@@ -367,13 +367,18 @@ fn run(ctx: &mut Context, mut pc: u32) -> u32 {
         }
         store(&area, ctx);
         let at = area.left as u32;
-        if at == runtime::RETURN_FROM_X86_ADDR32 {
+        // Returned from the callback, or left it (longjmp): call_x64's to handle.
+        if at == runtime::RETURN_FROM_X86_ADDR32 || ctx.left_callback64() {
             pc = at;
             break;
         }
         refuse(ctx, at);
         pc = crate::calls64::builtin(ctx, at);
-        if ctx.unwinding || ctx.terminating || pc == runtime::RETURN_FROM_X86_ADDR32 {
+        if ctx.unwinding
+            || ctx.terminating
+            || pc == runtime::RETURN_FROM_X86_ADDR32
+            || ctx.left_callback64()
+        {
             break;
         }
     }

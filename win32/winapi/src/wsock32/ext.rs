@@ -128,9 +128,7 @@ fn accept_ex_null(
         return 0;
     }
     // Internal = STATUS_PENDING, InternalHigh = 0.
-    let mut status = [0u8; 8];
-    status[..4].copy_from_slice(&STATUS_PENDING.to_le_bytes());
-    if !crate::guest::write_user(&mut ctx.memory, lpOverlapped, &status) {
+    if !ws2_32::null_net::write_iosb(ctx, lpOverlapped, STATUS_PENDING, 0) {
         crate::guest::bad_pointer("AcceptEx", lpOverlapped);
         crate::kernel32::set_last_error(WSAEFAULT);
         return 0;
@@ -229,7 +227,7 @@ fn decode_block(ctx: &mut Context, block: u32, addr_out: u32, len_out: u32) {
         return;
     };
     if !crate::guest::write_user(&mut ctx.memory, len_out, &len)
-        || !crate::guest::write_user(&mut ctx.memory, addr_out, &addr.to_le_bytes())
+        || !crate::guest::write_ptr(ctx, addr_out, addr.into())
     {
         crate::guest::bad_pointer("GetAcceptExSockaddrs", addr_out);
     }
