@@ -118,3 +118,37 @@ fn file_info_32() {
         assert_eq!(ctx.memory.read::<u32>(INFO + 352), 0xcccc_cccc);
     });
 }
+
+/// SHFILEINFOW is 696 bytes in a 64-bit program, szDisplayName at +16 (layouts3.w64.wine.txt,
+/// "SHFILEINFOW"); hIcon is 8 bytes, its upper half 0 (testdata/w64_review1.w64.wine.txt,
+/// "icon, cb 360").
+#[cfg(feature = "x64")]
+#[test]
+fn file_info_wide_64() {
+    use crate::test_util::call_win64;
+    crate::test_util::in_own_process(concat!(module_path!(), "::file_info_wide_64"), || {
+        const SHGFI_ICON: u32 = 0x100;
+        let mut ctx = setup();
+        assert!(crate::guest::write_bytes(
+            &mut ctx.memory,
+            PATH,
+            b"C\0:\0\\\0w\0i\0n\0d\0o\0w\0s\0\0\0"
+        ));
+        poison(&mut ctx, INFO, 704);
+        let args = [
+            PATH.into(),
+            FILE_ATTRIBUTE_DIRECTORY.into(),
+            INFO.into(),
+            696,
+            (FLAGS | SHGFI_ICON).into(),
+        ];
+        assert_ne!(call_win64(&mut ctx, SHGetFileInfoW_win64, &args) as u32, 0);
+        let icon = ctx.memory.read::<u64>(INFO);
+        assert!(icon != 0 && icon >> 32 == 0, "{icon:#x}");
+        assert_eq!(
+            ctx.memory.read::<[u8; 16]>(INFO + 16),
+            *b"w\0i\0n\0d\0o\0w\0s\0\0\0"
+        );
+        assert_eq!(ctx.memory.read::<u64>(INFO + 696), 0xcccc_cccc_cccc_cccc);
+    });
+}
