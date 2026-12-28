@@ -4,6 +4,7 @@ pub mod addr;
 pub mod calls;
 pub mod errors;
 pub mod options;
+pub mod select;
 pub mod sock;
 pub mod sys;
 mod tcp;

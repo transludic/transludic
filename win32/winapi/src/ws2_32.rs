@@ -274,6 +274,10 @@ pub fn select(
     exceptfds: u32,
     timeout: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::select::select(ctx, readfds, writefds, exceptfds, timeout);
+    }
     let held = [readfds, writefds, exceptfds]
         .into_iter()
         .any(|set| set != 0 && ctx.memory.read::<u32>(set) != 0);
@@ -285,6 +289,10 @@ pub fn select(
 // Wine: dlls/ws2_32/socket.c __WSAFDIsSet
 #[win32_derive::dllexport]
 pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::select::is_set(ctx, fd, set) as i32;
+    }
     let n = ctx.memory.read::<u32>(set).min(64);
     (0..n)
         .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
