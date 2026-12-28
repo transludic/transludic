@@ -120,6 +120,8 @@ mod tests_string_bounds;
 #[cfg(all(test, feature = "x64"))]
 mod tests_w64_sizes;
 #[cfg(test)]
+mod tests_w64_sizes_r2;
+#[cfg(test)]
 mod tests_wcsnlen;
 #[cfg(test)]
 mod tests_wildcard_ansi;
