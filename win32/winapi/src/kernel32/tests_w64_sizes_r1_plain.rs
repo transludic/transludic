@@ -3,6 +3,7 @@
 //! testdata/sizes_plain.wine.txt (sizes_plain.w64.wine.txt has the same rows).
 
 use super::*;
+use crate::HANDLE;
 use crate::heap::Heap;
 use crate::test_util::{context_with, in_own_process};
 use runtime::Context;
