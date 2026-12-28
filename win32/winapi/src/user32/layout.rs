@@ -176,10 +176,23 @@ pub(crate) fn write_createstruct(ctx: &mut Context, at: u32, cs: &CreateStruct) 
     crate::guest::write_bytes(&mut ctx.memory, at, &bytes)
 }
 
+thread_local! {
+    /// Where the 32-bit copy of a 64-bit program's CREATESTRUCT is while a built-in control's
+    /// procedure has it (0: none), so a DefWindowProc it passes the copy to reads it as such.
+    static NARROW_CREATESTRUCT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Set where the 32-bit copy is; the place set before.
+pub(crate) fn set_narrow_createstruct(at: u32) -> u32 {
+    NARROW_CREATESTRUCT.replace(at)
+}
+
 /// The CREATESTRUCT at `at`; None if it isn't all the program's memory.
 pub(crate) fn read_createstruct(ctx: &Context, at: u32) -> Option<CreateStruct> {
-    let long_mode = ctx.cpu.long_mode();
-    let bytes = crate::guest::user_bytes(&ctx.memory, at, createstruct_size(ctx) as usize)?;
+    let narrow = at != 0 && NARROW_CREATESTRUCT.get() == at;
+    let long_mode = ctx.cpu.long_mode() && !narrow;
+    let size = if long_mode { 80 } else { 48 };
+    let bytes = crate::guest::user_bytes(&ctx.memory, at, size)?;
     let mut cs = [0; 12];
     for (i, value) in cs.iter_mut().enumerate() {
         let (offset, whole) = createstruct_field(long_mode, i);

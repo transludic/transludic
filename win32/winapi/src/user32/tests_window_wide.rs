@@ -367,7 +367,8 @@ fn creation(long: bool) {
 }
 
 /// The WH_CBT hook sees the call's arguments in the program's own CBT_CREATEWND and
-/// CREATESTRUCT, and creation goes on from what the hook left there.
+/// CREATESTRUCT, and creation goes on from what the hook left there (as tests_cbt_review.rs
+/// asserts for a 32-bit caller, from Wine's dlls/win32u/window.c NtUserCreateWindowEx).
 fn cbt_hook(long: bool) {
     let mut ctx = setup(long);
     let ctx = &mut ctx;
@@ -426,7 +427,9 @@ fn cbt_hook(long: bool) {
         [param, HINSTANCE.into(), 0, 0, 5, 5, 0, 0]
     );
     assert_ne!(style & u64::from(WS_POPUP), 0);
-    assert_eq!((name, class), (EMPTY.into(), NAME_A.into()));
+    // The strings are the call's (Wine's dlls/user32/tests/win.c:2281 compares lpszClass).
+    assert_eq!(ctx.memory.read::<u8>(name as u32), 0);
+    assert_eq!(&ctx.memory.read::<[u8; 3]>(class as u32), b"vA\0");
     assert_eq!(*x_at_nccreate.borrow(), Some(7));
 }
 
@@ -597,8 +600,9 @@ fn built_in_controls(long: bool) {
     crate::guest::write_bytes(&mut ctx.memory, TITLE, b"hello\0");
     let wa = create(ctx, long, NAME_A, WS_POPUP, 0, 0, 0);
     assert_ne!(wa, 0);
-    for (class, id) in [(EDIT, 5), (LISTBOX, 6)] {
-        let c = create_named(ctx, long, TITLE, class, WS_CHILD, wa, id, 0);
+    // (The last has no title at all.)
+    for (class, title, id) in [(EDIT, TITLE, 5), (LISTBOX, TITLE, 6), (LISTBOX, 0, 7)] {
+        let c = create_named(ctx, long, title, class, WS_CHILD, wa, id, 0);
         assert_ne!(c, 0);
         let child = HWND::from_raw(c);
         assert_eq!(GetDlgCtrlID(ctx, child) as u64, id);

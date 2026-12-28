@@ -538,7 +538,11 @@ fn call_wndproc_unrecorded(
     // (The builtin controls' procedures, some of them hidden code, take and return 32 bits.)
     let saved_esp = ctx.cpu.regs.esp;
     let narrow_l = createstruct_for_control(ctx, wndproc, msg, l as u32);
+    let outer = (narrow_l != l as u32).then(|| super::layout::set_narrow_createstruct(narrow_l));
     let control = super::controls::dispatch(ctx, wndproc, hwnd, msg, w as u32, narrow_l, kind);
+    if let Some(outer) = outer {
+        super::layout::set_narrow_createstruct(outer);
+    }
     ctx.cpu.regs.esp = saved_esp;
     if let Some(r) = control {
         // LB_ADDSTRING, LB_INSERTSTRING, LB_SETITEMDATA and the CB_ ones, whose lParam may be
