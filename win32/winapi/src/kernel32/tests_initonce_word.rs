@@ -41,7 +41,7 @@ fn begin_on_an_uninitialised_word() {
 }
 
 /// The same from 64-bit code, on the recording's word ("begin, flags 0/2, word 0x1000") and,
-/// since the whole 8-byte word is compared there, on one whose low half is 0.
+/// since the whole 8-byte word is compared there, on one whose low half is 0 (ours: no recording).
 #[cfg(feature = "x64")]
 #[test]
 fn begin_on_an_uninitialised_word_x64() {
