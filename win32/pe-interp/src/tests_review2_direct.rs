@@ -9,6 +9,9 @@ use std::process::Command;
 fn a_fault_in_the_hosts_heap_ends_the_run() {
     const CHILD: &str = "VK1_REVIEW2_HEAP";
     if std::env::var_os(CHILD).is_some() {
+        // The signal stack that a program's threads have. (On the smaller one of Rust's threads the
+        // handler of a debug build may run out of stack, which ends the test too.)
+        let _stack = host::stack::install_altstack().unwrap();
         // Safety: this process is made to be broken: a block's size says that the next one lies
         // where no memory is.
         unsafe {
@@ -48,5 +51,13 @@ fn a_fault_in_the_hosts_heap_ends_the_run() {
     assert!(
         o.status.signal() == Some(libc::SIGSEGV) || o.status.code() == Some(139),
         "not the fault that is meant: {o:?}"
+    );
+    // The line, whole: the fault is in malloc's own code, and no builtin runs.
+    let line = said.lines().find(|l| l.starts_with("THESEUS_FAIL "));
+    let line = line.unwrap_or_else(|| panic!("no line: {o:?}"));
+    assert!(
+        line.contains("\"at\":\"host code libc")
+            && line.ends_with("\"last\":\"none on this thread\"}"),
+        "{line}"
     );
 }
