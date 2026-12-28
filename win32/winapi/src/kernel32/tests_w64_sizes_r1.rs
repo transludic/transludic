@@ -4,6 +4,8 @@
 //! ("huge", "max", "low 16" and "low 0" are the sizes its header gives). Upper halves a 32-bit
 //! value leaves undefined are poisoned.
 
+#![cfg(feature = "x64")]
+
 use super::*;
 use crate::heap::Heap;
 use crate::test_util::{call_win64, context_with, in_own_process};
