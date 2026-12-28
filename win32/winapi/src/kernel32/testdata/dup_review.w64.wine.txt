@@ -1,0 +1,35 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006F3196EA0000: builtin
+# kernelbase: build_module Loaded L"C:\\windows\\system32\\kernelbase.dll" at 00006F31977A0000: builtin
+mapping of a file, its handle closed, a duplicate open: view 1 error=0 [abcdef]
+then the duplicate closed too: view 1 error=0 [abcdef]
+duplicated mapping handle: view 1; both closed, shrinking the file 0 error=1224; unmapped, setting its size 1 error=0
+opened mapping handle: view 1; both closed, shrinking the file 0 error=1224; unmapped, setting its size 1 error=0
+notification: made 1, before a change 258
+notification: the duplicate after a change 0
+notification: FindNext of the duplicate 1 error=0
+notification: FindClose of the duplicate 1 error=0
+ReadDirectoryChangesW: 1
+its event through a duplicate, before 258
+its event through a duplicate, hEvent closed, after a change 0
+ReadDirectoryChangesW of a closed handle, a duplicate open: 0 error=6
+ReadDirectoryChangesW through the duplicate, event | 1: 1, wait 0
+read-only file duplicated with GENERIC_READ|GENERIC_WRITE: 1 error=0, WriteFile 0 error=6
+new file, read-only handle duplicated with GENERIC_READ|GENERIC_WRITE: 1 error=0, WriteFile 1 error=0, size 2
+UnlockFile of the closed handle: 0 error=6
+LockFile through the duplicate over it: 0 error=33
+UnlockFile through the duplicate: 1
+WriteFileEx, synchronous handle: ret=1 error=0 Internal=0 InternalHigh=6 SleepEx=0xc0 calls=1 err=0 n=6
+ReadFileEx, synchronous handle: ret=1 error=0 Internal=0 InternalHigh=4 SleepEx=0xc0 calls=1 err=0 n=4
+ReadFileEx at the end, synchronous handle: ret=0 error=38 Internal=0xc0000011 InternalHigh=0 SleepEx=0 calls=0 err=57005 n=57005
+ReadFileEx, handle with a port: ret=1 error=0 Internal=0 InternalHigh=4 SleepEx=0xc0 calls=1 err=0 n=4
+its port: packet=0 error=258 n=0 key=0
+WriteFileEx, handle with a port: ret=1 error=0 Internal=0 InternalHigh=3 SleepEx=0xc0 calls=1 err=0 n=3
+its port: packet=0 error=258 n=0 key=0
+BindIoCompletionCallback 1
+bound callback, event: wait 0 calls 1
+bound callback, event | 1: wait 258 calls 1
+named event: again differs 1 error=183, opened differs 1 1
+the opened one alone: 0
+named mapping: opened differs 1
+timer set through a closed handle: 0
