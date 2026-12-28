@@ -628,9 +628,6 @@ pub fn run(exe: &EXEData) {
     start(&mut ctx, exe);
 }
 
-/// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
-/// only code is a return address (`RET`) for the wrappers to jump to.
-// Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
 /// The recorded runs of ticket 3625 (Wine 12, 32- and 64-bit: the probes doom30.c, undec.c and
 /// more.c),
 /// for the tests of winapi and of the split-out crates.
@@ -680,6 +677,9 @@ pub mod recorded3625 {
     }
 }
 
+/// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
+/// only code is a return address (`RET`) for the wrappers to jump to.
+// Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util {
     use runtime::{CPU, Cont, ContFn, Context, Memory};
