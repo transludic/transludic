@@ -117,8 +117,10 @@ fn a_huge_allocation_names_its_other_mistake() {
         || {
             let mut ctx = process();
             let ctx = &mut ctx;
-            let p = VirtualAlloc(ctx, Ptr::new(0), 0x3000, 0x2000, 4);
-            assert_ne!(p, 0);
+            // Not the lowest free address: 0x10000 + 0x7ffffffe0000 is exactly the end of the
+            // address space, and the recording's block was higher.
+            let p = VirtualAlloc(ctx, Ptr::new(0x20_0000), 0x3000, 0x2000, 4);
+            assert_eq!(p, 0x20_0000);
             let mut check = |at: u32, size: u64, kind: u32, label: String| {
                 SetLastError(ctx, UNTOUCHED);
                 let args = [u64::from(at), size, u64::from(kind), 4];
