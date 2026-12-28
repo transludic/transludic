@@ -500,6 +500,10 @@ mod tests_vprot;
 #[cfg(test)]
 mod tests_vq;
 #[cfg(test)]
+mod tests_waits_tagged;
+#[cfg(all(test, feature = "x64"))]
+mod tests_waits_tagged_x64;
+#[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;

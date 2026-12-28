@@ -1,0 +1,57 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7AC50000: builtin
+clip, relative motion past it, NULL, click, motion
+  moved: 1 (199,199)
+  msg 0x201 pt (199,199) lParam (199,199)
+  msg 0x202 pt (199,199) lParam (199,199)
+  after the click: 1 (199,199)
+  moved by 1 at most: 1 (200,199)
+clip, absolute motion past it, NULL, click
+  moved: 1 (199,100)
+  msg 0x201 pt (199,100) lParam (199,100)
+  msg 0x202 pt (199,100) lParam (199,100)
+  after the click: 1 (199,100)
+clip, SetCursorPos past it, NULL, click
+  set: 1 (199,100)
+  msg 0x201 pt (199,100) lParam (199,100)
+  msg 0x202 pt (199,100) lParam (199,100)
+  after the click: 1 (199,100)
+masks
+  posted, mask QS_HOTKEY: 0
+  quit, mask QS_HOTKEY: 0
+  posted WM_HOTKEY, mask QS_HOTKEY: 1 msg 0x312
+  posted, mask QS_ALLPOSTMESSAGE: 0
+  quit, mask QS_ALLPOSTMESSAGE: 0
+  posted WM_HOTKEY, mask QS_ALLPOSTMESSAGE: 0
+  posted, mask QS_POSTMESSAGE: 1 msg 0x8001
+  quit, mask QS_POSTMESSAGE: 1 msg 0x12
+  posted WM_HOTKEY, mask QS_POSTMESSAGE: 1 msg 0x312
+  posted, mask QS_TIMER: 0
+  quit, mask QS_TIMER: 0
+  posted WM_HOTKEY, mask QS_TIMER: 0
+  posted, mask QS_PAINT: 0
+  quit, mask QS_PAINT: 0
+  posted WM_HOTKEY, mask QS_PAINT: 0
+  posted, mask QS_SENDMESSAGE: 0
+  quit, mask QS_SENDMESSAGE: 0
+  posted WM_HOTKEY, mask QS_SENDMESSAGE: 0
+  posted, mask QS_KEY: 0
+  quit, mask QS_KEY: 0
+  posted WM_HOTKEY, mask QS_KEY: 0
+  posted, mask QS_POSTMESSAGE|QS_HOTKEY: 1 msg 0x8001
+  quit, mask QS_POSTMESSAGE|QS_HOTKEY: 1 msg 0x12
+  posted WM_HOTKEY, mask QS_POSTMESSAGE|QS_HOTKEY: 1 msg 0x312
+broadcast
+  as created: post 1, order C B A
+  a on top: post 1, order A C B
+  c at the bottom: post 1, order A B C
+  send 0xc123: 1 result 0x1
+  send WM_APP+1: 1 result 0x1
+foreground
+  clipped: 1 (100,100)-(200,200)
+  own second window active: 1 (100,100)-(200,200)
+  other program in front: 1
+  while it is: 1 (0,0)-(1024,768)
+  back in front: 1
+  then: 1 (0,0)-(1024,768)
+  SetCursorPos(300,300): 1 (300,300)

@@ -88,6 +88,9 @@ pub struct Handles<V> {
     /// alias -> (the object's own handle, the access granted to the alias)
     aliases: HashMap<HANDLE, (HANDLE, u32)>,
     next: HANDLE,
+    /// From one value `reserve` gives out to the next: 4 in a kernel table, whose handles have
+    /// two tag bits (`slot`), else 1.
+    step: u32,
     /// Values `reserve` passes over (`never_issue`).
     never: std::collections::HashSet<HANDLE>,
 }
@@ -104,14 +107,43 @@ impl<V> Handles<V> {
             map: HashMap::default(),
             aliases: HashMap::default(),
             next: HANDLE::from_raw(start),
+            step: 1,
             never: Default::default(),
         }
+    }
+
+    /// A table of kernel object handles from `start`, a multiple of 4: the low two bits of such
+    /// a handle are the program's to use, and a handle with them set names the same object
+    /// (Wine: kernel32 tests sync.c 1366-1400).
+    pub fn kernel(start: u32) -> Self {
+        Handles {
+            step: 4,
+            ..Self::new(start)
+        }
+    }
+
+    /// The value the table knows `handle` by: without its tag bits, in a kernel table, if
+    /// `handle` itself names nothing and the value without them does.
+    pub fn slot(&self, handle: HANDLE) -> HANDLE {
+        if handle.0 & 3 == 0 || self.step == 1 || self.knows(handle) {
+            return handle;
+        }
+        let untagged = HANDLE(handle.0 & !3);
+        if self.knows(untagged) {
+            untagged
+        } else {
+            handle
+        }
+    }
+
+    fn knows(&self, handle: HANDLE) -> bool {
+        self.map.contains_key(&handle) || self.aliases.contains_key(&handle)
     }
 
     pub fn reserve(&mut self) -> HANDLE {
         loop {
             let handle = self.next;
-            self.next = HANDLE::from_raw(self.next.to_raw() + 1);
+            self.next = HANDLE::from_raw(self.next.to_raw().wrapping_add(self.step));
             if self.never.is_empty() || !self.never.contains(&handle) {
                 return handle;
             }
@@ -150,8 +182,9 @@ impl<V> Handles<V> {
         self.map.get_mut(&handle)
     }
 
-    /// The object's own handle: `handle` itself unless it is an alias.
+    /// The object's own handle: `handle`'s slot, or for an alias its object's.
     pub fn resolve(&self, handle: HANDLE) -> HANDLE {
+        let handle = self.slot(handle);
         match self.aliases.get(&handle) {
             Some(&(target, _)) => target,
             None => handle,
@@ -173,11 +206,13 @@ impl<V> Handles<V> {
     /// The access an alias was granted; None for an object's own handle (all access) and for
     /// anything else.
     pub fn alias_access(&self, handle: HANDLE) -> Option<u32> {
+        let handle = self.slot(handle);
         self.aliases.get(&handle).map(|&(_, access)| access)
     }
 
     /// Drop an alias (its CloseHandle), returning its object's handle; None if `handle` isn't one.
     pub fn remove_alias(&mut self, handle: HANDLE) -> Option<HANDLE> {
+        let handle = self.slot(handle);
         self.aliases.remove(&handle).map(|(target, _)| target)
     }
 
@@ -191,6 +226,7 @@ impl<V> Handles<V> {
 
     /// Remove an object by its own handle; its aliases go with it.
     pub fn remove(&mut self, handle: HANDLE) -> Option<V> {
+        let handle = self.slot(handle);
         let v = self.map.remove(&handle);
         if v.is_some() && !self.aliases.is_empty() {
             self.aliases.retain(|_, (target, _)| *target != handle);

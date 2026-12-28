@@ -708,8 +708,10 @@ pub(crate) fn window_to_repaint_in_state(
     Some(h)
 }
 
-/// window_to_repaint, and with a parent only a window that is it or one of its descendants
-/// (find_window_to_repaint: otherwise none, a child isn't repainted before its parent).
+/// server/window.c find_window_to_repaint: the first visible window needing a WM_PAINT,
+/// searching the top-level windows topmost first and, under one that doesn't need it, its
+/// children; its internal-paint flag is cleared. With a parent, only a window that is it or one
+/// of its descendants (otherwise none, a child isn't repainted before its parent).
 pub fn window_to_repaint_in(parent: Option<u32>) -> Option<u32> {
     window_to_repaint_in_state(&mut super::lock(), parent)
 }

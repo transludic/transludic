@@ -1,8 +1,10 @@
-//! ClipCursor / GetClipCursor: the cursor's clip rect, kept for GetClipCursor.
+//! ClipCursor / GetClipCursor, and the holding of the cursor inside the clip rect: SetCursorPos,
+//! injected input and the host's mouse all go through `hold_canvas`. Motion (DirectInput's, raw
+//! input's) is the mouse's own and isn't shortened by it.
 
 use runtime::Context;
 
-use crate::{Ptr, RECT};
+use crate::{Ptr, RECT, user32::lock};
 
 /// The cursor's clip rect (ClipCursor), None: not clipped, the virtual screen.
 static CLIP_CURSOR: std::sync::Mutex<Option<RECT>> = std::sync::Mutex::new(None);
@@ -19,6 +21,43 @@ fn virtual_screen() -> RECT {
     }
 }
 
+/// Where the clip rect holds the screen point (x, y). Microsoft's page of ClipCursor: a cursor
+/// position outside the rect is adjusted to stay inside it. The right and bottom edges are
+/// outside, and an empty rect puts a point left of it on its left edge and one at or past its
+/// right edge one before that edge (Wine: dlls/user32/tests/input.c test_SetCursorPos, with
+/// Windows' results on its todo_wine lines).
+fn held(r: &RECT, x: i32, y: i32) -> (i32, i32) {
+    let axis = |v: i32, low: i32, high: i32| {
+        if v < low {
+            low
+        } else if v >= high {
+            high.saturating_sub(1)
+        } else {
+            v
+        }
+    };
+    (axis(x, r.left, r.right), axis(y, r.top, r.bottom))
+}
+
+fn clip_rect() -> Option<RECT> {
+    *CLIP_CURSOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where a cursor put at the canvas point (x, y) (as input.mouse keeps it; the clip rect is in
+/// screen coordinates) is held. `origin`: window.rs canvas_origin_in, which the caller, holding
+/// user32's lock, has at hand.
+pub(crate) fn hold_canvas(origin: (i32, i32), x: i32, y: i32) -> (i32, i32) {
+    let Some(r) = clip_rect() else {
+        return (x, y);
+    };
+    let (ox, oy) = origin;
+    let (sx, sy) = held(&r, x.saturating_add(ox), y.saturating_add(oy));
+    (sx.saturating_sub(ox), sy.saturating_sub(oy))
+}
+
+/// Ends the clip: another program takes the foreground (activate.rs), or the display mode changes.
 /// A display mode change resets the clip rect (Wine: server/window.c: the desktop window's
 /// resize calls set_clip_rectangle(NULL, SET_CURSOR_NOCLIP, reset); dlls/user32/tests/monitor.c
 /// "Resolution change resets clip rect").
@@ -43,10 +82,12 @@ pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
         if r.left > r.right || r.top > r.bottom {
             return false;
         }
-        crate::faked::faked!(
-            "user32",
-            "ClipCursor: the rect is kept for GetClipCursor; the cursor isn't held inside it, and an empty rect isn't widened to a fullscreen foreground window"
-        );
+        if r.left == r.right || r.top == r.bottom {
+            crate::faked::faked!(
+                "user32",
+                "ClipCursor: an empty rect isn't widened to a fullscreen foreground window"
+            );
+        }
         let v = virtual_screen();
         let c = RECT {
             left: r.left.max(v.left),
@@ -59,6 +100,17 @@ pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
     *CLIP_CURSOR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = new;
+    // The cursor comes inside at once (input.c 6401-6404).
+    if new.is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "ClipCursor: without pointer lock the host's visible pointer isn't confined, only the cursor the program sees"
+        );
+        let mut st = lock();
+        let origin = super::window::canvas_origin_in(&st);
+        st.input.mouse.hold(origin);
+    }
     true
 }
 
@@ -69,9 +121,6 @@ pub fn GetClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
     if lpRect.addr == 0 {
         return false;
     }
-    let r = CLIP_CURSOR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .unwrap_or_else(virtual_screen);
+    let r = clip_rect().unwrap_or_else(virtual_screen);
     lpRect.write(&mut ctx.memory, r).is_some()
 }

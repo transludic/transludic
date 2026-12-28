@@ -2358,7 +2358,8 @@ pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // GetCursorPos and DirectInput's relative motion consistent with each other.
     let mut st = lock();
     let (ox, oy) = canvas_origin_in(&st);
-    st.input.mouse.warp(X.wrapping_sub(ox), Y.wrapping_sub(oy));
+    let (x, y) = super::cursor_clip::hold_canvas((ox, oy), X.wrapping_sub(ox), Y.wrapping_sub(oy));
+    st.input.mouse.warp(x, y);
     true
 }
 
@@ -2373,7 +2374,7 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     };
     host::note_cursor(x, y);
     // Wine: dlls/win32u/input.c NtUserGetCursorPos: screen coordinates.
-    lpPoint
+    let written = lpPoint
         .write(
             &mut ctx.memory,
             POINT {
@@ -2381,7 +2382,12 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
                 y: y.wrapping_add(oy),
             },
         )
-        .is_some()
+        .is_some();
+    if !written {
+        // (Wine: dlls/user32/tests/input.c test_SetCursorPos, ERROR_NOACCESS for NULL.)
+        crate::kernel32::set_last_error(998);
+    }
+    written
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the global
