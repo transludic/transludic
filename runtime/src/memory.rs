@@ -281,17 +281,19 @@ impl Memory<'_> {
         return self.base;
     }
 
-    /// Host pointer for guest address `addr` (already folded). In zero-base mode, converts
-    /// `addr as usize` via integer-to-pointer cast instead of `null.add(addr)` (which would be
-    /// `gep inbounds` off `ptr null` — UB in Rust/LLVM).
+    /// Host pointer for guest address `addr` (already folded). On Linux x86-64 the base may be null
+    /// (zero-base mode), and `null.add(addr)` is undefined: there the address is an integer sum. Not
+    /// a test for null: LLVM keeps it, and every access of every program would pay for it.
     #[inline(always)]
     fn guest_ptr(&self, addr: u32) -> *mut u8 {
         let base = self.base();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        if base.is_null() {
-            return (addr as usize) as *mut u8;
+        return (base as usize + addr as usize) as *mut u8;
+        // Safety: inside the allocation (`read`).
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        unsafe {
+            base.add(addr as usize)
         }
-        unsafe { base.add(addr as usize) }
     }
 }
 
@@ -570,7 +572,7 @@ impl Memory<'static> {
         if cfg!(feature = "null_page_check") {
             return Err("null_page_check is enabled".into());
         }
-        if size > (1usize << 32) {
+        if size as u64 > 1u64 << 32 {
             return Err(format!("guest size {size:#x} exceeds 4 GiB"));
         }
         if envvar::var("THESEUS_ZERO_BASE").as_deref() == Ok("0") {
@@ -598,7 +600,7 @@ impl Memory<'static> {
             Ok(mem) => {
                 log::info!(
                     "guest memory: zero-base 4 GiB cage mapped at {ZERO_BASE_MIN:#x}..{:#x} (alias {:p})",
-                    (1usize << 32) + NATIVE_GUARD,
+                    (1u64 << 32) + NATIVE_GUARD as u64,
                     mem.as_ptr(),
                 );
                 mem
@@ -1340,7 +1342,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(
+    test,
+    not(feature = "null_page_check"),
+    target_arch = "x86_64",
+    target_os = "linux"
+))]
 mod zero_base_tests {
     use super::{Memory, NATIVE_GUARD, ZERO_BASE_MIN, linux_zero_base};
 
