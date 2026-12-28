@@ -110,7 +110,12 @@ pub fn job(
     static TID: AtomicU32 = AtomicU32::new(20);
     let tid = TID.fetch_add(1, Ordering::Relaxed);
     guest_thread(tid, size, move |ctx| {
-        ctx.cpu.long_mode = long;
+        #[cfg(feature = "x64")]
+        {
+            ctx.cpu.long_mode = long;
+        }
+        #[cfg(not(feature = "x64"))]
+        assert!(!long, "a 64-bit recording needs the x64 build");
         ws2_32::WSASetLastError(ctx, 0x1234);
         let (ret, data) = f(ctx);
         Done {
@@ -288,7 +293,7 @@ impl Probe {
     }
 
     fn set_entry_layout(&self) -> (u32, u32) {
-        if self.ctx.cpu.long_mode {
+        if self.ctx.cpu.long_mode() {
             (8, 8)
         } else {
             (4, 4)

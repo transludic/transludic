@@ -26,7 +26,11 @@ fn big_set(p: &mut Probe, at: u32, count: u32, first: [u32; 3]) {
 }
 
 fn slot(p: &mut Probe, at: u32, i: u32, s: u32) {
-    let (start, size) = if p.ctx.cpu.long_mode { (8, 8) } else { (4, 4) };
+    let (start, size) = if p.ctx.cpu.long_mode() {
+        (8, 8)
+    } else {
+        (4, 4)
+    };
     let b = u64::from(s).to_le_bytes();
     wr(&mut p.ctx, at + start + i * size, &b[..size as usize]);
 }
@@ -447,7 +451,12 @@ const DIFFERS: &[(&str, &str)] = &[
 
 fn replay(long: bool, recording: &str) {
     let mut p = Probe::new();
-    p.ctx.cpu.long_mode = long;
+    #[cfg(feature = "x64")]
+    {
+        p.ctx.cpu.long_mode = long;
+    }
+    #[cfg(not(feature = "x64"))]
+    assert!(!long, "a 64-bit recording needs the x64 build");
     sets(&mut p);
     states(&mut p);
     odd_timeouts(&mut p, long);
@@ -471,6 +480,7 @@ fn sock_select() {
     );
 }
 
+#[cfg(feature = "x64")]
 #[test]
 fn sock_select_w64() {
     in_own_process_with_env(

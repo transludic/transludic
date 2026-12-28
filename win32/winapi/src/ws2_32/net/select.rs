@@ -18,7 +18,7 @@ const EXCEPT: usize = 2;
 
 /// Where an fd_set's array starts and how long an entry (a SOCKET) is.
 fn layout(ctx: &Context) -> (u32, u32) {
-    if ctx.cpu.long_mode { (8, 8) } else { (4, 4) }
+    if ctx.cpu.long_mode() { (8, 8) } else { (4, 4) }
 }
 
 /// The fd_count at `set`, once the whole set is known to be the program's memory.
