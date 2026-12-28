@@ -417,12 +417,12 @@ fn on_stack(name: &str, code: impl Fn(&mut A, &Lay) -> R + 'static) -> Case {
     })
 }
 
-/// A pushf leaves the flags a program can't see the same of (IF, and those the host's
-/// scheduler and debugger use) on the stack; keep the six, AF and DF, in rax.
+/// A pushf leaves the flags a program can't see the same of (those the host's scheduler and
+/// debugger use) on the stack; keep the six, AF, DF and IF in rax.
 fn flags_to_rax(a: &mut A) -> R {
     a.pushfq()?;
     a.pop(rax)?;
-    a.and(eax, 0xcd5)?;
+    a.and(eax, 0xed5)?;
     a.mov(qword_ptr(rsp - 8), rax)
 }
 
@@ -498,7 +498,7 @@ fn stack_forms() -> Vec<Case> {
             a.popfq()?;
             a.pushfq()?;
             a.pop(rbx)?;
-            a.and(ebx, 0x20_0cd5)?;
+            a.and(ebx, 0x20_0ed5)?;
             a.mov(qword_ptr(rsp - 8), rbx)?;
             a.push(set as i32 ^ 0x81)?;
             // (popf leaves the upper three quarters of the eight bytes.)
@@ -515,7 +515,7 @@ fn stack_forms() -> Vec<Case> {
     out.push(case("pushf", |a, _| {
         a.pushf()?;
         a.pop(ax)?;
-        a.and(eax, 0xcd5)?;
+        a.and(eax, 0xed5)?;
         a.mov(word_ptr(rsp - 2), ax)?;
         a.ret()
     }));
@@ -712,6 +712,220 @@ fn double_shifts() -> Vec<Case> {
             a.ret()
         }));
     }
+    out
+}
+
+/// The forms whose cases elsewhere have a register or a memory operand, with the other.
+fn other_operands() -> Vec<Case> {
+    let mut out = vec![
+        case("div and idiv by memory", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            // Divisors from 1 up, so that every quotient fits.
+            for n in 0..6 {
+                a.and(byte_ptr(rsi + 8 * n + [0, 0, 1, 3, 1, 7][n as usize]), 0x7f)?;
+                a.or(byte_ptr(rsi + 8 * n), 1)?;
+            }
+            a.movzx(eax, al)?;
+            a.div(byte_ptr(rsi))?;
+            a.mov(ebx, eax)?;
+            a.mov(eax, r8d)?;
+            a.cbw()?;
+            a.idiv(byte_ptr(rsi + 8))?;
+            a.xor(ebx, eax)?;
+            a.xor(edx, edx)?;
+            a.div(word_ptr(rsi + 16))?;
+            a.lea(rcx, qword_ptr(rax + rdx * 8))?;
+            a.xor(edx, edx)?;
+            a.mov(eax, r9d)?;
+            a.div(dword_ptr(rsi + 24))?;
+            a.lea(r8, qword_ptr(rax + rdx * 8))?;
+            a.cwd()?;
+            a.idiv(word_ptr(rsi + 32))?;
+            a.lea(r9, qword_ptr(rax + rdx * 8))?;
+            a.mov(rax, r10)?;
+            a.cqo()?;
+            a.idiv(qword_ptr(rsi + 40))?;
+            a.cmp(rsi, rsi)?;
+            a.ret()
+        }),
+        on_stack("push and pop, the long forms", |a, _| {
+            a.db(&[0xff, 0xf1])?; // push rcx
+            a.db(&[0x41, 0xff, 0xf0])?; // push r8
+            a.db(&[0x66, 0xff, 0xf2])?; // push dx
+            a.db(&[0x66, 0x41, 0x8f, 0xc1])?; // pop r9w
+            a.db(&[0x8f, 0xc3])?; // pop rbx
+            a.db(&[0x41, 0x8f, 0xc2])?; // pop r10
+            a.mov(rax, rsp)
+        }),
+    ];
+    for n in [1u32, 9] {
+        out.push(case(
+            format!("shld, shrd by {n}, other operands"),
+            move |a, l| {
+                a.mov(rsi, l.data + 0x100)?;
+                a.mov(ecx, n)?;
+                for k in 0..12 {
+                    let at = rsi + 8 * k;
+                    match k {
+                        0 => a.shld(word_ptr(at), dx, n)?,
+                        1 => a.shld(dword_ptr(at), edx, n)?,
+                        2 => a.shld(qword_ptr(at), rdx, n)?,
+                        3 => a.shld(word_ptr(at), dx, cl)?,
+                        4 => a.shld(dword_ptr(at), edx, cl)?,
+                        5 => a.shld(r8, rdx, cl)?,
+                        6 => a.shrd(word_ptr(at), dx, n)?,
+                        7 => a.shrd(r9d, edx, n)?,
+                        8 => a.shrd(qword_ptr(at), rdx, n)?,
+                        9 => a.shrd(r10w, dx, cl)?,
+                        10 => a.shrd(dword_ptr(at), edx, cl)?,
+                        _ => a.shrd(qword_ptr(at), rdx, cl)?,
+                    }
+                    a.pushfq()?;
+                    a.pop(rax)?;
+                    a.and(eax, if n == 1 { 0x8c5 } else { 0xc5 })?;
+                    a.mov(qword_ptr(rsi + 0x100 + 8 * k), rax)?;
+                    a.mov(qword_ptr(rsp - 8), rax)?;
+                }
+                a.cmp(rsi, rsi)?;
+                a.ret()
+            },
+        ));
+    }
+    out
+}
+
+/// Shifts and rotates by cl where the count is 0 or 1 once it is cut to 5 or 6 bits, which
+/// define OF or leave every flag. (tests_long_gen.rs compares no OF after a count in cl.)
+fn shifts_by_cl() -> Vec<Case> {
+    type Four = fn(&mut A, i32) -> R;
+    macro_rules! four {
+        ($op:ident) => {
+            |a, size| match size {
+                1 => a.$op(byte_ptr(rsi), cl),
+                2 => a.$op(r9w, cl),
+                4 => a.$op(r10d, cl),
+                _ => a.$op(r11, cl),
+            }
+        };
+    }
+    let ops: [(&str, Four); 7] = [
+        ("shl", four!(shl)),
+        ("shr", four!(shr)),
+        ("sar", four!(sar)),
+        ("rol", four!(rol)),
+        ("ror", four!(ror)),
+        ("rcl", four!(rcl)),
+        ("rcr", four!(rcr)),
+    ];
+    let mut out = Vec::new();
+    for (name, op) in ops {
+        for count in [0u32, 1, 0x20, 0x21, 0x40, 0x41] {
+            out.push(case(format!("{name} by cl = {count:#x}"), move |a, l| {
+                a.lea(rsi, qword_ptr(l.data + 0x100))?;
+                a.pushfq()?;
+                a.pop(r12)?;
+                a.mov(ecx, count)?;
+                for size in [1, 2, 4, 8] {
+                    // OF after a count of 1, and AF where nothing was shifted.
+                    let of = match count & if size == 8 { 0x3f } else { 0x1f } {
+                        0 => 0x8d5,
+                        1 => 0x8c5,
+                        _ => 0xc5,
+                    };
+                    a.push(r12)?;
+                    a.popfq()?;
+                    op(a, size)?;
+                    a.pushfq()?;
+                    a.pop(rax)?;
+                    a.and(eax, of)?;
+                    a.mov(qword_ptr(rsi + 8 * size), rax)?;
+                    a.mov(qword_ptr(rsp - 8), rax)?;
+                }
+                a.cmp(rsi, rsi)?;
+                a.ret()
+            }));
+        }
+    }
+    out
+}
+
+/// Every register as a base and (but rsp) as an index, at each scale, with distances of each
+/// size and sign: 64-bit addresses, and 32-bit ones from registers with something above.
+fn addresses() -> Vec<Case> {
+    let r64 = [
+        rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15,
+    ];
+    let r32 = [
+        eax, ecx, edx, ebx, esp, ebp, esi, edi, r8d, r9d, r10d, r11d, r12d, r13d, r14d, r15d,
+    ];
+    let mut out = Vec::new();
+    for base in 0..16usize {
+        for cut in [false, true] {
+            let name = format!("addresses from {:?}, cut {cut}", r64[base]);
+            out.push(case(name, move |a, l| {
+                const HERE: i32 = 0x800;
+                let above = if cut { 0xdead_0000_0000 } else { 0 };
+                let saved = qword_ptr(l.data + 0xff0);
+                a.mov(saved, rsp)?;
+                // Without an index, and with each.
+                for (n, index) in (0..17usize).filter(|&x| x != base && x != 4).enumerate() {
+                    let scale = [1, 2, 4, 8][(n + base) % 4];
+                    let away = [0, -8, 0x7f, -0x200, 0x180, -0x80][(n + base / 4) % 6];
+                    a.mov(r64[base], l.data + HERE as u64 + above)?;
+                    let at = |of: AsmMemoryOperand| match cut {
+                        true => dword_ptr(of),
+                        false => dword_ptr(of),
+                    };
+                    let place = match (index, cut) {
+                        (16, false) => at(r64[base] + away),
+                        (16, true) => at(r32[base] + away),
+                        (x, false) => {
+                            a.mov(r64[x], 5 + n as u64)?;
+                            at(r64[base] + r64[x] * scale + away)
+                        }
+                        (x, true) => {
+                            a.mov(r64[x], 5 + n as u64 + (0xbeefu64 << 32))?;
+                            at(r32[base] + r32[x] * scale + away)
+                        }
+                    };
+                    a.add(place, 0x0101 + n as i32)?;
+                }
+                a.mov(rsp, saved)?;
+                a.ret()
+            }));
+        }
+    }
+    out
+}
+
+/// The hints of 0f 18 to 0f 1f, which processors without the extension take as no-ops, and with
+/// it as no more: no register or flag changes, and the address may be a bad one.
+fn hints() -> Vec<Case> {
+    let mut out = Vec::new();
+    for op in 0x18..=0x1fu8 {
+        for prefix in [&[][..], &[0x48], &[0x66]] {
+            let name = format!("hints {prefix:02x?} 0f {op:02x}");
+            out.push(case(name, move |a, _| {
+                a.mov(eax, 8)?;
+                for reg in 0..8u8 {
+                    for modrm in [reg << 3, 0xc0 | reg << 3] {
+                        a.db(prefix)?;
+                        a.db(&[0x0f, op, modrm])?;
+                    }
+                    // From the next instruction.
+                    a.db(&[0x0f, op, 5 | reg << 3, 0, 0, 0, 0])?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    out.push(case("hints 0f 0d", |a, _| {
+        a.mov(eax, 8)?;
+        for reg in 0..8u8 {
+            a.db(&[0x0f, 0x0d, reg << 3])?;
+        }
+        a.ret()
+    }));
     out
 }
 
@@ -925,6 +1139,10 @@ fn ours() -> Vec<Case> {
         counted_jumps(),
         exchanges(),
         double_shifts(),
+        other_operands(),
+        shifts_by_cl(),
+        addresses(),
+        hints(),
         narrow_strings(),
         others(),
     ]
@@ -935,13 +1153,14 @@ fn ours() -> Vec<Case> {
 
 #[test]
 fn our_cases() {
-    same(ours, 450);
+    same(ours, 553);
 }
 
 /// What a comparison with the processor can't have: exceptions (`traps_go_to_the_hook`), what
 /// stops the run (`what_is_missing_stops_the_run_by_name`), Windows' selectors
 /// (`the_processor_it_shows`), and returns to 16-bit addresses (`bad_addresses_stop_the_run`).
-const NO_CASE: [&str; 33] = [
+/// (0f 0d with memory is a prefetch.)
+const NO_CASE: [&str; 36] = [
     "Insb_m8_DX",
     "Insw_m16_DX",
     "Insd_m32_DX",
@@ -967,6 +1186,9 @@ const NO_CASE: [&str; 33] = [
     "Jmp_m1616",
     "Jmp_m1632",
     "Jmp_m1664",
+    "Reservednop_rm16_r16_0F0D, memory",
+    "Reservednop_rm32_r32_0F0D, memory",
+    "Reservednop_rm64_r64_0F0D, memory",
     "Pushw_FS",
     "Pushq_FS",
     "Popw_FS",
@@ -977,34 +1199,41 @@ const NO_CASE: [&str; 33] = [
     "Popq_GS",
 ];
 
-/// Every form of the integer instructions is in a case above, but for `NO_CASE`.
+/// Every form of the integer instructions is in a case above, but for `NO_CASE`: with a register
+/// and with a memory operand if it takes either.
 #[test]
 fn each_form_has_a_case() {
     let l = lay();
     let mut run = BTreeSet::new();
     for cases in [flow::all(), locked(), every_form(), ours()] {
         for cases in cases.chunks(200) {
-            let built = assemble(cases, &l);
-            run.extend(
-                built
-                    .iter()
-                    .flat_map(|b| &b.instrs)
-                    .map(|i| i.code() as u32),
-            );
+            for i in assemble(cases, &l).iter().flat_map(|b| &b.instrs) {
+                let memory = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
+                run.insert((i.code() as u32, memory));
+            }
         }
     }
-    let missing: Vec<String> = Code::values()
-        .filter(|&code| {
-            let info = code.op_code();
-            info.is_instruction()
-                && info.mode64()
-                && info.intel_decoder64()
-                && info.encoding() == EncodingKind::Legacy
-                && integer(code)
-                && !run.contains(&(code as u32))
-        })
-        .map(|code| format!("{code:?}"))
-        .collect();
+    let mut missing = Vec::new();
+    for code in Code::values() {
+        let info = code.op_code();
+        if !(info.is_instruction()
+            && info.mode64()
+            && info.intel_decoder64()
+            && info.encoding() == EncodingKind::Legacy
+            && integer(code))
+        {
+            continue;
+        }
+        let either =
+            (0..info.op_count()).any(|n| format!("{:?}", info.op_kind(n)).ends_with("_or_mem"));
+        let has = |memory| run.contains(&(code as u32, memory));
+        match (has(false), has(true)) {
+            (false, false) => missing.push(format!("{code:?}")),
+            (false, true) if either => missing.push(format!("{code:?}, register")),
+            (true, false) if either => missing.push(format!("{code:?}, memory")),
+            _ => {}
+        }
+    }
     assert_eq!(missing, NO_CASE);
 }
 
@@ -1233,19 +1462,35 @@ fn what_is_missing_stops_the_run_by_name() {
         bytes(&[0xb9, 7, 0, 0, 0, 0xcd, 0x29], "__fastfail(7)"),
         bytes(&[0xcd, 0x2e], "access violation"),
     ]);
-    // (assemble can't decode a vex prefix: the bytes go in over a nop.)
+    // (assemble can't decode a vex prefix: the bytes go in over a nop.) Prefixes that aren't
+    // allowed before one make it an invalid opcode (Intel SDM vol. 2A 2.3.2 to 2.3.5).
     let l = lay();
     let mut guest = Guest::new(&l, &[]);
     let (state, mem) = inputs(&l).swap_remove(0);
-    guest.put(&state, &mem);
-    let at = l.base as usize;
-    guest.ctx.memory.bytes[at..at + 4].copy_from_slice(&[0xc5, 0xf0, 0x58, 0xc2]);
-    let run = std::panic::AssertUnwindSafe(|| run64(&mut guest.ctx, at as u32));
-    let end = message(std::panic::catch_unwind(run).unwrap_err());
-    assert!(
-        end.contains("AVX") && end.contains(&format!("{at:#x}")),
-        "{end}"
-    );
+    let mut wrong = Vec::new();
+    for (code, want) in [
+        (&[0xc5, 0xf0, 0x58, 0xc2][..], "AVX"),
+        (&[0xc4, 0xe2, 0x79, 0x18, 0x06], "AVX"),
+        (&[0x62, 0xf1, 0x7c, 0x48, 0x10, 0x06], "AVX"),
+        (&[0x65, 0xc5, 0xf8, 0x10, 0x04, 0x25, 0x30, 0, 0, 0], "AVX"),
+        (&[0x67, 0xc5, 0xf8, 0x10, 0], "AVX"),
+        (&[0x26, 0x2e, 0x36, 0x3e, 0x64, 0xc5, 0xf8, 0x10, 0], "AVX"),
+        (&[0x66, 0xc5, 0xf8, 0x10, 0], "0xc000001d"),
+        (&[0xf0, 0xc5, 0xf8, 0x10, 0], "0xc000001d"),
+        (&[0xf2, 0xc5, 0xf8, 0x10, 0], "0xc000001d"),
+        (&[0x65, 0xf3, 0xc5, 0xf8, 0x10, 0], "0xc000001d"),
+        (&[0x48, 0xc5, 0xf8, 0x10, 0], "0xc000001d"),
+    ] {
+        guest.put(&state, &mem);
+        let at = l.base as usize;
+        guest.ctx.memory.bytes[at..at + code.len()].copy_from_slice(code);
+        let run = std::panic::AssertUnwindSafe(|| run64(&mut guest.ctx, at as u32));
+        let end = message(std::panic::catch_unwind(run).unwrap_err());
+        if !end.contains(want) || !end.contains(&format!("{at:#x}")) {
+            wrong.push(format!("{code:02x?}: wanted {want}, got {end}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Windows maps nothing in the first 64 KB, and guest memory ends where it ends: an address is
@@ -1392,8 +1637,8 @@ fn bad_addresses_stop_the_run() {
                 a.ret()
             }),
         );
-        let r = &guest.ctx.cpu64.regs;
-        (end, [r.rcx, r.rsi, r.rdi, r.rsp])
+        let (r, flags) = (&guest.ctx.cpu64.regs, guest.ctx.cpu.flags.bits() as u64);
+        (end, [r.rcx, r.rsi, r.rdi, r.rsp, flags & SIX])
     };
     // The last bytes, the first ones, and an address that wraps round 2^64 onto them.
     for at in [end - 4, 0x1_0000] {
@@ -1444,6 +1689,31 @@ fn bad_addresses_stop_the_run() {
     );
     assert!(stop.is_some_and(|s| s.contains(&write(end))));
     assert_eq!(regs[..3], [(1 << 62) - 2, l.data + 8, end]);
+    // A compare that faults part-way leaves the flags from before it (Intel SDM vol. 2B REP; and
+    // measured on this processor, which has the same registers then).
+    for scan in [false, true] {
+        let (stop, regs) = run(
+            "repe cmpsb and scasb",
+            Box::new(move |a| {
+                a.mov(rsi, l.data)?;
+                a.mov(rdi, end - 4)?;
+                a.mov(eax, 0x5a5a_5a5a)?;
+                a.mov(dword_ptr(rsi), eax)?;
+                a.mov(dword_ptr(rdi), eax)?;
+                a.mov(ecx, 8)?;
+                a.cmp(ecx, 9)?;
+                match scan {
+                    true => a.repe().scasb(),
+                    false => a.repe().cmpsb(),
+                }
+            }),
+        );
+        assert!(stop.is_some_and(|s| s.contains(&read(end))));
+        let rsi_is = l.data + if scan { 0 } else { 4 };
+        assert_eq!(regs[..3], [4, rsi_is, end]);
+        // 8 - 9: a borrow, a sign and even parity.
+        assert_eq!(regs[4], 0x85, "scan {scan}");
+    }
     // strlen's: the count is no length.
     let (stop, _) = run(
         "repne scasb",
@@ -1497,6 +1767,8 @@ fn traps_go_to_the_hook() {
     for (code, m, status) in [
         (&[0xcc][..], Int3, 0x8000_0003),
         (&[0xf1], Int1, 0x8000_0004),
+        (&[0xcd, 0x03], Int, 0x8000_0003), // at its second byte
+        (&[0xcd, 0x2c], Int, 0xc000_0420), // STATUS_ASSERTION_FAILURE
         (&[0x0f, 0x0b], Ud2, 0xc000_001d),
         (&[0x0f, 0xb9, 0xc1], Ud1, 0xc000_001d),
         // The first byte becomes a lock: on a register, on a load and on a compare.
@@ -1529,12 +1801,15 @@ fn traps_go_to_the_hook() {
             b.bytes[0] = 0xf0;
             (ip, name) = (b.start, format!("{INVALID:?}"));
         }
+        // Windows gives a breakpoint the address before the next instruction (Wine 12's
+        // vectored handler shows the same).
+        let given = ip + (b.bytes[..2] == [0xcd, 0x03]) as u32;
         SEEN.set(None);
         edge::TRAP_HANDLER.set(Some(hook));
         let (end, after) = guest.run(&b, &state, &mem);
         edge::TRAP_HANDLER.set(None);
         let seen = SEEN.get().unwrap_or_else(|| panic!("{}: no trap", b.name));
-        assert_eq!((seen.0, seen.1), (code, ip), "{}", b.name);
+        assert_eq!((seen.0, seen.1), (code, given), "{}", b.name);
         // Nothing came after it but the ret, and it changed nothing itself.
         let mut before = end.gpr;
         before[4] -= 8;
@@ -1771,6 +2046,280 @@ fn translated_code_is_entered() {
         let got = (guest.ctx.cpu64.regs.rax, TRANSLATED.get());
         assert_eq!(got, (want, entered), "{at:#x}, jump {jump}");
     }
+}
+
+/// Whether this is the process in which `name`, a test of this file, runs alone: what it sets is
+/// the whole process's. Otherwise it has passed in one.
+fn alone(name: &str) -> bool {
+    const CHILD: &str = "INTERP64_ALONE";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let name = format!("tests_interp64::{name}");
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &name, "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .expect("child test");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// A translated function as one is entered whose row says IR_FLAGS_CLEAR (tcir.rs enter_body):
+/// not at the depth bound, and with no flag set.
+fn enter_translated(ctx: &mut Context, entry: u32, body: fn(&mut Context)) -> u32 {
+    if ctx.depth >= runtime::interrupt::max_depth() {
+        return entry;
+    }
+    TRANSLATED.set(TRANSLATED.get() + 1);
+    ctx.cpu.flags = Flags::empty();
+    body(ctx);
+    ctx.pop64() as u32
+}
+
+/// While an interrupt is wanted (`max_depth()` is 0) the interpreter leaves for the trampoline,
+/// which serves it: but not where translated code would lose a flag the program has set, nor
+/// with the direction flag set (interp.rs `resumable`). There it goes on to the next jump.
+/// And the depth bound and the host stack's floor themselves.
+#[test]
+fn an_interrupt_is_served_where_nothing_is_lost() {
+    if !alone("an_interrupt_is_served_where_nothing_is_lost") {
+        return;
+    }
+    use runtime::interrupt;
+    thread_local! {
+        static SERVED: Cell<u32> = const { Cell::new(0) };
+    }
+    interrupt::set_handler(|_| SERVED.set(SERVED.get() + 1));
+    assert!(runtime::interp_api::install_interp64(
+        |ctx, pc| ctx.dispatch(pc)
+    ));
+
+    // Another thread's request, made here so that it always comes at the same place.
+    fn asks(ctx: &mut Context, _entry: u32) -> u32 {
+        interrupt::request();
+        ctx.pop64() as u32
+    }
+    fn carry(ctx: &mut Context, entry: u32) -> u32 {
+        enter_translated(ctx, entry, |ctx| {
+            ctx.cpu64.regs.rax = ctx.cpu.flags.contains(Flags::CF) as u64
+        })
+    }
+    fn load(ctx: &mut Context, entry: u32) -> u32 {
+        enter_translated(ctx, entry, |ctx| {
+            let r = &mut ctx.cpu64.regs;
+            r.rsi = match ctx.cpu.flags.contains(Flags::DF) {
+                true => r.rsi - 1,
+                false => r.rsi + 1,
+            };
+        })
+    }
+    fn triple(ctx: &mut Context, entry: u32) -> u32 {
+        enter_translated(ctx, entry, |ctx| {
+            ctx.cpu64.regs.rax = ctx.cpu64.regs.rcx * 3
+        })
+    }
+    let l = lay();
+    // (Before the programs: only a jump backward or a return looks for requests.)
+    let at = move |n: u64| l.base + n * 0x100;
+    let room = || case("room", |a, _| a.db(&[0xcc; 0x400]));
+    let funcs = [
+        (at(0) as u32, asks as FuncFn),
+        (at(1) as u32, carry as FuncFn),
+        (at(2) as u32, load as FuncFn),
+        (at(3) as u32, triple as FuncFn),
+    ];
+    let mut guest = Guest::new(&l, &funcs);
+    guest.ctx.blocks = CodeMap::made(&[(
+        runtime::RETURN_FROM_X86_ADDR32,
+        Context::return_from_x86 as ContFn,
+    )]);
+    // The same functions as code: what the interpreter goes by, and may run instead.
+    for (n, code) in [
+        (0, &[0xc3][..]),
+        (1, &[0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]), // setb al; movzx eax, al; ret
+        (2, &[0xac, 0xfc, 0xc3]),                         // lodsb; cld; ret
+        (3, &[0x8d, 0x04, 0x49, 0xc3]),                   // lea eax, [rcx + rcx * 2]; ret
+    ] {
+        guest.ctx.memory.bytes[at(n) as usize..][..code.len()].copy_from_slice(code);
+    }
+    let (state, mem) = inputs(&l).swap_remove(0);
+    type Program = Box<dyn Fn(&mut A) -> R>;
+    let ask = move |a: &mut A| -> R {
+        a.mov(rbx, at(0))?;
+        a.call(rbx)
+    };
+    // Its name, the bound, rax or else rsi's way from the data, translated functions entered,
+    // and interrupts served.
+    let programs: Vec<(&str, u32, u64, u32, u32, Program)> = vec![
+        (
+            "a jump to code that reads the carry",
+            u32::MAX,
+            1,
+            0,
+            0,
+            Box::new(move |a| {
+                ask(a)?;
+                a.mov(rdx, at(1))?;
+                a.stc()?;
+                a.jmp(rdx)
+            }),
+        ),
+        (
+            "a return to code that reads the carry",
+            u32::MAX,
+            1,
+            0,
+            0,
+            Box::new(move |a| {
+                ask(a)?;
+                a.mov(rdx, at(1))?;
+                a.push(rdx)?;
+                a.stc()?;
+                a.ret()
+            }),
+        ),
+        (
+            "a jump with the direction flag set",
+            u32::MAX,
+            0xff,
+            0,
+            0,
+            Box::new(move |a| {
+                ask(a)?;
+                a.mov(rdx, at(2))?;
+                a.std()?;
+                a.jmp(rdx)
+            }),
+        ),
+        (
+            "served once such code has returned",
+            u32::MAX,
+            1,
+            0,
+            1,
+            Box::new(move |a| {
+                let mut f = a.create_label();
+                a.call(f)?;
+                a.add(eax, 0)?;
+                a.ret()?;
+                a.set_label(&mut f)?;
+                ask(a)?;
+                a.mov(rdx, at(1))?;
+                a.stc()?;
+                a.jmp(rdx)
+            }),
+        ),
+        (
+            "a jump to code that reads no flag",
+            u32::MAX,
+            15,
+            1,
+            1,
+            Box::new(move |a| {
+                ask(a)?;
+                a.mov(ecx, 5)?;
+                a.mov(rdx, at(3))?;
+                a.jmp(rdx)
+            }),
+        ),
+        (
+            "a jump to code that isn't translated",
+            u32::MAX,
+            1,
+            0,
+            1,
+            Box::new(move |a| {
+                let (mut to, mut main) = (a.create_label(), a.create_label());
+                a.jmp(main)?;
+                a.set_label(&mut to)?;
+                a.setb(al)?;
+                a.movzx(eax, al)?;
+                a.ret()?;
+                a.set_label(&mut main)?;
+                ask(a)?;
+                a.stc()?;
+                a.jmp(to)
+            }),
+        ),
+        (
+            "a call at the depth bound",
+            1,
+            16,
+            1,
+            0,
+            Box::new(move |a| {
+                a.mov(ecx, 5)?;
+                a.mov(rdx, at(3))?;
+                a.call(rdx)?;
+                a.add(eax, 1)?;
+                a.ret()
+            }),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, bound, want, entered, served, program) in programs {
+        let program = case(name, move |a: &mut A, l: &Lay| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.xor(eax, eax)?;
+            program(a)
+        });
+        let b = assemble(&[room(), program], &l).swap_remove(1);
+        guest.put(&state, &mem);
+        guest.put_code(&b);
+        interrupt::set_max_depth(bound);
+        (TRANSLATED.set(0), SERVED.set(0));
+        let f = guest.ctx.indirect32(b.start);
+        guest.ctx.call_x64(f, &[]);
+        let r = &guest.ctx.cpu64.regs;
+        let got = match name.contains("direction") {
+            true => r.rsi.wrapping_sub(l.data) & 0xff | r.rsp.wrapping_sub(l.top),
+            false => r.rax | r.rsp.wrapping_sub(l.top),
+        };
+        let got = (got, TRANSLATED.get(), SERVED.get());
+        if got != (want, entered, served) {
+            wrong.push(format!(
+                "{name}: {got:?}, not {:?}",
+                (want, entered, served)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // At the bound nothing runs.
+    let b = assemble(&[room(), case("rax", |a, _| a.mov(eax, 1))], &l).swap_remove(1);
+    guest.put(&state, &mem);
+    guest.put_code(&b);
+    interrupt::set_max_depth(0);
+    assert_eq!(run64(&mut guest.ctx, b.start), b.start);
+    assert_eq!(gprs(&mut guest.ctx).map(|r| *r), state.gpr);
+    interrupt::set_max_depth(u32::MAX);
+
+    // Below the host stack's floor a call of translated code is left to the trampoline.
+    let calls = case("call", move |a, _| {
+        a.mov(ecx, 5)?;
+        a.mov(rdx, at(3))?;
+        a.call(rdx)?;
+        a.add(eax, 1)?;
+        a.ret()
+    });
+    let b = assemble(&[room(), calls], &l).swap_remove(1);
+    guest.put(&state, &mem);
+    guest.put_code(&b);
+    guest.ctx.host_stack_floor = u64::MAX;
+    TRANSLATED.set(0);
+    assert_eq!(run64(&mut guest.ctx, b.start), at(3) as u32);
+    assert!(guest.ctx.unwinding);
+    assert_eq!((guest.ctx.depth, TRANSLATED.get()), (0, 0));
+    (guest.ctx.host_stack_floor, guest.ctx.unwinding) = (0, false);
+    let back = guest.ctx.dispatch(at(3) as u32);
+    assert_eq!(run64(&mut guest.ctx, back) as u64, l.done);
+    assert_eq!((guest.ctx.cpu64.regs.rax, TRANSLATED.get()), (16, 1));
 }
 
 /// A thread that is to end does so in a loop without a call.

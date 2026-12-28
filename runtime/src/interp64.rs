@@ -21,7 +21,9 @@ use std::sync::atomic::Ordering;
 use iced_x86::FlowControl;
 
 use super::isa64::{self, Dec, Flow};
-use super::{CACHE_BUDGET, CACHE_SIZE, EXIT_NONE, EXIT_OK, Engine64, MAX_BLOCK, RANGE_GEN};
+use super::{
+    CACHE_BUDGET, CACHE_SIZE, EXIT_FLAGS, EXIT_NONE, EXIT_OK, Engine64, MAX_BLOCK, RANGE_GEN,
+};
 use crate::{Context, FuncFn, exit_kind, interrupt};
 
 /// Runs one of our functions: called with its address, returns the one the program goes on at.
@@ -316,7 +318,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
             };
             if polls
                 && (ctx.attention.load(Ordering::Relaxed) != 0 || interrupt::max_depth() == 0)
-                && let Some(to) = serve(ctx, pc)
+                && let Some(to) = serve(ctx, pc, called)
             {
                 return to;
             }
@@ -330,7 +332,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
 /// serves it (machine.rs run_builtin_at_bound). Some: leave with that address.
 #[cold]
 #[inline(never)]
-fn serve(ctx: &mut Context, to: u32) -> Option<u32> {
+fn serve(ctx: &mut Context, to: u32, called: bool) -> Option<u32> {
     ctx.cpu.fpu.to_plain();
     let w = interrupt::serve_attention(ctx, to);
     if w != 0 {
@@ -340,8 +342,10 @@ fn serve(ctx: &mut Context, to: u32) -> Option<u32> {
         ctx.terminating |= kind == exit_kind::EXIT_TERMINATE;
         return Some(to);
     }
-    // The rest is the trampoline's, which dispatches `to` again.
-    (interrupt::max_depth() == 0).then(|| {
+    // The rest is the trampoline's, which dispatches `to` again: not where translated code would
+    // lose the program's flags or DF (super::resumable). It is asked again at the next jump.
+    let resumable = called || !super::df_set(ctx) && super::exit_of::<64>(ctx, to) != EXIT_FLAGS;
+    (interrupt::max_depth() == 0 && resumable).then(|| {
         super::note_resume(to);
         to
     })

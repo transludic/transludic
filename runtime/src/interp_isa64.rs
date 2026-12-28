@@ -43,6 +43,7 @@ pub mod status {
     pub const DIVIDE_BY_ZERO: u32 = 0xc000_0094;
     pub const INTEGER_OVERFLOW: u32 = 0xc000_0095;
     pub const PRIVILEGED_INSTRUCTION: u32 = 0xc000_0096;
+    pub const ASSERTION_FAILURE: u32 = 0xc000_0420;
 }
 
 /// An exception an instruction raises, with ctx as before the instruction.
@@ -129,8 +130,14 @@ pub fn end(ctx: &Context, i: &Instruction, kind: &'static str, what: &str) -> ! 
 #[cold]
 #[inline(never)]
 pub fn raise(ctx: &mut Context, i: &Instruction, t: &Trap) -> u32 {
+    // Windows gives a breakpoint the byte before the next instruction, which is the second one
+    // of `int 3`'s long form.
+    let at = match t.code {
+        status::BREAKPOINT => i.next_ip32() - 1,
+        _ => i.ip32(),
+    };
     if t.access.is_none()
-        && let Some(to) = ctx.trap64(t.code, i.ip32())
+        && let Some(to) = ctx.trap64(t.code, at)
     {
         return to;
     }
@@ -430,7 +437,8 @@ fn class(i: &Instruction) -> Class {
         Ud0 | Ud1 | Ud2 => return Class::Ud("ud"),
         // Encodings that processors without these take as another instruction: bsf and bsr with
         // a prefix they ignore, and no-ops.
-        Tzcnt | Lzcnt | Endbr32 | Endbr64 | Rdsspd | Rdsspq | Cldemote => return Class::Plain,
+        Tzcnt | Lzcnt | Endbr32 | Endbr64 | Rdsspd | Rdsspq | Cldemote | Prefetchit0
+        | Prefetchit1 => return Class::Plain,
         _ => {}
     }
     if !i.cpuid_features().iter().all(|&f| reported(f)) {
@@ -921,7 +929,13 @@ fn string(ctx: &mut Context, d: &Dec, op: Mnemonic, size: u8) -> Res<()> {
         return Ok(());
     }
     let cut = |v: u64| if d.a32 { v as u32 as u64 } else { v };
-    let step = match ctx.cpu.flags.contains(Flags::DF) {
+    // A compare that faults leaves the flags from before the first one (Intel SDM vol. 2B REP).
+    let flags = ctx.cpu.flags;
+    let faulted = |ctx: &mut Context, t| {
+        ctx.cpu.flags = flags;
+        t
+    };
+    let step = match flags.contains(Flags::DF) {
         true => (size as u64).wrapping_neg(),
         false => size as u64,
     };
@@ -963,13 +977,13 @@ fn string(ctx: &mut Context, d: &Dec, op: Mnemonic, size: u8) -> Res<()> {
                 advance(ctx, RSI);
             }
             Scasb => {
-                let v = load(ctx, dest(ctx), size)?;
+                let v = load(ctx, dest(ctx), size).map_err(|t| faulted(ctx, t))?;
                 alu(Sub, size, ctx.cpu64.regs.rax, v, &mut ctx.cpu.flags);
                 advance(ctx, RDI);
             }
             _ => {
-                let x = load(ctx, source(ctx), size)?;
-                let y = load(ctx, dest(ctx), size)?;
+                let x = load(ctx, source(ctx), size).map_err(|t| faulted(ctx, t))?;
+                let y = load(ctx, dest(ctx), size).map_err(|t| faulted(ctx, t))?;
                 alu(Sub, size, x, y, &mut ctx.cpu.flags);
                 advance(ctx, RSI);
                 advance(ctx, RDI);
@@ -1011,14 +1025,19 @@ pub fn step(ctx: &mut Context, d: &Dec) -> Res<Flow> {
         Class::Locked => locked(ctx, d).map(|()| Flow::Next),
         Class::Sse => unimplemented(ctx, d, "SSE"),
         Class::Newer => unimplemented(ctx, d, "cpuid doesn't report its extension"),
-        // A vex or evex prefix: AVX, which the decoder is built without.
-        Class::Ud(_)
-            if d.is_invalid() && matches!(ctx.memory.read::<u8>(d.ip32()), 0xc4 | 0xc5 | 0x62) =>
-        {
-            unimplemented(ctx, d, "AVX")
-        }
+        Class::Ud(_) if d.is_invalid() && is_avx(ctx, d) => unimplemented(ctx, d, "AVX"),
         Class::Ud(why) => Err(Trap::new(status::ILLEGAL_INSTRUCTION, why)),
     }
+}
+
+/// Whether bytes the decoder, which is built without AVX, takes for no instruction begin with a
+/// vex or evex prefix: also behind the segment and address size prefixes, the ones allowed
+/// before it (Intel SDM vol. 2A 2.3.2 to 2.3.5).
+fn is_avx(ctx: &Context, d: &Dec) -> bool {
+    let bytes = ctx.memory.read::<[u8; 15]>(d.ip32());
+    let prefix = |b: &&u8| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67);
+    let first = bytes.iter().find(|b| !prefix(b));
+    matches!(first, Some(0xc4 | 0xc5 | 0x62))
 }
 
 /// Everything that isn't vector, x87 or MMX code.
@@ -1253,7 +1272,8 @@ fn integer(ctx: &mut Context, d: &Dec) -> Res<Flow> {
             }
         }
         Pushfq | Pushf => {
-            let v = Flags::pushed_image(ctx.cpu.flags.bits());
+            // (A program sees interrupts enabled.)
+            let v = Flags::pushed_image(ctx.cpu.flags.bits()) | Flags::IF_BIT;
             push(ctx, if m == Pushf { 2 } else { 8 }, v as u64)?;
         }
         Popfq | Popf => {
@@ -1365,9 +1385,11 @@ fn integer(ctx: &mut Context, d: &Dec) -> Res<Flow> {
 
         // ---- The processor.
         Nop | Reservednop | Endbr32 | Endbr64 | Rdsspd | Rdsspq | Cldemote | Prefetchnta
-        | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetch | Prefetchw | Prefetchwt1 | Wait => {}
-        // Guest loads and stores already keep x86's order (Memory), all but a store before a
-        // later load, which is mfence's (Intel SDM vol. 3A 9.2.3.4).
+        | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetch | Prefetchw | Prefetchwt1
+        | Prefetchit0 | Prefetchit1 | Wait => {}
+        // On x86-64 loads and stores of guest memory are the processor's, in its order: all but
+        // a store before a later load, which is mfence's (Intel SDM vol. 3A 9.2.3.4). Elsewhere
+        // that takes the runtime's tso-atomic feature.
         Lfence | Sfence => {}
         Mfence => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
         Pause => crate::interrupt::spin_wait(),
@@ -1386,6 +1408,11 @@ fn integer(ctx: &mut Context, d: &Dec) -> Res<Flow> {
         Int if d.immediate8() == 0x29 => {
             let what = format!("__fastfail({})", ctx.cpu64.regs.rcx as u32);
             end(ctx, d, "interp64-fastfail", &what)
+        }
+        Int if d.immediate8() == 3 => return Err(Trap::new(status::BREAKPOINT, "int 3")),
+        // __int2c, a failed NT_ASSERT.
+        Int if d.immediate8() == 0x2c => {
+            return Err(Trap::new(status::ASSERTION_FAILURE, "int 2c"));
         }
         // What the processor makes of a gate the program may not use.
         Int => return Err(Trap::access(u64::MAX, Access::Read)),
