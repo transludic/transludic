@@ -42,6 +42,7 @@ members = [
   "win32/vk_host/so",
   "win32/winapi",
   "win32/winapi_d3dx9",
+  "win32/winapi_dx_legacy",
   "win32/winapi_misc",
   "win32/winapi_facade",
 ]

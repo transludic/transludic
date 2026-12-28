@@ -1,5 +1,5 @@
-# win32/winapi/src/dinput.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/dinput.rs"
+# win32/winapi_dx_legacy/src/dinput.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_dx_legacy/src/dinput.rs"
 class = "wine-data"
 scope = "partial"
 functions = ["objects", "input_guid", "object_table_like_wine", "device_instance_bytes", "caps_and_info_sizes"]

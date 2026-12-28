@@ -1,5 +1,5 @@
-# win32/winapi/src/dplayx.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/dplayx.rs"
+# win32/winapi_dx_legacy/src/dplayx.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_dx_legacy/src/dplayx.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["IID_IUNKNOWN", "CreateAddress", "EnumAddress", "create_compound", "conn_size", "write_conn", "com_objects", "enumerations_find_no_providers", "lobby_methods_unlobbied (part)"]

@@ -2543,7 +2543,7 @@ fn wake_event(
 
 /// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
 /// event.
-pub(crate) fn signal_event(h: HANDLE) -> bool {
+pub fn signal_event(h: HANDLE) -> bool {
     let (ok, plan) = set_event_wake(h, true, Event::set);
     if ok {
         plan.fire();

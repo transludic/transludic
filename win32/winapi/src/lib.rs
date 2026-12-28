@@ -59,11 +59,7 @@ pub mod d3d9_validator;
 pub mod d3dim;
 mod data_imports;
 pub mod ddraw;
-pub mod dinput;
-pub mod dinput7;
-pub mod dinput8;
 mod dllexport;
-pub mod dplayx;
 pub mod dsdmo;
 pub mod dsound;
 pub mod dsound8;
@@ -128,7 +124,6 @@ mod resample;
 pub(crate) mod reserved;
 pub mod sdl2;
 pub mod shell32;
-pub mod shelllink;
 pub(crate) mod stall;
 #[cfg(test)]
 mod stall_tests;
@@ -892,8 +887,7 @@ pub mod test_util {
 
     /// As in_own_process, with settings in place before the child's first clock or
     /// configuration read. Leave the parent's environment and other tests alone.
-    #[cfg(test)]
-    pub(crate) fn in_own_process_with_env(test: &str, vars: &[(&str, &str)], f: impl FnOnce()) {
+    pub fn in_own_process_with_env(test: &str, vars: &[(&str, &str)], f: impl FnOnce()) {
         if own_process_child(test, f) {
             return;
         }

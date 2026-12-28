@@ -8,6 +8,8 @@
 #![allow(non_upper_case_globals)]
 
 pub use d3dx9::d3dx9_27;
+// win32/winapi_dx_legacy: dinput/dinput7/dinput8/dplayx/shelllink (crate split X2).
+pub use dx_legacy::{dinput, dinput7, dinput8, dplayx, shelllink};
 // win32/winapi_misc: the small leaf DLLs (crate split X1).
 pub use misc::{
     avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
@@ -22,7 +24,9 @@ pub use winapi_core::*;
 /// Called once before any guest code runs (`program::run`, `load`, `load_x64`) and by facade tests.
 pub fn install_leaf_hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {});
+    ONCE.call_once(|| {
+        dx_legacy::register_hooks();
+    });
 }
 
 /// Program loader/runner: installs leaf-crate hooks before delegating to the core.
@@ -732,6 +736,119 @@ mod dsound {
                     "missing builtin {key}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod leaf_integration_tests {
+    /// Every class in `ole32::CLASS_DLLS` (core and leaf crates alike) refuses cleanly with
+    /// REGDB_E_CLASSNOTREG when its layout did not opt in, and succeeds once its methods are
+    /// registered.
+    #[test]
+    fn ole32_classes_without_layout_opt_in() {
+        winapi_core::test_util::in_own_process(
+            concat!(module_path!(), "::ole32_classes_without_layout_opt_in"),
+            || {
+                crate::install_leaf_hooks();
+                let mut ctx = winapi_core::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                let ifaces = |dll: &str| -> &[&[&str]] {
+                    match dll {
+                        "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
+                        "dxdiagn" => &[
+                            crate::dxdiagn::IDxDiagProvider::EXPORTS,
+                            crate::dxdiagn::IDxDiagContainer::EXPORTS,
+                        ],
+                        "dplayx" => &[
+                            crate::dplayx::IDirectPlay::EXPORTS,
+                            crate::dplayx::IDirectPlay2A::EXPORTS,
+                            crate::dplayx::IDirectPlay2::EXPORTS,
+                            crate::dplayx::IDirectPlay3A::EXPORTS,
+                            crate::dplayx::IDirectPlay3::EXPORTS,
+                            crate::dplayx::IDirectPlay4A::EXPORTS,
+                            crate::dplayx::IDirectPlay4::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
+                        ],
+                        "ddraw" => &[
+                            crate::ddraw::IDirectDraw::EXPORTS,
+                            crate::ddraw::IDirectDraw2::EXPORTS,
+                            crate::ddraw::IDirectDraw4::EXPORTS,
+                            crate::ddraw::IDirectDraw7::EXPORTS,
+                            crate::ddraw::IDirectDrawClipper::EXPORTS,
+                        ],
+                        "shelllink" => &[
+                            crate::shelllink::IShellLinkA::EXPORTS,
+                            crate::shelllink::IShellLinkW::EXPORTS,
+                            crate::shelllink::IPersistFile::EXPORTS,
+                        ],
+                        "wbemprox" => &[
+                            crate::wbemprox::IWbemLocator::EXPORTS,
+                            crate::wbemprox::IWbemServices::EXPORTS,
+                            crate::wbemprox::IEnumWbemClassObject::EXPORTS,
+                            crate::wbemprox::IWbemClassObject::EXPORTS,
+                        ],
+                        _ => panic!("{dll}: add its interfaces to this test"),
+                    }
+                };
+                let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
+                let write_guid = |ctx: &mut runtime::Context, at: u32, g: u128| {
+                    ctx.memory.write::<u32>(at, (g >> 96) as u32);
+                    ctx.memory.write::<u16>(at + 4, (g >> 80) as u16);
+                    ctx.memory.write::<u16>(at + 6, (g >> 64) as u16);
+                    ctx.memory
+                        .write::<[u8; 8]>(at + 8, (g as u64).to_be_bytes());
+                };
+                write_guid(&mut ctx, riid, 0x00000000_0000_0000_c000_000000000046);
+                for &(name, g, _) in crate::ole32::CLASS_DLLS {
+                    write_guid(&mut ctx, clsid, g);
+                    ctx.memory.write::<u32>(ppv, 0xdead);
+                    assert_eq!(
+                        crate::ole32::CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        crate::com::REGDB_E_CLASSNOTREG,
+                        "{name} without layout opt-in"
+                    );
+                    assert_eq!(ctx.memory.read::<u32>(ppv), 0, "{name} cleared *ppv");
+                }
+                let mut addr = 0x100u32;
+                for &(_, _, dll) in crate::ole32::CLASS_DLLS {
+                    for methods in ifaces(dll) {
+                        for m in *methods {
+                            crate::kernel32::register_export(dll, m, addr);
+                            addr += 1;
+                        }
+                    }
+                }
+                for &(name, g, _) in crate::ole32::CLASS_DLLS {
+                    write_guid(&mut ctx, clsid, g);
+                    ctx.memory.write::<u32>(ppv, 0);
+                    assert_eq!(
+                        crate::ole32::CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        0,
+                        "{name} with layout opt-in"
+                    );
+                    assert_ne!(ctx.memory.read::<u32>(ppv), 0, "{name} wrote object");
+                }
+            },
+        );
+    }
+
+    /// DirectInput do-nothing stubs moved to `winapi_dx_legacy` remain classified in the facade's
+    /// EXPORT_KINDS table.
+    #[test]
+    fn dinput_wrapper_logs_do_nothing() {
+        use crate::stub_kind::{IGNORES, IGNORES_FAILS, name};
+        for f in [
+            "dinput::IDirectInput::EnumDevices",
+            "dinput::IDirectInput::GetDeviceStatus",
+        ] {
+            let kind = crate::export_kind(f).map(name);
+            assert!(
+                [Some(name(IGNORES)), Some(name(IGNORES_FAILS))].contains(&kind),
+                "{f}: unexpected export_kind {kind:?}"
+            );
         }
     }
 }

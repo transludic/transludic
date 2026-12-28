@@ -3592,7 +3592,7 @@ pub(crate) fn next_tab_stop(dlg: u32, from: Option<u32>, prev: bool) -> Option<u
 }
 
 /// A handle naming a window of the program: one of `windows`, or the legacy host window.
-pub(crate) fn is_window(hwnd: u32) -> bool {
+pub fn is_window(hwnd: u32) -> bool {
     if hwnd == 0 {
         return false;
     }

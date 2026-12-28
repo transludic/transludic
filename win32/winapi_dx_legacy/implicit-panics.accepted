@@ -1,0 +1,17 @@
+# Implicit-panic gate: accepted findings for win32/winapi_dx_legacy (audit-implicit-panics.sh).
+# Moved with dinput.rs and dinput8.rs from win32/winapi/implicit-panics.accepted.
+dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 1
+dinput.rs::IDirectInputDevice::GetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
+dinput.rs::IDirectInputDevice::SetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
+dinput.rs::IDirectInputDevice::key_property::arith::at+=2 1
+dinput.rs::IDirectInputDevice::key_property::arith::pdiph+16 1
+dinput.rs::IDirectInputDevice::key_property::arith::pdiph+DIPROPDWORD_DWDATA 1
+dinput.rs::IDirectInputDevice::key_property::arith::pdiph+DIPROPHEADER_DWHOW 1
+dinput.rs::IDirectInputDevice::key_property::arith::pdiph+DIPROPHEADER_DWOBJ 1
+dinput.rs::key_name::index::PLAIN[dikasusize] 1
+dinput8.rs::add_ref::arith::*n+=1 1
+dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&b.to_le_bytes()) 1
+dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&c.to_le_bytes()) 1
+dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&d) 1
+dinput8.rs::refs::unwrap::REFS.lock().unwrap() 1
+dinput8.rs::release::arith::*n-=1 1

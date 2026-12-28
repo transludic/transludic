@@ -1,0 +1,28 @@
+# Legacy DirectX / Shell COM leaf DLLs (`dinput`, `dinput7`, `dinput8`, `dplayx`, `shelllink`),
+# split out of win32/winapi so edits here rebuild this crate instead of the core (deusex-web
+# traces/crate-split-map.md step X2; traces/winsplit/DESIGN.md). Users depend on
+# win32/winapi_facade, which re-exports these modules as `winapi::<dll>`.
+[package]
+name = "winapi_dx_legacy"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name, as winapi_d3dx9 and winapi_misc: module_path!() stays "winapi::<dll>::...".
+name = "winapi"
+# No doctests: rustdoc would get two crates named `winapi` (E0464).
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi", default-features = false }
+host = { workspace = true }
+log = { workspace = true }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+
+[features]
+x64 = ["winapi/x64"]

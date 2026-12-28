@@ -20,8 +20,6 @@ fn the_wrapper_logs_them() {
         "d3d6::IDirectDrawClipper::GetClipList",
         "d3d6::IDirectDrawClipper::SetClipList",
         "d3d9::IDirect3DVolumeTexture9::GenerateMipSubLevels",
-        "dinput::IDirectInput::EnumDevices",
-        "dinput::IDirectInput::GetDeviceStatus",
         "imm32::ImmGetCandidateListA",
         "imm32::ImmGetCandidateListW",
         "imm32::ImmGetCompositionStringA",
@@ -99,9 +97,7 @@ fn the_others_log_themselves() {
             check("midiInGetDevCapsA:", midiInGetDevCapsA(ctx, 0, P, 44), 2);
             check("midiInGetDevCapsW:", midiInGetDevCapsW(ctx, 0, P, 76), 2);
             check("midiInGetID:", midiInGetID(ctx, 1, P), 5);
-            // DirectInput 8's method and Direct3D 8's call these two directly, past their wrappers.
-            let r = crate::dinput8::IDirectInputDevice8::EnumObjects(ctx, 0, 0, 0, 0);
-            check("IDirectInputDevice::EnumObjects:", r, 0);
+            // Direct3D 8's calls through past its wrapper (dinput8 is checked in winapi_dx_legacy).
             let r = crate::d3d8::IDirect3DDevice8::SetCursorPosition(ctx, 0, 1, 1, 0);
             check("SetCursorPosition:", r, 0);
             assert!(seen.is_empty(), "silent, or logged twice: {seen:?}");

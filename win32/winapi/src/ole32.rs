@@ -1831,55 +1831,41 @@ mod tests {
                 let mut ctx = crate::test_util::context();
                 crate::kernel32::init_state(0, 0..0);
                 crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
-                // Each class's interfaces, by the DLL CLASS_DLLS names.
-                let ifaces = |dll: &str| -> &[&[&str]] {
+                // Each core-owned class's interfaces, by the DLL CLASS_DLLS names (leaf-crate
+                // classes are covered by winapi_facade's ole32_classes_without_layout_opt_in).
+                let ifaces = |dll: &str| -> Option<&[&[&str]]> {
                     match dll {
-                        "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
-                        "dxdiagn" => &[
+                        "dsound" => Some(&[crate::dsound::IDirectSound::EXPORTS]),
+                        "dxdiagn" => Some(&[
                             crate::dxdiagn::IDxDiagProvider::EXPORTS,
                             crate::dxdiagn::IDxDiagContainer::EXPORTS,
-                        ],
-                        "dplayx" => &[
-                            crate::dplayx::IDirectPlay::EXPORTS,
-                            crate::dplayx::IDirectPlay2A::EXPORTS,
-                            crate::dplayx::IDirectPlay2::EXPORTS,
-                            crate::dplayx::IDirectPlay3A::EXPORTS,
-                            crate::dplayx::IDirectPlay3::EXPORTS,
-                            crate::dplayx::IDirectPlay4A::EXPORTS,
-                            crate::dplayx::IDirectPlay4::EXPORTS,
-                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
-                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
-                        ],
-                        "ddraw" => &[
+                        ]),
+                        "dplayx" | "shelllink" => None,
+                        "ddraw" => Some(&[
                             crate::ddraw::IDirectDraw::EXPORTS,
                             crate::ddraw::IDirectDraw2::EXPORTS,
                             crate::ddraw::IDirectDraw4::EXPORTS,
                             crate::ddraw::IDirectDraw7::EXPORTS,
                             crate::ddraw::IDirectDrawClipper::EXPORTS,
-                        ],
-                        "shelllink" => &[
-                            crate::shelllink::IShellLinkA::EXPORTS,
-                            crate::shelllink::IShellLinkW::EXPORTS,
-                            crate::shelllink::IPersistFile::EXPORTS,
-                        ],
-                        "wbemprox" => &[
+                        ]),
+                        "wbemprox" => Some(&[
                             crate::wbemprox::IWbemLocator::EXPORTS,
                             crate::wbemprox::IWbemServices::EXPORTS,
                             crate::wbemprox::IEnumWbemClassObject::EXPORTS,
                             crate::wbemprox::IWbemClassObject::EXPORTS,
-                        ],
+                        ]),
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }
                 };
-                let classes: Vec<(&str, u128, &str, &[&[&str]])> = CLASS_DLLS
-                    .iter()
-                    .map(|&(n, g, dll)| (n, g, dll, ifaces(dll)))
-                    .collect();
                 assert_eq!(
-                    classes.iter().map(|c| c.0).collect::<Vec<_>>(),
+                    CLASS_DLLS.iter().map(|c| c.0).collect::<Vec<_>>(),
                     CLASSES,
                     "CLASS_DLLS and CLASSES differ"
                 );
+                let classes: Vec<(&str, u128, &str, &[&[&str]])> = CLASS_DLLS
+                    .iter()
+                    .filter_map(|&(n, g, dll)| ifaces(dll).map(|ifs| (n, g, dll, ifs)))
+                    .collect();
                 let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
                 let write_guid = |ctx: &mut Context, at: u32, g: u128| {
                     ctx.memory.write::<u32>(at, (g >> 96) as u32);

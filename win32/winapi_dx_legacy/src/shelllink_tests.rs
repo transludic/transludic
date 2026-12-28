@@ -27,6 +27,7 @@ const FD: u32 = 0x13000; // WIN32_FIND_DATA
 const RIID: u32 = 0x14000;
 
 fn setup() -> Context {
+    crate::register_hooks();
     let mut ctx = context_with(0x40000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x20000, 0x10000);

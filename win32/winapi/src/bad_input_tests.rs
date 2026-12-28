@@ -271,22 +271,6 @@ fn dsound_bad_descriptors() {
     });
 }
 
-/// DirectInput's CreateDevice: a NULL or bad GUID pointer is E_POINTER (Wine: dinput.c).
-#[test]
-fn dinput_create_device_bad_guid() {
-    let mut ctx = context();
-    for guid in [0, PAST, TAIL] {
-        assert_eq!(
-            crate::dinput::IDirectInput::CreateDevice(&mut ctx, 0, guid, 0x2000, 0),
-            0x80004003
-        );
-        assert_eq!(
-            crate::dinput8::IDirectInput8::CreateDevice(&mut ctx, 0, guid, 0x2000, 0),
-            0x80004003
-        );
-    }
-}
-
 /// DirectDraw: methods called on an object that isn't live are DDERR_INVALIDOBJECT; NULL or
 /// bad descriptors and palette entries are DDERR_INVALIDPARAMS (Wine: ddraw.c, surface.c,
 /// palette.c); CreatePalette with bad entries makes no palette.

@@ -31,7 +31,6 @@ in their comments.
   win32/winapi/src/:
     advapi32.rs
     bitmap_format.rs
-    dplayx.rs
     dsound.rs
     dsound8.rs
     dsound_wine.rs
@@ -152,6 +151,8 @@ in their comments.
     errtext_wine.rs (when present)
     mmio_wine.rs (when present)
     play_sound.rs
+  win32/winapi_dx_legacy/src/:
+    dplayx.rs
   win32/winapi_misc/src/:
     comdlg32.rs
     dbghelp.rs

@@ -5986,6 +5986,7 @@ mod tests {
     /// program's layout registers them), and callbacks that fail the test if called: with no
     /// provider and no registered application, no enumeration calls back.
     fn setup() -> (Context, Mem) {
+        crate::register_hooks();
         let mut ctx = context();
         crate::kernel32::init_state(0, 0..0);
         crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
@@ -6239,6 +6240,7 @@ mod tests {
     #[test]
     fn without_layout_opt_in() {
         in_own_process(concat!(module_path!(), "::without_layout_opt_in"), || {
+            crate::register_hooks();
             let mut ctx = context();
             let ctx = &mut ctx;
             crate::kernel32::init_state(0, 0..0);

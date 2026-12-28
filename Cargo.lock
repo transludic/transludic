@@ -1404,12 +1404,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "winapi_dx_legacy"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+ "zerocopy",
+]
+
+[[package]]
 name = "winapi_facade"
 version = "0.1.0"
 dependencies = [
  "runtime",
  "winapi 0.1.0",
  "winapi_d3dx9",
+ "winapi_dx_legacy",
  "winapi_misc",
 ]
 

@@ -85,3 +85,39 @@ pub(crate) fn try_get_class_object(
     }
     None
 }
+
+/// Read a COM `static mut VTABLE: u32` atomically for split-out leaf crates.
+#[inline]
+pub fn load_vtable(vtable: *const u32) -> u32 {
+    crate::com::load_vtable(vtable)
+}
+
+/// Initialize a COM `static mut VTABLE: u32` once, writing `0` for missing exports.
+///
+/// # Safety
+/// `vtable` must point to a valid, 4-byte-aligned static `u32` (only written at startup or under
+/// `com::VTABLE_INIT`).
+pub unsafe fn ensure_vtable_ptr_optional(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> u32 {
+    // SAFETY: caller upholds `com::ensure_vtable_ptr_optional`'s precondition.
+    unsafe { crate::com::ensure_vtable_ptr_optional(ctx, dll, vtable, methods) }
+}
+
+/// Thread-safe `new_object` for split-out `#[dllexport(nolock)]` COM crates.
+pub fn new_object_ptr(ctx: &mut Context, dll: &str, vtable: *mut u32, methods: &[&str]) -> u32 {
+    crate::com::new_object_ptr(ctx, dll, vtable, methods)
+}
+
+/// Thread-safe `try_new_object` for split-out `#[dllexport(nolock)]` COM crates.
+pub fn try_new_object_ptr(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> Result<u32, u32> {
+    crate::com::try_new_object_ptr(ctx, dll, vtable, methods)
+}

@@ -1137,28 +1137,15 @@ fn h93_ranked_locks_enforce_dag_for_ddraw_d3dim_d3d6_dinput() {
             ("THESEUS_STRICT_LOCKS", "1"),
         ],
         || {
-            // Strictly ascending order succeeds.
+            // Strictly ascending order succeeds (`dinput` is tested in `winapi_dx_legacy`).
             {
                 let _api = crate::ddraw::api_lock();
                 let _d3dim = crate::d3dim::lock();
                 let _dd = crate::ddraw::lock();
                 let _d3d6 = crate::d3d6::lock();
-                let _di = crate::dinput::lock();
                 let _u32 = crate::user32::lock();
                 let _gdi = crate::gdi32::lock();
             }
-
-            // Rank inversion: user32 (35) -> dinput (34) must panic.
-            let err = std::panic::catch_unwind(|| {
-                let _u32 = crate::user32::lock();
-                let _di = crate::dinput::lock();
-            })
-            .expect_err("expected lock_audit panic for user32 -> dinput");
-            let msg = err
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .unwrap_or("");
-            assert!(msg.contains("rank inversion"), "unexpected panic: {msg}");
 
             // Rank inversion: d3d6 (31) -> d3dim (28) must panic.
             let err = std::panic::catch_unwind(|| {
