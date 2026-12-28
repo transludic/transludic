@@ -176,6 +176,16 @@ struct Queued {
     bits: u32,
     /// A hardware key message's side and VK_PACKET character (Input::retrieved_key).
     key: super::input::KeyExtra,
+    /// A timer that PeekMessage returned without removing it: it waits among the posted
+    /// messages, ahead of those posted since (Queued::rank).
+    seen: bool,
+}
+
+impl Queued {
+    /// The rank it is queued at.
+    fn rank(&self) -> u8 {
+        if self.seen { 0 } else { rank(self.bits) }
+    }
 }
 
 // The QS_* kinds (GetQueueStatus, MsgWaitForMultipleObjects, PM_QS_*).
@@ -654,6 +664,7 @@ impl MessageQueue {
             msg,
             bits,
             key: Default::default(),
+            seen: false,
         });
     }
 
@@ -681,12 +692,34 @@ impl MessageQueue {
         self.push(msg, QS_SENDMESSAGE);
     }
 
-    /// Queue `queued` after what waits of its rank (rank()) and of the ranks before it.
+    /// Queue `queued`, newly arrived.
     fn insert(&mut self, queued: Queued) {
         self.changed |= queued.bits;
-        let after = rank(queued.bits);
-        let at = self.messages.partition_point(|q| rank(q.bits) <= after);
+        self.place(queued);
+    }
+
+    /// Put `queued` after what waits of its rank (Queued::rank) and of the ranks before it.
+    fn place(&mut self, queued: Queued) {
+        let after = queued.rank();
+        let at = self.messages.partition_point(|q| q.rank() <= after);
         self.messages.insert(at, queued);
+    }
+
+    /// PeekMessage returned message `i` and left it queued. A timer keeps that place in line:
+    /// messages posted from now on come after it (Wine: dlls/user32/tests/msg.c
+    /// test_PeekMessage3, Windows' values). Input, WM_PAINT and WM_QUIT don't move.
+    fn saw(&mut self, i: usize) {
+        if self
+            .messages
+            .get(i)
+            .is_none_or(|q| q.seen || q.bits != QS_TIMER)
+        {
+            return;
+        }
+        if let Some(mut queued) = self.messages.remove(i) {
+            queued.seen = true;
+            self.place(queued);
+        }
     }
 
     /// The thread's pending WM_QUIT. Wine: server/queue.c post_quit_message sets
@@ -726,7 +759,12 @@ impl MessageQueue {
     fn push_input_key(&mut self, msg: MSG, key: super::input::KeyExtra) {
         if !super::rawinput::no_legacy(msg.message) {
             let bits = hardware_bits(msg.message);
-            self.insert(Queued { msg, bits, key });
+            self.insert(Queued {
+                msg,
+                bits,
+                key,
+                seen: false,
+            });
         }
     }
 }
@@ -838,13 +876,25 @@ impl State {
     /// timers. A pending WM_QUIT comes after the posted messages, whatever window and range are
     /// asked for (Wine: server/queue.c get_quit_message takes no filter).
     fn next_message(&mut self, filter: &Filter, remove: bool) -> Option<MSG> {
-        let found = self
-            .message_queue
-            .messages
+        let messages = &self.message_queue.messages;
+        let mut matching = messages
             .iter()
             .enumerate()
-            .find(|(_, q)| filter.takes(&self.windows, q))
-            .map(|(i, q)| (i, rank(q.bits)));
+            .filter(|(_, q)| filter.takes(&self.windows, q));
+        let mut found = matching.next().map(|(i, q)| (i, q.rank()));
+        // A seen timer goes ahead of what was posted after it was seen; with nothing posted
+        // behind it, input, WM_PAINT and WM_QUIT still come first, as for any timer.
+        if let Some((i, _)) = found
+            && messages.get(i).is_some_and(|q| q.seen)
+        {
+            let mut rest = matching.filter(|(_, q)| !q.seen).peekable();
+            if rest.peek().is_none_or(|(_, q)| q.rank() != 0) {
+                found = match rest.next() {
+                    Some((j, q)) if q.rank() == 1 => Some((j, 1)),
+                    _ => Some((i, 2)),
+                };
+            }
+        }
         if let Some((i, 0)) = found {
             return self.take_queued(i, remove);
         }
@@ -897,7 +947,9 @@ impl State {
     /// Queued message `i`, removed if `remove`.
     fn take_queued(&mut self, i: usize, remove: bool) -> Option<MSG> {
         if !remove {
-            return self.message_queue.messages.get(i).map(|q| q.msg);
+            let msg = self.message_queue.messages.get(i)?.msg;
+            self.message_queue.saw(i);
+            return Some(msg);
         }
         let Queued { msg, key, .. } = self.message_queue.messages.remove(i)?;
         self.input
