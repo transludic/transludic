@@ -187,11 +187,8 @@ fn premultiply(c: u32, a: u32) -> u32 {
 pub fn decode(value: u64, format: u32, palette: &Palette) -> u32 {
     let v = value as u32;
     match format {
-        INDEXED_1 | INDEXED_4 | INDEXED_8 => palette
-            .entries
-            .get(v as usize)
-            .copied()
-            .unwrap_or(0xff00_0000),
+        // An index beyond the colour table is transparent black (`file b8out` of gdip_rev.c).
+        INDEXED_1 | INDEXED_4 | INDEXED_8 => palette.entries.get(v as usize).copied().unwrap_or(0),
         GRAY_16 => {
             let y = (v >> 8) & 0xff;
             argb(0xff, y, y, y)

@@ -168,5 +168,6 @@ fn what_is_no_picture_or_not_read() {
     let huge = bmp(1 << 20, 1 << 20, 24, 0, &[], &[]);
     assert_eq!(status(&huge), Some(super::OUT_OF_MEMORY));
     let palette = Palette::default();
-    assert_eq!(format::decode(5, format::INDEXED_8, &palette), 0xff00_0000);
+    // Recorded: `file b8out` of gdip_rev.c.
+    assert_eq!(format::decode(5, format::INDEXED_8, &palette), 0);
 }

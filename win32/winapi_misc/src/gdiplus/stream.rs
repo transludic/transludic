@@ -1,6 +1,8 @@
 // provenance: clean Microsoft's IStream and GdipCreateBitmapFromStream pages, recorded runs of gdip22.c
 //! GdipCreateBitmapFromStream: all of the program's IStream is read, from its start, through the
 //! object's vtable, then decoded. No lock of ours is held while the program's methods run.
+//! A failed Seek or Read ends it, with a status by its HRESULT (the `program's stream` rows of
+//! gdip_rev.c).
 
 use runtime::Context;
 
@@ -12,6 +14,9 @@ use crate::guest;
 // IStream's vtable: IUnknown's three, then ISequentialStream's Read and Write, then Seek.
 const READ: u32 = 3;
 const SEEK: u32 = 5;
+
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
+const E_INVALIDARG: u32 = 0x8007_0057;
 
 /// What one Read asks for.
 const CHUNK: u32 = 0x1_0000;
@@ -29,16 +34,26 @@ fn call(ctx: &mut Context, this: u32, slot: u32, args: &[u32]) -> Option<u32> {
     Some(ctx.call_guest(method, &all))
 }
 
+/// The status that a method's HRESULT stands for; a failed one is negative.
+fn succeeded(result: u32) -> Result<(), u32> {
+    match result {
+        E_OUTOFMEMORY => Err(OUT_OF_MEMORY),
+        E_INVALIDARG => Err(INVALID_PARAMETER),
+        r if (r as i32) < 0 => Err(GENERIC_ERROR),
+        _ => Ok(()),
+    }
+}
+
 /// The stream's bytes, read into `block`.
 fn read(ctx: &mut Context, stream: u32, block: u32) -> Result<Vec<u8>, u32> {
     // Seek to the start (STREAM_SEEK_SET is 0): the offset is one argument of a 64-bit call and
-    // two of a 32-bit one. A stream that can't seek is read from where it is.
+    // two of a 32-bit one.
     let to_start: &[u32] = if ctx.cpu.long_mode() {
         &[0, 0, 0]
     } else {
         &[0, 0, 0, 0]
     };
-    call(ctx, stream, SEEK, to_start).ok_or(INVALID_PARAMETER)?;
+    succeeded(call(ctx, stream, SEEK, to_start).ok_or(INVALID_PARAMETER)?)?;
     let data = block.checked_add(DATA).ok_or(OUT_OF_MEMORY)?;
     let mut all = Vec::new();
     loop {
@@ -46,10 +61,7 @@ fn read(ctx: &mut Context, stream: u32, block: u32) -> Result<Vec<u8>, u32> {
             return Err(OUT_OF_MEMORY);
         }
         let result = call(ctx, stream, READ, &[data, CHUNK, block]).ok_or(INVALID_PARAMETER)?;
-        // A failed HRESULT is negative.
-        if (result as i32) < 0 {
-            return Err(GENERIC_ERROR);
-        }
+        succeeded(result)?;
         let got = super::read_u32(ctx, block).unwrap_or(0).min(CHUNK) as usize;
         if got == 0 {
             return Ok(all);
