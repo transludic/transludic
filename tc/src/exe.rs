@@ -269,7 +269,17 @@ fn load_pe(
         };
     func_starts.sort();
     func_starts.dedup();
-    let code = code_range.clone().unwrap();
+    // A DLL that only carries resources or data (blood2demo's SRES.dll, issue 3633).
+    let Some(code) = code_range else {
+        anyhow::bail!(
+            "no section of this file is marked as code (it has {}): there is nothing to translate",
+            f.sections
+                .iter()
+                .map(|s| s.name().unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    };
     // The code range spans every section with the CODE or EXECUTE flag, and with them the
     // data sections between two of them: a pointer into one of those is no code pointer, and
     // one stored there is stored in data (Module::is_code, issue 2997).
@@ -407,7 +417,7 @@ fn load_pe(
         imports,
         image_base,
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
-        code_memory: code_range.unwrap(),
+        code_memory: code,
         data_in_code: data_sections,
         initialized_data,
         pointer_tables,
