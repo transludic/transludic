@@ -142,23 +142,24 @@ pub(super) fn answers_while_the_heap_is_locked(
 
     assert!(crate::kernel32::HeapLock(&mut p.ctx, heap));
     let (starts, started) = mpsc::channel();
-    let caller = std::thread::spawn(move || {
+    let (finish, finished) = mpsc::channel();
+    std::thread::spawn(move || {
         let _ = starts.send(());
-        call(&mut second)
+        let _ = finish.send(call(&mut second));
     });
     started.recv().expect("the second thread started");
     // Time to get as far as the heap. (Too little of it can't fail the test.)
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_secs(3));
     let (answer, answered) = mpsc::channel();
-    let asking = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let status = super::GdipGetImageWidth(&mut asker, Uptr(other_image), Uptr(u64::from(NUM)));
         let _ = answer.send(status);
     });
     let status = answered.recv_timeout(Duration::from_secs(20));
     assert!(crate::kernel32::HeapUnlock(&mut p.ctx, heap));
-    assert_eq!(caller.join().expect("the second thread's call"), OK);
-    asking.join().expect("the asking thread");
     assert_eq!(status, Ok(OK), "no answer while the heap was locked");
+    // With the heap unlocked the second thread's call goes on.
+    assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(OK));
     assert_eq!(p.r32(NUM), 7);
 }
 
