@@ -141,7 +141,7 @@ dir=$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug
 mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
   );
   tool("wasm-bindgen", "");
-  tool("python3", `case "$2" in web/wasm_check.py) exec ${python} "$@" ;; web/wasm_memory.py) echo 0 0 ;; web/wasm_requests.py) exit "\${REQUESTS:-0}" ;; esac`);
+  tool("python3", `case "$2" in -c | web/wasm_check.py) exec ${python} "$@" ;; web/wasm_memory.py) echo 0 0 ;; web/wasm_requests.py) exit "\${REQUESTS:-0}" ;; esac`);
   const crate = (dir, name, ir) => {
     mkdirSync(join(tree, dir, ir ? "ir" : "."), { recursive: true });
     writeFileSync(join(tree, dir, "Cargo.toml"), `[package]\nname = "${name}"\n`);
@@ -209,6 +209,16 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
       assert.deepEqual(f.commands.filter((c) => c.startsWith("wasm-bindgen")), [], `${program}: ${f.out}`);
     }
   }
+  // A workspace whose members can't be read, or that has none: the build stops, and doesn't go on as if no
+  // crate were in IR mode.
+  const workspace = readFileSync(join(tree, "Cargo.toml"));
+  for (const text of ["[workspace]\nmembers = [\n", '[package]\nname = "x"\n', "[workspace]\nmembers = []\n"]) {
+    writeFileSync(join(tree, "Cargo.toml"), text);
+    const b = build("plaint", stubs);
+    assert.notEqual(b.rc, 0, b.out);
+    assert.equal(at(b, "cargo "), -1, b.out);
+  }
+  writeFileSync(join(tree, "Cargo.toml"), workspace);
   // web/wasm_requests.py (wasm_requests_test.mjs) runs on what the page gets, in both modes, and
   // its finding fails the build.
   for (const program of ["plain", "plaint", "gam_prog"]) {
