@@ -75,10 +75,11 @@ fn query_interface(ctx: &mut Context, obj: u32, iid: &[u8; 16]) -> Option<u32> {
 /// The command of the first of the table's first `count` entries that the key message `msg`
 /// types; None for a table with fewer entries than that.
 ///
-/// Shift and Ctrl come from the key state, Alt from bit 29 of a WM_SYS* message's lParam (the
-/// context code; the recorded rows "IsAccelerator 'a' ..."). A virtual key entry matches WM_KEYDOWN,
-/// WM_SYSKEYDOWN and WM_SYSCHAR. A character entry without FALT matches WM_CHAR, whatever Alt
-/// does; one with FALT matches WM_SYSCHAR and WM_SYSKEYDOWN with Alt.
+/// A virtual key entry matches WM_KEYDOWN, WM_SYSKEYDOWN and WM_SYSCHAR when Shift, Ctrl and Alt
+/// are down in the key state exactly as it says. A character entry without FALT matches
+/// WM_CHAR, whatever Alt does; one with FALT matches WM_SYSCHAR and WM_SYSKEYDOWN whose lParam
+/// has the context code (bit 29) and isn't an extended key (bit 24). The recorded rows
+/// "IsAccelerator ..." of doom_rev2.wine.txt.
 fn accelerator(ctx: &mut Context, table: u32, count: u32, msg: u32) -> Option<u16> {
     // MSG: hwnd (pointer size), message, then wParam at the next pointer boundary.
     let (message_at, wparam_at, lparam_at) = if ptr_size(ctx) == 8 {
@@ -92,12 +93,12 @@ fn accelerator(ctx: &mut Context, table: u32, count: u32, msg: u32) -> Option<u1
         return None;
     }
     let sys = matches!(message, WM_SYSKEYDOWN | WM_SYSCHAR);
-    let alt = sys && dword(ctx, msg.checked_add(lparam_at)?)? & (1 << 29) != 0;
+    let alt_typed = sys && dword(ctx, msg.checked_add(lparam_at)?)? >> 24 & 0x21 == 0x20;
     let entries = crate::user32::accelerator_entries(ctx, table);
     let count = usize::try_from(count).ok()?;
     let entries = entries.get(..count)?;
-    let mut mask = if alt { FALT } else { 0 };
-    for (vk, flag) in [(0x10, FSHIFT), (0x11, FCONTROL)] {
+    let mut mask = 0;
+    for (vk, flag) in [(0x10, FSHIFT), (0x11, FCONTROL), (0x12, FALT)] {
         if crate::user32::GetKeyState(ctx, vk) as u16 & 0x8000 != 0 {
             mask |= flag;
         }
@@ -108,7 +109,7 @@ fn accelerator(ctx: &mut Context, table: u32, count: u32, msg: u32) -> Option<u1
         } else if message == WM_CHAR {
             flags & FALT == 0
         } else {
-            message != WM_KEYDOWN && flags & FALT != 0 && alt
+            flags & FALT != 0 && alt_typed
         };
         (typed && wparam == u32::from(key)).then_some(command)
     })

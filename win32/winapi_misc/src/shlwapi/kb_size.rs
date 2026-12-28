@@ -40,7 +40,8 @@ fn grouped(digits: &str, grouping: &str, separator: &str) -> String {
 }
 
 /// `qdw` bytes as kilobytes, rounded up, grouped as the user's locale does, followed by " KB"
-/// (-1023..-1 are "0 KB", -1024 and below give an empty string). Returns pszBuf. A buffer too small for the text and its
+/// ("0 KB" for a negative number: the recorded library's own answers from -1024 down, NULL or
+/// "-0 KB", look like its mistake). Returns pszBuf. A buffer too small for the text and its
 /// terminator gets as much of the text as fits, unterminated, and NULL is returned; a size of
 /// 0 touches nothing and returns pszBuf.
 ///
@@ -50,6 +51,9 @@ pub fn StrFormatKBSizeA(ctx: &mut Context, qdw: u64, pszBuf: u32, cchBuf: u32) -
     if cchBuf == 0 {
         return pszBuf;
     }
+    if qdw as i64 <= -1024 {
+        crate::faked::faked!(kind: "differs", "shlwapi", "StrFormatKBSizeA: a negative size is 0 KB");
+    }
     let bytes = u64::try_from(qdw as i64).unwrap_or(0);
     let kilobytes = bytes / 1024 + u64::from(bytes % 1024 != 0);
     let locale = crate::kernel32::by_lcid(LOCALE_USER_DEFAULT);
@@ -58,15 +62,11 @@ pub fn StrFormatKBSizeA(ctx: &mut Context, qdw: u64, pszBuf: u32, cchBuf: u32) -
             .and_then(|l| crate::kernel32::info_w(l, lctype).ok())
             .unwrap_or(default)
     };
-    let text = if qdw as i64 <= -1024 {
-        String::new()
-    } else {
-        grouped(
-            &kilobytes.to_string(),
-            info(LOCALE_SGROUPING, "3;0"),
-            info(LOCALE_STHOUSAND, ","),
-        ) + " KB"
-    };
+    let text = grouped(
+        &kilobytes.to_string(),
+        info(LOCALE_SGROUPING, "3;0"),
+        info(LOCALE_STHOUSAND, ","),
+    ) + " KB";
     // The locale's separator in the ANSI code page: the default locale's are Latin-1.
     let mut out: Vec<u8> = text
         .chars()

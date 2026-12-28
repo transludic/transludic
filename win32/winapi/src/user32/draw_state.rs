@@ -239,7 +239,7 @@ pub fn DrawStateA(
         return result;
     };
     if uFlags & DSS_UNION != 0 {
-        ink = dithered(&ink, (at.x, at.y));
+        ink = dithered(&ink);
     }
     if uFlags & DSS_DISABLED != 0 {
         // The highlight one pixel right and down, the shadow over it.
@@ -381,20 +381,13 @@ fn ink_runs(ctx: &mut Context, mono: HDC, w: i32, h: i32) -> Vec<(i32, i32, i32)
     runs
 }
 
-/// DSS_UNION's dither: of the ink drawn at `origin`, the pixels whose device x + y is odd; the
-/// others keep the background.
-fn dithered(runs: &[(i32, i32, i32)], origin: (i32, i32)) -> Vec<(i32, i32, i32)> {
-    let odd = |x: i32, y: i32| {
-        x.wrapping_add(origin.0)
-            .wrapping_add(y)
-            .wrapping_add(origin.1)
-            & 1
-            != 0
-    };
+/// DSS_UNION's dither: of the ink, the pixels whose x + y in the picture is even, wherever it
+/// is drawn; the others keep the background.
+fn dithered(runs: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32)> {
     runs.iter()
         .flat_map(|&(y, from, to)| {
             (from..to)
-                .filter(move |&x| odd(x, y))
+                .filter(move |&x| (x ^ y) & 1 == 0)
                 .map(move |x| (y, x, x.saturating_add(1)))
         })
         .collect()

@@ -70,8 +70,8 @@ fn pair(ctx: &Context, at: u32) -> Option<(i32, i32)> {
 /// Moves and sizes a WS_EX_LAYERED window, sending it no messages, and replaces its contents
 /// from `hdcSrc`. hdcDst only matters for palettes and is not used. The documentation says
 /// hdcDst and psize must be NULL without hdcSrc, but names no failure, and the recording moves
-/// and sizes such a window. A psize that reaches past the source bitmap fails, with the window
-/// already moved and sized.
+/// and sizes such a window. A size (psize, or else the window's own) that reaches past the
+/// source bitmap fails, with the window already moved and sized.
 ///
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow
 /// Wine: the recorded rows "UpdateLayeredWindow ...".
@@ -164,25 +164,23 @@ pub fn UpdateLayeredWindow(
         super::window::set_window_pos(ctx, hWnd, 0, x, y, w, h, flags);
     }
     if let Some((bw, bh)) = source_size {
-        if let Some((w, h)) = size {
-            let past = |from: i32, len: i32, of: i32| {
-                from < 0 || i64::from(from) + i64::from(len) > i64::from(of)
-            };
-            if past(source.0, w, bw) || past(source.1, h, bh) {
-                return fail(ERROR_INVALID_PARAMETER);
-            }
-        }
         // Without psize the window keeps its size.
-        let (w, h) = size.unwrap_or_else(|| {
-            let rest = (bw.saturating_sub(source.0), bh.saturating_sub(source.1));
+        let Some((w, h)) = size.or_else(|| {
             super::wnd::with_window(hWnd, |w| {
                 (
-                    rest.0.min(w.rect.right.saturating_sub(w.rect.left)),
-                    rest.1.min(w.rect.bottom.saturating_sub(w.rect.top)),
+                    w.rect.right.saturating_sub(w.rect.left),
+                    w.rect.bottom.saturating_sub(w.rect.top),
                 )
             })
-            .unwrap_or(rest)
-        });
+        }) else {
+            return fail(ERROR_INVALID_PARAMETER);
+        };
+        let past = |from: i32, len: i32, of: i32| {
+            from < 0 || i64::from(from) + i64::from(len) > i64::from(of)
+        };
+        if past(source.0, w, bw) || past(source.1, h, bh) {
+            return fail(ERROR_INVALID_PARAMETER);
+        }
         let dc = super::GetDC(ctx, hWnd);
         if dc.is_null() {
             crate::faked::faked!(kind: "differs", "user32", "UpdateLayeredWindow: the window has no DC, its contents are not shown");

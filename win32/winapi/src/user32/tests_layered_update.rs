@@ -126,3 +126,75 @@ fn update_layered_window_as_recorded() {
         },
     );
 }
+
+/// The window's own size counts as psize does: doom_rev2.wine.txt's rows, in the probe's order.
+#[test]
+fn a_size_past_the_source_bitmap_is_refused_after_the_move() {
+    const REV2: &str = include_str!("testdata/doom_rev2.wine.txt");
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_size_past_the_source_bitmap_is_refused_after_the_move"
+        ),
+        || {
+            let ctx = &mut process();
+            let dc = Canvas::new(ctx).dc;
+            let w = window(ctx);
+            assert!(!w.is_null());
+            SetWindowLongA(ctx, w, -20, 0x0008_0000);
+            ctx.memory.write::<u32>(BF, 0x00ff_0000);
+            let (there, zero) = ([5i32, 6], [0i32, 0]);
+            let (ten, whole) = (Some([10i32, 10]), Some([24i32, 14]));
+            let none = HDC::null();
+            for (label, to, size, dc, from) in [
+                (
+                    "no size, window over the bitmap",
+                    there,
+                    None,
+                    dc,
+                    Some(zero),
+                ),
+                ("size, source at -1,0", there, ten, dc, Some([-1, 0])),
+                ("size, source at 20,0", there, ten, dc, Some([20, 0])),
+                ("size without source", zero, ten, none, None),
+                ("the bitmap's size", there, whole, dc, Some(zero)),
+                (
+                    "no size, the window as big as the bitmap",
+                    zero,
+                    None,
+                    dc,
+                    Some(zero),
+                ),
+                ("no size, source at 20,0", zero, None, dc, Some([20, 0])),
+                ("no size, source at 30,0", zero, None, dc, Some([30, 0])),
+            ] {
+                ctx.memory.write(PT, to);
+                ctx.memory.write(SZ, size.unwrap_or_default());
+                ctx.memory.write(P0, from.unwrap_or_default());
+                let size = if size.is_some() { SZ } else { 0 };
+                let from = if from.is_some() { P0 } else { 0 };
+                SetLastError(ctx, 0xdead_beef);
+                let ok = UpdateLayeredWindow(ctx, w, none, PT, size, dc, from, 0, BF, 2);
+                let error = match (ok, GetLastError(ctx)) {
+                    (true, _) => String::new(),
+                    (false, e) => format!(", error {e:x}"),
+                };
+                GetWindowRect(ctx, w, Ptr::<RECT>::new(RC));
+                let r: [i32; 4] = ctx.memory.read(RC);
+                let got = format!(
+                    "{}{error}, window {},{},{},{}",
+                    u32::from(ok),
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3]
+                );
+                assert_eq!(
+                    got,
+                    row(REV2, &format!("UpdateLayeredWindow {label}")),
+                    "{label}"
+                );
+            }
+        },
+    );
+}

@@ -81,6 +81,55 @@ fn character_accelerators_as_recorded() {
     );
 }
 
+/// Virtual key entries take Alt from the key state, character entries from the message's lParam.
+#[test]
+fn where_accelerators_take_alt_from_as_recorded() {
+    const REV2: &str = include_str!("../user32/testdata/doom_rev2.wine.txt");
+    const MESSAGES: [(&str, u32, u32); 5] = [
+        ("WM_KEYDOWN", 0x100, 1),
+        ("WM_SYSKEYDOWN", 0x104, 1),
+        ("WM_SYSKEYDOWN bit 29", 0x104, 0x2000_0001),
+        ("WM_SYSCHAR bit 29", 0x106, 0x2000_0001),
+        ("WM_SYSKEYDOWN bits 29 and 24", 0x104, 0x2100_0001),
+    ];
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::where_accelerators_take_alt_from_as_recorded"
+        ),
+        || {
+            let ctx = &mut process();
+            let mut wrong = Vec::new();
+            for (entry, flags) in [
+                ("'A'", 0u8),
+                ("'A' FALT", 0x10),
+                ("VK A", 1),
+                ("VK A FALT", 0x11),
+            ] {
+                ctx.memory.write::<[u8; 6]>(DATA, [flags, 0, 0x41, 0, 7, 0]);
+                let table = crate::user32::CreateAcceleratorTableA(ctx, DATA, 1);
+                assert_ne!(table, 0, "setup: the table");
+                for (state, alt) in [("up", 0u8), ("down", 0x80)] {
+                    ctx.memory.write::<[u8; 256]>(KEYS, [0; 256]);
+                    ctx.memory.write::<u8>(KEYS + 0x12, alt);
+                    crate::user32::SetKeyboardState(ctx, KEYS);
+                    for (message, number, lparam) in MESSAGES {
+                        ctx.memory
+                            .write::<[u32; 7]>(MSG, [0, number, 0x41, lparam, 0, 0, 0]);
+                        let got = u32::from(IsAccelerator(ctx, table, 1, MSG, OUT)).to_string();
+                        let label = format!("IsAccelerator {entry}, {message}, Alt key {state}");
+                        let want = row(REV2, &label);
+                        if got != want {
+                            wrong.push(format!("{label}: {got}, recorded {want}"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        },
+    );
+}
+
 #[test]
 fn an_objects_own_marshalers_result_is_returned() {
     in_own_process(
