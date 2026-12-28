@@ -248,7 +248,12 @@ class Audit(unittest.TestCase):
         self.assertRegex(out, r"\n     Movsd\(string\) +1  at 0*401023\n")
         self.write("ir/steps.txt", "401010 40101b 660f58c1 no-sse - direct addpd xmm0,xmm1\n"
                    "401010 401023 660ffac1 no-sse - direct psubd xmm0,xmm1\n")
-        self.assertRegex(self.audit()[1], r"gated:.* Psubd\(1\)")  # (MMX's name, SSE2's registers)
+        # Neither gated by the program's cpuid, which may be its C runtime's, nor hidden: MMX's name with SSE2's registers
+        # (Psubd), and a name the table has (Addpd).
+        rc, out, _ = self.audit()
+        self.assertEqual(rc, 1)
+        self.assertRegex(out, r"\n   SSE in a build without --sse, reached unless [^\n]*: 2 sites: Addpd\(1\) Psubd\(1\)\n")
+        self.assertNotRegex(out, r"gated:[^\n]*(Addpd|Psubd)")
         self.write("ir/t_401000.ll", "")
         self.assertRegex(self.audit()[1], r"\n     Psubd +1  at 0*401023")  # (it never calls cpuid)
 

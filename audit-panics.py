@@ -25,7 +25,8 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
    plain cpuid reports FPU, TSC and MMX only. (IR has cpuid's table inline: the leaf-1 signature
    tells which.) Instructions beyond that sit behind the program's own CPU-feature checks (GATED).
    Everything else is UNGATED: it runs wherever its code does. A program that never calls cpuid
-   gates nothing. Untranslated instructions in data that tc's memory scan decoded as code also
+   gates nothing. SSE that ir/steps.txt has as `no-sse` (a build without --sse) has a line of its
+   own: a call of cpuid somewhere doesn't show that this code depends on it. Untranslated instructions in data that tc's memory scan decoded as code also
    land here (outsb, aas, arpl... at addresses that read as ASCII): check the address before
    implementing one. An ungated mnemonic that this checkout's tc now translates (named in
    tc/src/codegen) is marked STALE: retranslating fixes it (SSE in 32-bit code: with --sse; system
@@ -36,7 +37,7 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
 3. Imported winapi functions whose body has todo!/unimplemented!/panic! (comments ignored).
    Most panic only for an unusual argument; read the line.
 
-Exits 1 if any ungated instruction is left, so a build script can stop on it, and 2 if there is
+Exits 1 if any ungated or `no-sse` instruction is left, so a build script can stop on it, and 2 if there is
 nothing to audit, a file is missing, tc's lists and its IR don't agree or its text isn't in a form
 this script reads. (Python's own status for a crash is 1 too, with a message on stderr; the audit
 itself writes nothing there.) Mnemonics are iced-x86's names. The gated tables are by name, so an
@@ -307,7 +308,7 @@ def main():
     ops, ungated = collections.Counter(), collections.Counter()
     fresh = set()  # the instructions this translation's tc knows and doesn't lower in some form
     where = collections.defaultdict(list)
-    ignored = collections.Counter()
+    ignored, no_sse = collections.Counter(), collections.Counter()
     for at, m in sorted(sites.items()):
         if at in ignore:
             ignored[m] += 1
@@ -315,7 +316,11 @@ def main():
         ops[m] += 1
         # (tc's list says which instructions the cpuid it wrote doesn't report, whatever their names.)
         kind = steps.get(at, ("",))[0]
-        if gated(m) or (kind in ("no-sse", "no-cpu") and cpuids.total()):
+        if kind == "no-sse" and cpuids.total():
+            # Its cpuid says no SSE, but nothing shows that this code asks: a C runtime's call is a cpuid too.
+            no_sse[m] += 1
+            continue
+        if gated(m) or (kind == "no-cpu" and cpuids.total()):
             continue
         ungated[m] += 1
         where[m].append(f"{at:08x}")
@@ -334,10 +339,13 @@ def main():
     stale = {m for m in ungated if m not in fresh and m not in TRAPS.values() and m not in ("Ud2", "Trap") and re.search(rf"\b{m}\b", tc_src)}
     print(f"1. instructions tc leaves untranslated: {sum(ops.values())} sites, {len(ops)} kinds; "
           f"cpu reported: {cpu}")
-    print("   gated:", " ".join(f"{m}({n})" for m, n in (ops - ungated).most_common())
+    print("   gated:", " ".join(f"{m}({n})" for m, n in (ops - ungated - no_sse).most_common())
           or "none")
     if ignored:
         print(f"   ignored ({args.ignore}):", " ".join(f"{m}({n})" for m, n in ignored.most_common()))
+    if no_sse:
+        print(f"   SSE in a build without --sse, reached unless the program asks cpuid first: {no_sse.total()} sites:",
+              " ".join(f"{m}({n})" for m, n in no_sse.most_common()))
     print("   UNGATED (reachable on the reported CPU):" + ("" if ungated else " none"))
     for m, n in sorted(ungated.items(), key=lambda kv: -kv[1]):
         more = " ..." if n > 6 else ""
@@ -390,7 +398,7 @@ def main():
         print(f"3. imported winapi functions that can panic: {len(hits)} of {len(pairs)}")
         print("\n".join(hits) or "     none")
 
-    sys.exit(1 if ungated else 0)
+    sys.exit(1 if ungated or no_sse else 0)
 
 
 if __name__ == "__main__":
