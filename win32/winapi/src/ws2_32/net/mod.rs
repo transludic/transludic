@@ -1,6 +1,7 @@
 //! Winsock on the host's sockets (THESEUS_NET=loopback or host; deusex-web plans/NETWORK.md).
 
 pub mod addr;
+pub mod bcast;
 pub mod calls;
 pub mod errors;
 pub mod names;

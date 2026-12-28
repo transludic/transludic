@@ -3,6 +3,7 @@
 //! leaves it (kernel32/testdata/sock_*.wine.txt).
 
 use super::addr::{self, Reach, Use};
+use super::bcast;
 use super::errors::*;
 use super::names;
 use super::sock::{self, Socket, State, Tcp, done, fail};
@@ -171,6 +172,12 @@ fn do_bind(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Result
             Ok(()) => {
                 s.bound = true;
                 s.any = to.ip().is_unspecified();
+                if !sock.stream
+                    && reach() == Reach::Host
+                    && let Ok(bound) = host.local_addr()
+                {
+                    bcast::setup(&host, bound);
+                }
                 return Ok(done(0));
             }
             // Windows lets a port be bound again while connections of a closed listener

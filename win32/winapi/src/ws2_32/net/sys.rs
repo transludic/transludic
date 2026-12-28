@@ -4,6 +4,7 @@
 
 use libc::{c_int, c_void, socklen_t};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::OnceLock;
 
 pub type Result<T> = std::result::Result<T, i32>;
 
@@ -141,6 +142,9 @@ pub struct Ready {
 /// One IPv4 address of an interface, `flags` in Windows' IFF_ bits.
 pub struct HostInterface {
     pub flags: u32,
+    /// The system's number of the interface, 0 if unknown.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pub index: u32,
     pub addr: Ipv4Addr,
     pub mask: Ipv4Addr,
 }
@@ -184,7 +188,14 @@ pub fn interfaces() -> Vec<HostInterface> {
                 }
             }
             let mask = v4(entry.ifa_netmask).unwrap_or(Ipv4Addr::BROADCAST);
-            list.push(HostInterface { flags, addr, mask });
+            // SAFETY: the entry's name is a C string.
+            let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
+            list.push(HostInterface {
+                flags,
+                index,
+                addr,
+                mask,
+            });
         }
         at = entry.ifa_next;
     }
@@ -208,6 +219,8 @@ pub fn host_name() -> Option<Vec<u8>> {
 /// polls it holds it (through an Arc) and its number can't be given out again meanwhile.
 pub struct HostSocket {
     fd: c_int,
+    /// Sockets whose datagrams this one receives too (bcast.rs).
+    broadcasts: OnceLock<Vec<HostSocket>>,
 }
 
 impl Drop for HostSocket {
@@ -220,6 +233,73 @@ impl Drop for HostSocket {
 }
 
 impl HostSocket {
+    fn of(fd: c_int) -> HostSocket {
+        HostSocket {
+            fd,
+            broadcasts: OnceLock::new(),
+        }
+    }
+
+    fn further(&self) -> &[HostSocket] {
+        self.broadcasts.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Receive too what arrives for `port` at each of the broadcast addresses `at`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn hear_broadcasts(&self, at: &[Ipv4Addr], port: u16) {
+        let mut list = Vec::new();
+        for &ip in at {
+            // Several sockets of one port, bound to different addresses, hear the same one.
+            let made = HostSocket::open(false, false).and_then(|s| {
+                s.set_int(libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+                s.bind(&SocketAddr::new(ip.into(), port))?;
+                Ok(s)
+            });
+            match made {
+                Ok(s) => list.push(s),
+                Err(e) => log::warn!("bind: no broadcasts at {ip}: errno {e}"),
+            }
+        }
+        let _ = self.broadcasts.set(list);
+    }
+
+    /// sendto leaving by the interface `index`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn send_to_via(&self, buf: &[u8], to: &SocketAddr, index: u32) -> Result<usize> {
+        let (mut raw, len) = to_raw(to);
+        let mut iov = libc::iovec {
+            iov_base: buf.as_ptr().cast_mut().cast::<c_void>(),
+            iov_len: buf.len(),
+        };
+        let info = libc::in_pktinfo {
+            ipi_ifindex: index as c_int,
+            ipi_spec_dst: libc::in_addr { s_addr: 0 },
+            ipi_addr: libc::in_addr { s_addr: 0 },
+        };
+        let size = size_of::<libc::in_pktinfo>() as u32;
+        // Aligned for a cmsghdr, and more than one in_pktinfo takes.
+        let mut control = [0u64; 8];
+        // SAFETY: msghdr is plain data; all zero is a valid value.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&raw mut raw).cast::<c_void>();
+        msg.msg_namelen = len;
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast::<c_void>();
+        // SAFETY: CMSG_SPACE only computes, and is within `control`; the header and its data
+        // are inside the control buffer just given.
+        unsafe {
+            msg.msg_controllen = libc::CMSG_SPACE(size) as _;
+            let c = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*c).cmsg_level = libc::IPPROTO_IP;
+            (*c).cmsg_type = libc::IP_PKTINFO;
+            (*c).cmsg_len = libc::CMSG_LEN(size) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<libc::in_pktinfo>(), info);
+        }
+        // SAFETY: the name, the buffer and the control data are readable for their lengths.
+        again(|| unsafe { libc::sendmsg(self.fd, &raw const msg, SEND_FLAGS) })
+    }
+
     pub fn open(v6: bool, stream: bool) -> Result<HostSocket> {
         let af = if v6 { libc::AF_INET6 } else { libc::AF_INET };
         let ty = if stream {
@@ -233,13 +313,13 @@ impl HostSocket {
             let fd = check(unsafe {
                 libc::socket(af, ty | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
             })?;
-            HostSocket { fd }
+            HostSocket::of(fd)
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let socket = {
             // SAFETY: integer arguments.
             let fd = check(unsafe { libc::socket(af, ty, 0) })?;
-            let socket = HostSocket { fd };
+            let socket = HostSocket::of(fd);
             prepare(fd)?;
             #[cfg(target_vendor = "apple")]
             socket.set_int(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
@@ -314,7 +394,7 @@ impl HostSocket {
                 other => break other?,
             }
         };
-        let socket = HostSocket { fd };
+        let socket = HostSocket::of(fd);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             prepare(fd)?;
@@ -347,6 +427,17 @@ impl HostSocket {
     }
 
     pub fn recv(&self, buf: &mut [u8], peek: bool, oob: bool) -> Result<Received> {
+        let mut got = self.recv_own(buf, peek, oob);
+        for other in self.further() {
+            if !matches!(got, Err(libc::EAGAIN)) {
+                break;
+            }
+            got = other.recv_own(buf, peek, oob);
+        }
+        got
+    }
+
+    fn recv_own(&self, buf: &mut [u8], peek: bool, oob: bool) -> Result<Received> {
         let mut raw = zeroed_storage();
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast::<c_void>(),
@@ -695,8 +786,8 @@ impl Wake {
         check(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
         // HostSocket only to close them on drop.
         let wake = Wake {
-            read: HostSocket { fd: fds[0] },
-            write: HostSocket { fd: fds[1] },
+            read: HostSocket::of(fds[0]),
+            write: HostSocket::of(fds[1]),
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
@@ -726,26 +817,32 @@ impl Wake {
 /// Wait up to `ms` (0 not at all, -1 without end) for any of `set`, or for `wake`. The result
 /// has one entry for each of `set`.
 pub fn poll(set: &[(&HostSocket, Want)], wake: Option<&Wake>, ms: i32) -> Result<Vec<Ready>> {
-    let mut fds: Vec<libc::pollfd> = set
-        .iter()
-        .map(|(socket, want)| {
-            let mut events = 0;
-            if want.read {
-                events |= libc::POLLIN;
-            }
-            if want.write {
-                events |= libc::POLLOUT;
-            }
-            if want.except {
-                events |= libc::POLLPRI;
-            }
-            libc::pollfd {
-                fd: socket.fd,
-                events,
-                revents: 0,
-            }
-        })
-        .collect();
+    let entry = |fd: c_int, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(set.len());
+    // Which of `set` each entry answers for.
+    let mut owner = Vec::with_capacity(set.len());
+    for (i, (socket, want)) in set.iter().enumerate() {
+        let mut events = 0;
+        if want.read {
+            events |= libc::POLLIN;
+        }
+        if want.write {
+            events |= libc::POLLOUT;
+        }
+        if want.except {
+            events |= libc::POLLPRI;
+        }
+        fds.push(entry(socket.fd, events));
+        owner.push(i);
+        for other in socket.further() {
+            fds.push(entry(other.fd, events & libc::POLLIN));
+            owner.push(i);
+        }
+    }
     if let Some(wake) = wake {
         fds.push(libc::pollfd {
             fd: wake.read.fd,
@@ -759,15 +856,15 @@ pub fn poll(set: &[(&HostSocket, Want)], wake: Option<&Wake>, ms: i32) -> Result
         Ok(_) | Err(libc::EINTR) => {}
         Err(e) => return Err(e),
     }
-    Ok(fds
-        .iter()
-        .take(set.len())
-        .map(|p| Ready {
-            read: p.revents & libc::POLLIN != 0,
-            write: p.revents & libc::POLLOUT != 0,
-            except: p.revents & libc::POLLPRI != 0,
-            error: p.revents & libc::POLLERR != 0,
-            hup: p.revents & libc::POLLHUP != 0,
-        })
-        .collect())
+    let mut ready = vec![Ready::default(); set.len()];
+    for (p, &i) in fds.iter().zip(&owner) {
+        if let Some(r) = ready.get_mut(i) {
+            r.read |= p.revents & libc::POLLIN != 0;
+            r.write |= p.revents & libc::POLLOUT != 0;
+            r.except |= p.revents & libc::POLLPRI != 0;
+            r.error |= p.revents & libc::POLLERR != 0;
+            r.hup |= p.revents & libc::POLLHUP != 0;
+        }
+    }
+    Ok(ready)
 }

@@ -2,6 +2,7 @@
 //! (Microsoft: recvfrom, WSAECONNRESET; SIO_UDP_CONNRESET).
 
 use super::addr::{self, Reach, Use};
+use super::bcast;
 use super::calls::{Blocking, MSG_OOB, MSG_PEEK, MSG_WAITALL, Step, block, check_flags, reach};
 use super::errors::*;
 use super::options::MAX_DATAGRAM;
@@ -133,7 +134,13 @@ pub fn send_to(
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         for _ in 0..REPORTS {
-            match host.send_to(&bytes, &at) {
+            // On the loopback network a broadcast is by now one datagram to 127.0.0.1.
+            let sent = if is_broadcast(at) {
+                bcast::send(&host, &bytes, &at)
+            } else {
+                host.send_to(&bytes, &at)
+            };
+            match sent {
                 Ok(n) => return Ok(Step::Done(n)),
                 Err(libc::EAGAIN) => return Ok(Step::Wait(WRITE)),
                 // An earlier send's report, not this one's failure.
@@ -203,6 +210,12 @@ pub fn recv_from(
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         for _ in 0..REPORTS {
             match host.recv(into, peek, false) {
+                // A further copy of our own broadcast: take it and look again.
+                Ok(r) if bcast::duplicate(r.from, into.get(..r.len).unwrap_or_default()) => {
+                    if peek {
+                        let _ = host.recv(into, false, false);
+                    }
+                }
                 Ok(r) => {
                     if let Bufs::Array { .. } = bufs {
                         bufs.scatter(ctx, scratch.get(..r.len).unwrap_or(&scratch))?;

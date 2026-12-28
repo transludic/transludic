@@ -36,6 +36,7 @@ pub fn interfaces(reach: Reach) -> Vec<sys::HostInterface> {
     match reach {
         Reach::Loopback => vec![sys::HostInterface {
             flags: IFF_UP | IFF_LOOPBACK,
+            index: 0,
             addr: Ipv4Addr::LOCALHOST,
             mask: Ipv4Addr::new(255, 0, 0, 0),
         }],
