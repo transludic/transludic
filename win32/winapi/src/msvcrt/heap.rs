@@ -43,7 +43,7 @@ fn alloc_or(ctx: &mut Context, size: u32, failed: fn(&mut Context)) -> u32 {
         return 0;
     };
     // The heap's blocks are 8-byte aligned: 8 or 16 bytes of room before the aligned address.
-    let p = raw.wrapping_add(8 + 15) & !15;
+    let p = raw.wrapping_add(23) & !15;
     ctx.memory.write::<u32>(p.wrapping_sub(8), raw);
     ctx.memory.write::<u32>(p.wrapping_sub(4), size);
     p

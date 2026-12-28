@@ -1495,7 +1495,7 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
     // union; a 64-bit caller's lpData and cbData are 8 bytes each and the union is at 24
     // (testdata/heap_info64.w64.wine.txt, "RtlWalkHeap ... after the address").
     let long = ctx.cpu.long_mode();
-    let (head_len, flags_at) = if long { (20, 18) } else { (12, 10) };
+    let (head_len, flags_at) = if long { (20, 18_usize) } else { (12, 10) };
     let Some(head) = crate::guest::bytes(&ctx.memory, entry_ptr, head_len).map(|b| b.to_vec())
     else {
         return STATUS_INVALID_PARAMETER;
