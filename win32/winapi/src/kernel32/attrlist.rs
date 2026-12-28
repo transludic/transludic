@@ -96,7 +96,7 @@ pub fn InitializeProcThreadAttributeList(
         // pad (+12) is left as it was: Wine doesn't write it (the test's expect_list keeps
         // its 0xcc fill there).
         let mask_size_count = &header[0..12];
-        let unk = &header[16..if long { 24 } else { 20 }];
+        let unk = header.get(16..if long { 24 } else { 20 }).unwrap_or(&[]);
         let wrote = crate::guest::write_user(&mut ctx.memory, lpAttributeList, mask_size_count)
             && crate::guest::write_user(&mut ctx.memory, lpAttributeList.wrapping_add(16), unk);
         if !wrote {
@@ -189,8 +189,8 @@ pub fn UpdateProcThreadAttribute(
     let mut e = [0u8; ENTRY64 as usize];
     put(&mut e, 0, Attribute);
     put(&mut e, step, cbSize);
-    put(&mut e, step * 2, lpValue);
-    let e = &e[..step * 3];
+    put(&mut e, step.saturating_mul(2), lpValue);
+    let e = e.get(..step.saturating_mul(3)).unwrap_or(&[]);
     let head = (mask | bit).to_le_bytes();
     let wrote = crate::guest::write_user(&mut ctx.memory, list, &head)
         && crate::guest::write_user(&mut ctx.memory, entry, e)

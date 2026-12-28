@@ -1506,7 +1506,7 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
             .map_or(0, u32::from_le_bytes)
     };
     let data = word(0);
-    let rtl_in = (word(flags_at - 2) >> 16) as u16;
+    let rtl_in = (word(flags_at.saturating_sub(2)) >> 16) as u16;
     let mut proc_flags = 0u16;
     if rtl_in & RTL_BUSY != 0 {
         proc_flags |= 0x0004; // PROCESS_HEAP_ENTRY_BUSY
