@@ -86,23 +86,29 @@ impl Bitmap {
         }
     }
 
+    /// Store a row of a bitmap of our own memory.
+    pub fn set_own_row(&mut self, y: u32, row: &[u8]) {
+        let range = self.own_row(y);
+        if let Pixels::Ours(all) = &mut self.pixels
+            && let Some(to) = range.and_then(|r| all.get_mut(r))
+        {
+            for (to, from) in to.iter_mut().zip(row) {
+                *to = *from;
+            }
+        }
+    }
+
     /// Store `row`, as `read_row` gave it, at row `y`.
     pub fn write_row(&mut self, mem: &mut Memory, y: u32, row: &[u8]) -> bool {
         if y >= self.height {
             return false;
         }
-        let range = self.own_row(y);
-        match &mut self.pixels {
-            Pixels::Ours(all) => {
-                let Some(to) = range.and_then(|r| all.get_mut(r)) else {
-                    return false;
-                };
-                for (to, from) in to.iter_mut().zip(row) {
-                    *to = *from;
-                }
+        match self.pixels {
+            Pixels::Ours(_) => {
+                self.set_own_row(y, row);
                 true
             }
-            &mut Pixels::Program { scan0, stride } => {
+            Pixels::Program { scan0, stride } => {
                 row_address(scan0, stride, y).is_some_and(|at| guest::write_user(mem, at, row))
             }
         }
@@ -207,15 +213,8 @@ fn duplicate(mem: &Memory, from: &Bitmap) -> Option<Bitmap> {
     copy.dpi = from.dpi;
     for y in 0..from.height {
         // A row the program's memory doesn't have stays zero.
-        let (Some(row), Some(range)) = (from.read_row(mem, y), copy.own_row(y)) else {
-            continue;
-        };
-        if let Pixels::Ours(all) = &mut copy.pixels
-            && let Some(to) = all.get_mut(range)
-        {
-            for (to, from) in to.iter_mut().zip(row) {
-                *to = from;
-            }
+        if let Some(row) = from.read_row(mem, y) {
+            copy.set_own_row(y, &row);
         }
     }
     Some(copy)

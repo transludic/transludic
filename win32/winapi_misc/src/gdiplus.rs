@@ -15,9 +15,11 @@ use runtime::Context;
 use crate::Uptr;
 use crate::guest;
 
+mod codec;
 mod format;
 mod image;
 mod lock;
+mod stream;
 
 use image::Bitmap;
 
@@ -40,6 +42,7 @@ pub const EXPORTS: &[&str] = &[
     "GdipAlloc",
     "GdipFree",
     "GdipCreateBitmapFromScan0",
+    "GdipCreateBitmapFromStream",
     "GdipCloneImage",
     "GdipDisposeImage",
     "GdipGetImageWidth",
@@ -314,4 +317,11 @@ pub fn GdipBitmapLockBits(
 #[win32_derive::dllexport]
 pub fn GdipBitmapUnlockBits(ctx: &mut Context, bitmap: Uptr, data: Uptr) -> u32 {
     lock::unlock(ctx, bitmap, data)
+}
+
+/// Recorded rows `stream` of gdip22.c. BMP, PNG and JPEG pictures are read; faked!: GIF and ICO
+/// (NotImplemented), compressed BMPs.
+#[win32_derive::dllexport]
+pub fn GdipCreateBitmapFromStream(ctx: &mut Context, stream: Uptr, bitmap: Uptr) -> u32 {
+    stream::from_stream(ctx, stream, bitmap)
 }
