@@ -985,3 +985,7 @@ mod tests_gamma_wait;
 #[cfg(test)]
 #[path = "sdl_tests_wake.rs"]
 mod tests_wake;
+
+#[cfg(test)]
+#[path = "sdl_tests_wake_full.rs"]
+mod tests_wake_full;
