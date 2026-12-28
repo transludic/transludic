@@ -1030,6 +1030,16 @@ mod tests_net_errors;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_mode;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_life;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_select;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_tcp;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_udp;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_udp;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_util;
