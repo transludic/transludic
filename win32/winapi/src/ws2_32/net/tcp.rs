@@ -73,6 +73,8 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         let started = host.connect(&at);
         s.bound = true;
+        // Connected, getsockname names the address the connection has.
+        s.any = false;
         s.local = host.local_addr().ok();
         s.peer = Some(if to.ip().is_unspecified() { at } else { to });
         match started {
@@ -139,6 +141,7 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
         nonblocking_fails: true,
     };
     let before = crate::last_error::read_last_error(ctx);
+    let mut waited = false;
     let (host, from): (HostSocket, SocketAddr) = block(ctx, sock, how, |_, s| {
         if s.tcp != Tcp::Listening {
             return Err(WSAEINVAL);
@@ -146,7 +149,10 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
         let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
         match host.accept() {
             Ok(pair) => Ok(Step::Done(pair)),
-            Err(libc::EAGAIN | libc::ECONNABORTED) => Ok(Step::Wait(READ)),
+            Err(libc::EAGAIN | libc::ECONNABORTED) => {
+                waited = true;
+                Ok(Step::Wait(READ))
+            }
             Err(e) => Err(from_errno(e)),
         }
     })?;
@@ -185,7 +191,9 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
     }
     let handle = crate::kernel32::add_socket(new).to_raw();
     crate::kernel32::handle_inherits(handle, true);
-    crate::kernel32::set_last_error(before);
+    // An accept that had to wait leaves 0, one that did not leaves the error as it was
+    // (sock_tcp).
+    crate::kernel32::set_last_error(if waited { 0 } else { before });
     // The connection is taken before the address is written: a bad length loses it (sock_tcp).
     if addr != 0 && addrlen != 0 {
         if let Err(e) = addr::write(ctx, addr, addrlen, &from) {

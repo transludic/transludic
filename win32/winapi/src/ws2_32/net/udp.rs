@@ -66,6 +66,7 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         // AF_UNSPEC: no peer any more (sock_udp).
         if s.peer.take().is_some() {
             host.disconnect().map_err(from_errno)?;
+            s.any |= std::mem::take(&mut s.hidden_any);
         }
         return Ok(0);
     }
@@ -77,6 +78,7 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         host.set_broadcast(true).map_err(from_errno)?;
     }
     host.connect(&at).map_err(from_errno)?;
+    s.hidden_any |= std::mem::take(&mut s.any);
     s.peer = Some(to);
     // A success leaves the last error as it was.
     Ok(0)

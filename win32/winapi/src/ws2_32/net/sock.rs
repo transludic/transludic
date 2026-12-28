@@ -44,6 +44,9 @@ pub struct State {
     /// The program bound to "any" (or never bound, and was bound for it) where the host has
     /// 127.0.0.1: getsockname says any.
     pub any: bool,
+    /// `any` as it was before a connect, which names the local address; a datagram socket's
+    /// disconnect brings it back.
+    pub hidden_any: bool,
     pub tcp: Tcp,
     /// The peer as the program named it (getpeername; the host forgets it after a reset).
     pub peer: Option<SocketAddr>,
