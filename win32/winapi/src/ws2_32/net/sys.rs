@@ -1,0 +1,549 @@
+//! The transport: non-blocking, close-on-exec host sockets, and poll. The only file of net/ that
+//! calls the host (libc, unsafe). Errors are errno values (errors.rs maps them). Nothing here
+//! blocks except `poll` with a timeout and `close` of a socket made to linger.
+
+use libc::{c_int, c_void, socklen_t};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+pub type Result<T> = std::result::Result<T, i32>;
+
+/// No SIGPIPE from a send; macOS has a socket option instead (`prepare`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SEND_FLAGS: c_int = libc::MSG_NOSIGNAL;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SEND_FLAGS: c_int = 0;
+
+unsafe extern "C" {
+    // POSIX; the libc crate has no binding.
+    fn sockatmark(fd: c_int) -> c_int;
+}
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+fn check(r: c_int) -> Result<c_int> {
+    if r < 0 { Err(errno()) } else { Ok(r) }
+}
+
+fn check_len(r: isize) -> Result<usize> {
+    if r < 0 { Err(errno()) } else { Ok(r as usize) }
+}
+
+/// A call that a signal interrupted is made again.
+fn again(mut f: impl FnMut() -> isize) -> Result<usize> {
+    loop {
+        match check_len(f()) {
+            Err(libc::EINTR) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Non-blocking and close-on-exec, where the descriptor couldn't be made so at once.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn prepare(fd: c_int) -> Result<()> {
+    // SAFETY: fcntl on a descriptor this process owns, with integer arguments.
+    unsafe {
+        let flags = check(libc::fcntl(fd, libc::F_GETFL))?;
+        check(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
+        check(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+    }
+    Ok(())
+}
+
+fn zeroed_storage() -> libc::sockaddr_storage {
+    // SAFETY: sockaddr_storage is plain data; all zero is a valid value.
+    unsafe { std::mem::zeroed() }
+}
+
+fn to_raw(addr: &SocketAddr) -> (libc::sockaddr_storage, socklen_t) {
+    let mut storage = zeroed_storage();
+    let len = match addr {
+        SocketAddr::V4(a) => {
+            let p = (&raw mut storage).cast::<libc::sockaddr_in>();
+            // SAFETY: sockaddr_storage is large and aligned enough for every sockaddr.
+            unsafe {
+                (*p).sin_family = libc::AF_INET as libc::sa_family_t;
+                (*p).sin_port = a.port().to_be();
+                (*p).sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+            }
+            size_of::<libc::sockaddr_in>()
+        }
+        SocketAddr::V6(a) => {
+            let p = (&raw mut storage).cast::<libc::sockaddr_in6>();
+            // SAFETY: as above.
+            unsafe {
+                (*p).sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                (*p).sin6_port = a.port().to_be();
+                (*p).sin6_addr.s6_addr = a.ip().octets();
+                (*p).sin6_scope_id = a.scope_id();
+            }
+            size_of::<libc::sockaddr_in6>()
+        }
+    };
+    (storage, len as socklen_t)
+}
+
+fn from_raw(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match c_int::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says which sockaddr the kernel wrote.
+            let a = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_in>() };
+            let ip = Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes());
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                ip,
+                u16::from_be(a.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above.
+            let a = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_in6>() };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(a.sin6_addr.s6_addr),
+                u16::from_be(a.sin6_port),
+                0,
+                a.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// What a receive got.
+pub struct Received {
+    /// Bytes written to the buffer.
+    pub len: usize,
+    /// A datagram longer than the buffer: the rest is gone (unless peeking).
+    pub truncated: bool,
+    /// The sender, on a datagram socket.
+    pub from: Option<SocketAddr>,
+}
+
+/// What a poll is asked about one socket.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Want {
+    pub read: bool,
+    pub write: bool,
+    /// Out-of-band data.
+    pub except: bool,
+}
+
+/// What a poll found.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Ready {
+    pub read: bool,
+    pub write: bool,
+    pub except: bool,
+    /// A pending error (SO_ERROR).
+    pub error: bool,
+    /// Both directions are over.
+    pub hup: bool,
+}
+
+/// A host socket; the descriptor is closed when this is dropped, and only then, so whoever
+/// polls it holds it (through an Arc) and its number can't be given out again meanwhile.
+pub struct HostSocket {
+    fd: c_int,
+}
+
+impl Drop for HostSocket {
+    fn drop(&mut self) {
+        // SAFETY: this owns the descriptor, and no one else closes it.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+impl HostSocket {
+    pub fn open(v6: bool, stream: bool) -> Result<HostSocket> {
+        let af = if v6 { libc::AF_INET6 } else { libc::AF_INET };
+        let ty = if stream {
+            libc::SOCK_STREAM
+        } else {
+            libc::SOCK_DGRAM
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let socket = {
+            // SAFETY: integer arguments.
+            let fd = check(unsafe {
+                libc::socket(af, ty | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
+            })?;
+            HostSocket { fd }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let socket = {
+            // SAFETY: integer arguments.
+            let fd = check(unsafe { libc::socket(af, ty, 0) })?;
+            let socket = HostSocket { fd };
+            prepare(fd)?;
+            #[cfg(target_vendor = "apple")]
+            socket.set_int(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+            socket
+        };
+        // Windows' IPv6 sockets take IPv6 only unless the program says otherwise.
+        if v6 {
+            socket.set_int(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
+        }
+        Ok(socket)
+    }
+
+    pub fn bind(&self, addr: &SocketAddr) -> Result<()> {
+        let (raw, len) = to_raw(addr);
+        // SAFETY: `raw` is a sockaddr of `len` bytes.
+        check(unsafe { libc::bind(self.fd, (&raw const raw).cast(), len) })?;
+        Ok(())
+    }
+
+    /// EINPROGRESS for a TCP connect under way.
+    pub fn connect(&self, addr: &SocketAddr) -> Result<()> {
+        let (raw, len) = to_raw(addr);
+        // SAFETY: as in bind.
+        check(unsafe { libc::connect(self.fd, (&raw const raw).cast(), len) })?;
+        Ok(())
+    }
+
+    /// A connected datagram socket forgets its peer.
+    pub fn disconnect(&self) -> Result<()> {
+        let mut raw = zeroed_storage();
+        raw.ss_family = libc::AF_UNSPEC as libc::sa_family_t;
+        // SAFETY: as in bind.
+        let r = unsafe {
+            libc::connect(
+                self.fd,
+                (&raw const raw).cast(),
+                size_of::<libc::sockaddr_in>() as socklen_t,
+            )
+        };
+        // Some systems report the family they just obeyed.
+        match check(r) {
+            Ok(_) | Err(libc::EAFNOSUPPORT) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn listen(&self, backlog: i32) -> Result<()> {
+        // SAFETY: integer arguments.
+        check(unsafe { libc::listen(self.fd, backlog) })?;
+        Ok(())
+    }
+
+    pub fn accept(&self) -> Result<(HostSocket, SocketAddr)> {
+        let mut raw = zeroed_storage();
+        let mut len = size_of::<libc::sockaddr_storage>() as socklen_t;
+        let fd = loop {
+            // SAFETY: `raw` has room for `len` bytes.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let r = unsafe {
+                libc::accept4(
+                    self.fd,
+                    (&raw mut raw).cast(),
+                    &raw mut len,
+                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                )
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            // SAFETY: as above.
+            let r = unsafe { libc::accept(self.fd, (&raw mut raw).cast(), &raw mut len) };
+            match check(r) {
+                Err(libc::EINTR) => {}
+                other => break other?,
+            }
+        };
+        let socket = HostSocket { fd };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            prepare(fd)?;
+            #[cfg(target_vendor = "apple")]
+            socket.set_int(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+        }
+        let from = from_raw(&raw).ok_or(libc::EAFNOSUPPORT)?;
+        Ok((socket, from))
+    }
+
+    pub fn send(&self, buf: &[u8], oob: bool) -> Result<usize> {
+        let flags = SEND_FLAGS | if oob { libc::MSG_OOB } else { 0 };
+        // SAFETY: `buf` is readable for its length.
+        again(|| unsafe { libc::send(self.fd, buf.as_ptr().cast::<c_void>(), buf.len(), flags) })
+    }
+
+    pub fn send_to(&self, buf: &[u8], to: &SocketAddr) -> Result<usize> {
+        let (raw, len) = to_raw(to);
+        // SAFETY: `buf` is readable for its length, `raw` is a sockaddr of `len` bytes.
+        again(|| unsafe {
+            libc::sendto(
+                self.fd,
+                buf.as_ptr().cast::<c_void>(),
+                buf.len(),
+                SEND_FLAGS,
+                (&raw const raw).cast(),
+                len,
+            )
+        })
+    }
+
+    pub fn recv(&self, buf: &mut [u8], peek: bool, oob: bool) -> Result<Received> {
+        let mut raw = zeroed_storage();
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast::<c_void>(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: msghdr is plain data; all zero is a valid value.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&raw mut raw).cast::<c_void>();
+        msg.msg_namelen = size_of::<libc::sockaddr_storage>() as socklen_t;
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        let flags = if peek { libc::MSG_PEEK } else { 0 } | if oob { libc::MSG_OOB } else { 0 };
+        // SAFETY: the name and the one buffer are writable for the lengths given.
+        let len = again(|| unsafe { libc::recvmsg(self.fd, &raw mut msg, flags) })?;
+        Ok(Received {
+            len,
+            truncated: msg.msg_flags & libc::MSG_TRUNC != 0,
+            from: if msg.msg_namelen == 0 {
+                None
+            } else {
+                from_raw(&raw)
+            },
+        })
+    }
+
+    /// `how` as SD_RECEIVE, SD_SEND, SD_BOTH (0, 1, 2), which are the host's numbers too.
+    pub fn shutdown(&self, how: i32) -> Result<()> {
+        // SAFETY: integer arguments.
+        check(unsafe { libc::shutdown(self.fd, how) })?;
+        Ok(())
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        let mut raw = zeroed_storage();
+        let mut len = size_of::<libc::sockaddr_storage>() as socklen_t;
+        // SAFETY: `raw` has room for `len` bytes.
+        check(unsafe { libc::getsockname(self.fd, (&raw mut raw).cast(), &raw mut len) })?;
+        from_raw(&raw).ok_or(libc::EAFNOSUPPORT)
+    }
+
+    pub fn peer_addr(&self) -> Result<SocketAddr> {
+        let mut raw = zeroed_storage();
+        let mut len = size_of::<libc::sockaddr_storage>() as socklen_t;
+        // SAFETY: `raw` has room for `len` bytes.
+        check(unsafe { libc::getpeername(self.fd, (&raw mut raw).cast(), &raw mut len) })?;
+        from_raw(&raw).ok_or(libc::EAFNOSUPPORT)
+    }
+
+    pub fn set_int(&self, level: c_int, name: c_int, value: c_int) -> Result<()> {
+        // SAFETY: the value is an int of the size given.
+        check(unsafe {
+            libc::setsockopt(
+                self.fd,
+                level,
+                name,
+                (&raw const value).cast::<c_void>(),
+                size_of::<c_int>() as socklen_t,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Both directions of a TCP socket's close wait up to `secs` for unsent data (`on`), or
+    /// 0 resets the connection.
+    pub fn set_linger(&self, on: bool, secs: u16) -> Result<()> {
+        let linger = libc::linger {
+            l_onoff: c_int::from(on),
+            l_linger: c_int::from(secs),
+        };
+        // SAFETY: the value is a linger of the size given.
+        check(unsafe {
+            libc::setsockopt(
+                self.fd,
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast::<c_void>(),
+                size_of::<libc::linger>() as socklen_t,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// SO_REUSEADDR: a TCP server can bind its port again while old connections drain, as it
+    /// can on Windows.
+    pub fn reuse_address(&self) -> Result<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)
+    }
+
+    pub fn set_broadcast(&self, on: bool) -> Result<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_BROADCAST, c_int::from(on))
+    }
+
+    pub fn set_oob_inline(&self, on: bool) -> Result<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_OOBINLINE, c_int::from(on))
+    }
+
+    /// The pending error, which this clears; 0 none.
+    pub fn take_error(&self) -> i32 {
+        let mut value: c_int = 0;
+        let mut len = size_of::<c_int>() as socklen_t;
+        // SAFETY: room for an int.
+        let r = unsafe {
+            libc::getsockopt(
+                self.fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut value).cast::<c_void>(),
+                &raw mut len,
+            )
+        };
+        if r < 0 { errno() } else { value }
+    }
+
+    /// Report an unreachable port on this datagram socket even when it isn't connected.
+    /// Linux only; elsewhere an unconnected socket hears nothing.
+    pub fn report_port_errors(&self, v6: bool, on: bool) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let (level, name) = if v6 {
+                (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+            } else {
+                (libc::IPPROTO_IP, libc::IP_RECVERR)
+            };
+            self.set_int(level, name, c_int::from(on))?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = (v6, on);
+        Ok(())
+    }
+
+    /// Forget the queued error reports (Linux keeps poll's error flag set while any is left).
+    pub fn drain_port_errors(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut byte = 0u8;
+            for _ in 0..1024 {
+                let mut iov = libc::iovec {
+                    iov_base: (&raw mut byte).cast::<c_void>(),
+                    iov_len: 1,
+                };
+                // SAFETY: as in recv.
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1;
+                // SAFETY: one writable byte; no name, no control buffer.
+                let r = unsafe { libc::recvmsg(self.fd, &raw mut msg, libc::MSG_ERRQUEUE) };
+                if r < 0 {
+                    break;
+                }
+            }
+        }
+        self.take_error();
+    }
+
+    /// FIONREAD: the bytes a receive could take (a datagram socket: the first datagram's).
+    pub fn readable_bytes(&self) -> Result<u32> {
+        let mut n: c_int = 0;
+        // SAFETY: FIONREAD writes one int.
+        check(unsafe { libc::ioctl(self.fd, libc::FIONREAD as _, &raw mut n) })?;
+        Ok(n.max(0) as u32)
+    }
+
+    /// Whether the next byte to read is past the out-of-band mark.
+    pub fn at_mark(&self) -> Result<bool> {
+        // SAFETY: integer argument.
+        Ok(check(unsafe { sockatmark(self.fd) })? != 0)
+    }
+}
+
+/// The pipe that takes the network thread out of its poll.
+pub struct Wake {
+    read: HostSocket,
+    write: HostSocket,
+}
+
+impl Wake {
+    pub fn new() -> Result<Wake> {
+        let mut fds: [c_int; 2] = [-1; 2];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: room for the two descriptors.
+        check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        // SAFETY: room for the two descriptors.
+        check(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
+        // HostSocket only to close them on drop.
+        let wake = Wake {
+            read: HostSocket { fd: fds[0] },
+            write: HostSocket { fd: fds[1] },
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            prepare(fds[0])?;
+            prepare(fds[1])?;
+        }
+        Ok(wake)
+    }
+
+    pub fn wake(&self) {
+        let byte = 1u8;
+        // SAFETY: one readable byte. A full pipe has a wake-up pending already.
+        unsafe {
+            libc::write(self.write.fd, (&raw const byte).cast::<c_void>(), 1);
+        }
+    }
+
+    pub fn drain(&self) {
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` is writable for its length; the descriptor is non-blocking.
+        while unsafe { libc::read(self.read.fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) } > 0
+        {
+        }
+    }
+}
+
+/// Wait up to `ms` (0 not at all, -1 without end) for any of `set`, or for `wake`. The result
+/// has one entry for each of `set`.
+pub fn poll(set: &[(&HostSocket, Want)], wake: Option<&Wake>, ms: i32) -> Result<Vec<Ready>> {
+    let mut fds: Vec<libc::pollfd> = set
+        .iter()
+        .map(|(socket, want)| {
+            let mut events = 0;
+            if want.read {
+                events |= libc::POLLIN;
+            }
+            if want.write {
+                events |= libc::POLLOUT;
+            }
+            if want.except {
+                events |= libc::POLLPRI;
+            }
+            libc::pollfd {
+                fd: socket.fd,
+                events,
+                revents: 0,
+            }
+        })
+        .collect();
+    if let Some(wake) = wake {
+        fds.push(libc::pollfd {
+            fd: wake.read.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    // SAFETY: `fds` holds the number of entries given. An interrupted poll finds nothing: the
+    // callers poll again.
+    match check(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) }) {
+        Ok(_) | Err(libc::EINTR) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(fds[..set.len()]
+        .iter()
+        .map(|p| Ready {
+            read: p.revents & libc::POLLIN != 0,
+            write: p.revents & libc::POLLOUT != 0,
+            except: p.revents & libc::POLLPRI != 0,
+            error: p.revents & libc::POLLERR != 0,
+            hup: p.revents & libc::POLLHUP != 0,
+        })
+        .collect())
+}

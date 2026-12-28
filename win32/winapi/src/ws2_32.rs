@@ -907,7 +907,11 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
 }
 
 // gethostbyaddr, getservbyname, getservbyport: ws2_32/resolve.rs.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) mod net;
 mod resolve;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_errors;
 
 // The null network's sockets, for wsock32's calls and ws2_32's WSAIoctl, WSASend, WSARecv,
 // WSASendTo, WSARecvFrom and WSAGetOverlappedResult.
