@@ -591,11 +591,28 @@ mod build_scan_tests {
         };
         let row = at("(\"m-1::lookup::F\", crate::made::none as runtime::ContFn)");
         assert!(at("\"a::One\"") < row && row < at("\"z::Two\""));
-        let wide = |s: &str| table.rfind(s).unwrap();
+        let (tables, cut) = table.split_once("BUILTIN_CUT64").unwrap();
+        let wide = |s: &str| tables.rfind(s).unwrap();
         assert!(
             wide("a::One") < at("Some(crate::made::F as")
                 && at("Some(crate::made::F as") < wide("z::Two")
         );
+        // By the same index; it takes its arguments whole.
+        let cut: Vec<&str> = cut.lines().skip(1).map(str::trim).collect();
+        assert_eq!(
+            cut,
+            ["crate::a::One_CUT64,", "0,", "crate::z::Two_CUT64,", "];"]
+        );
+    }
+
+    /// A 64-bit entry written by hand has to say what it cuts.
+    #[test]
+    #[should_panic(expected = "pub const Hand_CUT64: u32")]
+    fn a_hand_written_entry_without_its_mask_is_refused() {
+        let hand = "pub fn Hand_stdcall(ctx: &mut Context) -> Cont {}\n\
+                    pub fn Hand_win64(ctx: &mut Context) -> Cont {}\n";
+        let srcs = fixture("hand", &[("winapi", &[("a.rs", hand)])]);
+        export_tables(&srcs, &[]);
     }
 
     #[test]

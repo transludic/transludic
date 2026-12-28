@@ -257,9 +257,8 @@ fn wait_idle(ctx: &mut Context) {
 #[test]
 fn a_later_command_calls_the_allocator() {
     passes("a_later_command_calls_the_allocator", || {
-        let mut first = called_in(&PROGRAM);
-        create(&mut first, callbacks(0x5000));
-        drop(first);
+        // (Its context is gone by the time of the later command.)
+        create(&mut called_in(&PROGRAM), callbacks(0x5000));
         let mut ctx = called_in(&PROGRAM);
         std::thread::scope(|s| {
             s.spawn(|| wait_idle(&mut ctx));
