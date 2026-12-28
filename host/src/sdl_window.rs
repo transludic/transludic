@@ -343,6 +343,11 @@ fn renderers() -> CString {
     CString::new(names).unwrap_or_default()
 }
 
+fn on_x11() -> bool {
+    let driver = unsafe { sdl::video::SDL_GetCurrentVideoDriver() };
+    !driver.is_null() && unsafe { std::ffi::CStr::from_ptr(driver) } == c"x11"
+}
+
 /// Gives the native window the size the program asked for last.
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn size_window(shared: *mut std::ffi::c_void) {
@@ -365,9 +370,9 @@ impl View {
             }
             self.native = None;
             // The software renderer shows its picture through another one, OpenGL's first, unless
-            // told not to (SDL_video.c SDL_CreateWindowTexture); macOS has no other way.
-            #[cfg(not(target_os = "macos"))]
-            if uses_vulkan() {
+            // told not to (SDL_video.c SDL_CreateWindowTexture). Only X11 has another way for it:
+            // Wayland and macOS have no framebuffer of their own.
+            if uses_vulkan() && on_x11() {
                 sdl::hints::SDL_SetHint(
                     sdl::hints::SDL_HINT_FRAMEBUFFER_ACCELERATION,
                     c"0".as_ptr(),
@@ -720,6 +725,12 @@ impl Window {
         // (Not if Vulkan alone has drawn in it, either: a program that makes its surface anew, with
         // its background erased in between, would have to wait for the renderer to go again.)
         if single_colour(&frame.pixels) && !v.drawn && v.frame.is_none() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                log::info!(
+                    "a 2D picture of one colour isn't shown: only Vulkan has drawn in the window"
+                )
+            });
             return;
         }
         if v.surfaces > 0 || v.waiting > 0 {

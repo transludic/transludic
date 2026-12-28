@@ -125,3 +125,58 @@ fn a_picture_from_before_vulkan() {
         assert_eq!(shown(host), Some([RED, BLUE].concat()));
     });
 }
+
+/// The hint that keeps SDL's software renderer from OpenGL is for X11, which has a framebuffer of
+/// its own. SDL's Wayland has none (3.4.14: no CreateWindowFramebuffer in SDL_waylandvideo.c), so
+/// with the hint its software renderer can't be made at all. ("dummy" stands for any other driver.)
+#[test]
+fn framebuffer_hint_only_on_x11() {
+    in_own_process("second::framebuffer_hint_only_on_x11", "dummy", |host| {
+        use_vulkan();
+        let mut window = host.create_window("window", 2, 1);
+        let mut surface = window.create_surface(2, 1);
+        draw(&mut window, &mut surface, RED, BLUE);
+        assert_eq!(shown(host), Some([RED, BLUE].concat()));
+        let hint =
+            unsafe { sdl::hints::SDL_GetHint(sdl::hints::SDL_HINT_FRAMEBUFFER_ACCELERATION) };
+        assert!(hint.is_null(), "set for a driver that isn't x11");
+    });
+}
+
+/// A frame of one colour after only Vulkan drew isn't shown (render_later): that is said, once.
+#[test]
+fn a_skipped_single_colour_is_logged() {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    struct Lines;
+    impl log::Log for Lines {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            SAID.lock().unwrap().push(r.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+    in_own_process(
+        "second::a_skipped_single_colour_is_logged",
+        "dummy",
+        |host| {
+            log::set_logger(&Lines).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+            use_vulkan();
+            let mut window = host.create_window("window", 2, 1);
+            let mut surface = window.create_surface(2, 1);
+            assert_eq!(
+                window.vulkan().acquire(Duration::ZERO),
+                Err(NoNative::Driver)
+            );
+            SAID.lock().unwrap().clear();
+            for _ in 0..2 {
+                draw(&mut window, &mut surface, RED, RED);
+            }
+            assert_eq!(host.window_pixels().map(|p| p.2.len()), None, "skipped");
+            let said = std::mem::take(&mut *SAID.lock().unwrap());
+            assert_eq!(said.len(), 1, "{said:?}");
+        },
+    );
+}
