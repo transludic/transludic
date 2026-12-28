@@ -32,6 +32,7 @@ pub mod crtdll;
 pub mod crypt32;
 pub mod dbghelp;
 pub mod faultrep;
+pub mod gdiplus;
 pub mod imagehlp;
 pub mod iphlpapi;
 pub mod mapi32;
