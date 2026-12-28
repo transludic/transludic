@@ -29,7 +29,7 @@ const SWP_NOACTIVATE: u32 = 0x10;
 const SRCCOPY: u32 = 0x00cc_0020;
 
 /// The windows SetLayeredWindowAttributes was called for: UpdateLayeredWindow refuses them
-/// until WS_EX_LAYERED has been cleared (we notice that only at an UpdateLayeredWindow call).
+/// until WS_EX_LAYERED has been cleared (SetWindowLong tells us).
 static HAVE_ATTRIBUTES: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 fn attributes() -> MutexGuard<'static, BTreeSet<u32>> {
@@ -47,6 +47,11 @@ pub(super) fn note_layered_attributes(ctx: &mut Context, hwnd: HWND) {
     }
 }
 
+/// `hwnd`'s WS_EX_LAYERED was cleared. Called under the user32 lock: takes only ours.
+pub(super) fn forget_layered_attributes(hwnd: u32) {
+    attributes().remove(&hwnd);
+}
+
 fn fail(error: u32) -> bool {
     crate::kernel32::set_last_error(error);
     false
@@ -62,10 +67,11 @@ fn pair(ctx: &Context, at: u32) -> Option<(i32, i32)> {
     ))
 }
 
-/// Moves and sizes a WS_EX_LAYERED window and replaces its contents from `hdcSrc`. hdcDst only
-/// matters for palettes and is not used. A psize without a source DC is refused ("If hdcSrc is
-/// NULL, psize must be NULL"). The documentation says the same of hdcDst, but the recording moves
-/// a window with a screen DC and no source, and an unused argument is let through.
+/// Moves and sizes a WS_EX_LAYERED window, sending it no messages, and replaces its contents
+/// from `hdcSrc`. hdcDst only matters for palettes and is not used. The documentation says
+/// hdcDst and psize must be NULL without hdcSrc, but names no failure, and the recording moves
+/// and sizes such a window. A psize that reaches past the source bitmap fails, with the window
+/// already moved and sized.
 ///
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow
 /// Wine: the recorded rows "UpdateLayeredWindow ...".
@@ -86,7 +92,6 @@ pub fn UpdateLayeredWindow(
         return fail(ERROR_INVALID_PARAMETER);
     }
     if super::GetWindowLongA(ctx, hWnd, GWL_EXSTYLE) & WS_EX_LAYERED == 0 {
-        attributes().remove(&hWnd.to_raw());
         return fail(ERROR_INVALID_PARAMETER);
     }
     if attributes().contains(&hWnd.to_raw()) {
@@ -115,9 +120,6 @@ pub fn UpdateLayeredWindow(
             None => return fail(ERROR_INVALID_PARAMETER),
         },
     };
-    if hdcSrc.is_null() && size.is_some() {
-        return fail(ERROR_INVALID_PARAMETER);
-    }
     let source_size = if hdcSrc.is_null() {
         None
     } else {
@@ -158,9 +160,18 @@ pub fn UpdateLayeredWindow(
     if position.is_some() || size.is_some() {
         let (x, y) = position.unwrap_or((0, 0));
         let (w, h) = size.unwrap_or((0, 0));
-        super::SetWindowPos(ctx, hWnd, 0, x, y, w, h, flags);
+        // (Not SetWindowPos itself, which also activates.)
+        super::window::set_window_pos(ctx, hWnd, 0, x, y, w, h, flags);
     }
     if let Some((bw, bh)) = source_size {
+        if let Some((w, h)) = size {
+            let past = |from: i32, len: i32, of: i32| {
+                from < 0 || i64::from(from) + i64::from(len) > i64::from(of)
+            };
+            if past(source.0, w, bw) || past(source.1, h, bh) {
+                return fail(ERROR_INVALID_PARAMETER);
+            }
+        }
         // Without psize the window keeps its size.
         let (w, h) = size.unwrap_or_else(|| {
             let rest = (bw.saturating_sub(source.0), bh.saturating_sub(source.1));

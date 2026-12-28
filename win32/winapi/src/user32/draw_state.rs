@@ -27,7 +27,6 @@ const DSS_HIDEPREFIX: u32 = 0x200;
 const DSS_PREFIXONLY: u32 = 0x400;
 const DSS_RIGHT: u32 = 0x8000;
 
-const DT_SINGLELINE: u32 = 0x20;
 const DT_NOCLIP: u32 = 0x100;
 const DT_CALCRECT: u32 = 0x400;
 const DT_NOPREFIX: u32 = 0x800;
@@ -40,8 +39,6 @@ const DI_NORMAL: u32 = 3;
 const R2_COPYPEN: u32 = 13;
 const COLOR_BTNSHADOW: i32 = 16;
 const COLOR_BTNHIGHLIGHT: i32 = 20;
-/// An icon's side when we draw it into the monochrome bitmap and no size is given (SM_CXICON).
-const ICON_SIDE: i32 = 32;
 /// The largest monochrome picture we build.
 const MAX_SIDE: i32 = 4096;
 
@@ -56,7 +53,9 @@ enum Object {
 
 /// Draws a text (DST_TEXT, DST_PREFIXTEXT), icon, bitmap or, through the program's callback,
 /// anything (DST_COMPLEX), normally or with DSS_DISABLED, DSS_MONO or DSS_UNION. The result is
-/// the callback's, a text's height, or TRUE.
+/// the callback's, a text's height, or TRUE; in those three looks a text gives TRUE too, nothing
+/// is painted after a failure, and without a DC the callback isn't called. An icon has its own
+/// size. DSS_UNION, alone or with the others, keeps every other pixel.
 ///
 /// Windows dithers colours that are neither black nor white on their way into the monochrome
 /// picture; our monochrome drawing doesn't, so those looks of a coloured DST_COMPLEX object
@@ -99,7 +98,7 @@ pub fn DrawStateA(
                 crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            let mut format = DT_SINGLELINE | DT_NOCLIP;
+            let mut format = DT_NOCLIP;
             if kind == DST_TEXT {
                 format |= DT_NOPREFIX;
             }
@@ -122,9 +121,11 @@ pub fn DrawStateA(
         return 0;
     }
     let org = gdi32::lock().dcs.get(hdc).map(|dc| dc.mapping.vport_org);
+    let special = uFlags & (DSS_DISABLED | DSS_MONO | DSS_UNION) != 0;
     let Some(origin) = org else {
-        // A callback is still called, with no DC; the error is set after it.
+        // In its own look a callback is still called, with no DC; the error is set after it.
         let result = match object {
+            _ if special => 0,
             Object::Complex { f, data, wdata } => complex(ctx, f, HDC::null(), data, wdata, cx, cy),
             _ => 0,
         };
@@ -141,7 +142,11 @@ pub fn DrawStateA(
                 (if cx > 0 { cx } else { tw }, if cy > 0 { cy } else { th })
             }
         }
-        Object::Icon(_) => (cx, cy),
+        // Its own size, whatever cx and cy say.
+        Object::Icon(icon) => match super::cursoricon::icon_size(icon) {
+            Some(size) => size,
+            None => return 0,
+        },
         Object::Bitmap(bitmap) => {
             let Some((bw, bh)) = bitmap_size(bitmap) else {
                 return 0;
@@ -149,7 +154,7 @@ pub fn DrawStateA(
             (if cx > 0 { cx } else { bw }, if cy > 0 { cy } else { bh })
         }
     };
-    if uFlags & (DSS_DISABLED | DSS_MONO | DSS_UNION) == 0 {
+    if !special {
         return match object {
             Object::Complex { f, data, wdata } => {
                 if w <= 0 || h <= 0 {
@@ -168,7 +173,7 @@ pub fn DrawStateA(
             }
             Object::Text { at, len, format } => draw_text(ctx, hdc, at, len, (x, y, w, h), format),
             Object::Icon(icon) => u32::from(crate::user32::DrawIconEx(
-                ctx, hdc, x, y, icon, cx, cy, 0, 0, DI_NORMAL,
+                ctx, hdc, x, y, icon, w, h, 0, 0, DI_NORMAL,
             )),
             Object::Bitmap(bitmap) => u32::from(with_bitmap(ctx, hdc, bitmap, |ctx, source| {
                 gdi32::BitBlt(ctx, hdc, x, y, w, h, source, 0, 0, SRCCOPY)
@@ -184,14 +189,15 @@ pub fn DrawStateA(
             "DrawStateA: the program's drawing isn't dithered into the monochrome picture"
         );
     }
-    let (w, h) = match object {
-        Object::Icon(_) => (
-            if w > 0 { w } else { ICON_SIDE },
-            if h > 0 { h } else { ICON_SIDE },
-        ),
-        _ => (w, h),
-    };
-    if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    if w > MAX_SIDE || h > MAX_SIDE {
+        crate::faked::faked!(
+            kind: "refuses",
+            "user32",
+            "DrawStateA: a disabled, mono or union picture over 4096 pixels a side isn't drawn"
+        );
         return 0;
     }
     let font = gdi32::lock().dcs.get(hdc).map(|dc| dc.font);
@@ -214,10 +220,16 @@ pub fn DrawStateA(
             gdi32::BitBlt(ctx, mono, 0, 0, w, h, source, 0, 0, SRCCOPY)
         })),
     };
-    let ink = ink_runs(ctx, mono, w, h);
+    let mut ink = ink_runs(ctx, mono, w, h);
     gdi32::SelectObject(ctx, mono, old);
     gdi32::DeleteObject(ctx, bits);
     gdi32::DeleteDC(ctx, mono);
+    // Nothing is painted when the drawing failed.
+    if result == 0 {
+        return 0;
+    }
+    // A text gives TRUE here, not its height.
+    let result = 1;
 
     let Some(at) = gdi32::lock()
         .dcs
@@ -226,6 +238,9 @@ pub fn DrawStateA(
     else {
         return result;
     };
+    if uFlags & DSS_UNION != 0 {
+        ink = dithered(&ink, (at.x, at.y));
+    }
     if uFlags & DSS_DISABLED != 0 {
         // The highlight one pixel right and down, the shadow over it.
         for (color, shift) in [(COLOR_BTNHIGHLIGHT, 1), (COLOR_BTNSHADOW, 0)] {
@@ -240,21 +255,8 @@ pub fn DrawStateA(
         paint(ctx, hdc, &ink, (at.x, at.y), |_, _| hbrFore);
     } else {
         let black = gdi32::CreateSolidBrush(ctx, COLORREF::from_rgb(0, 0, 0));
-        let white = gdi32::CreateSolidBrush(ctx, COLORREF::from_rgb(255, 255, 255));
-        if uFlags & DSS_UNION != 0 && uFlags & DSS_MONO == 0 {
-            // Every other pixel of the ink is black, the rest white.
-            paint(ctx, hdc, &ink, (at.x, at.y), |px, py| {
-                if px.wrapping_add(py) & 1 != 0 {
-                    black
-                } else {
-                    white
-                }
-            });
-        } else {
-            paint(ctx, hdc, &ink, (at.x, at.y), |_, _| black);
-        }
+        paint(ctx, hdc, &ink, (at.x, at.y), |_, _| black);
         gdi32::DeleteObject(ctx, black);
-        gdi32::DeleteObject(ctx, white);
     }
     result
 }
@@ -377,6 +379,25 @@ fn ink_runs(ctx: &mut Context, mono: HDC, w: i32, h: i32) -> Vec<(i32, i32, i32)
         }
     }
     runs
+}
+
+/// DSS_UNION's dither: of the ink drawn at `origin`, the pixels whose device x + y is odd; the
+/// others keep the background.
+fn dithered(runs: &[(i32, i32, i32)], origin: (i32, i32)) -> Vec<(i32, i32, i32)> {
+    let odd = |x: i32, y: i32| {
+        x.wrapping_add(origin.0)
+            .wrapping_add(y)
+            .wrapping_add(origin.1)
+            & 1
+            != 0
+    };
+    runs.iter()
+        .flat_map(|&(y, from, to)| {
+            (from..to)
+                .filter(move |&x| odd(x, y))
+                .map(move |x| (y, x, x.saturating_add(1)))
+        })
+        .collect()
 }
 
 /// Paints the runs at device `origin`, each pixel with the brush `brush` picks for its place.

@@ -107,10 +107,7 @@ fn update_layered_window_as_recorded() {
             check(ctx, "flags 8", (w, screen, SZ, dc, P0, BF, 8));
             check(ctx, "flags 0x10", (w, screen, SZ, dc, P0, BF, 0x10));
             check(ctx, "no source dc", (w, screen, 0, no, 0, BF, 2));
-            // The documentation: "If hdcSrc is NULL, psize must be NULL" (the recording succeeds).
-            SetLastError(ctx, 0xdead_beef);
-            let got = UpdateLayeredWindow(ctx, w, screen, PT, SZ, no, 0, 0, BF, 2);
-            assert_eq!((got, GetLastError(ctx)), (false, 87));
+            check(ctx, "size without source", (w, screen, SZ, no, 0, BF, 2));
             check(ctx, "source without size", (w, screen, 0, dc, P0, BF, 2));
             check(ctx, "no source point", (w, screen, SZ, dc, 0, BF, 2));
             check(ctx, "no blend", (w, screen, SZ, dc, P0, 0, 2));

@@ -276,10 +276,10 @@ fn draw_state_text_as_recorded() {
                 assert_eq!(answer(got), row(DOOM, label), "{label}");
                 assert_eq!(marks(&c.picture(ctx)).is_empty(), got.0 == 0, "{label}");
             }
-            // The other looks draw something too.
+            // The other looks give TRUE, not the height, and draw something too.
             for flags in [DSS_DISABLED, DSS_MONO, DSS_UNION] {
                 let got = draw(ctx, &c, none, 0, TEXT, 0, (0, 0), DST_TEXT | flags);
-                assert_ne!(got.0, 0, "{flags:x}");
+                assert_eq!(got, (1, 0xdead_beef), "{flags:x}");
                 assert!(!marks(&c.picture(ctx)).is_empty(), "{flags:x}");
             }
         },
