@@ -245,10 +245,42 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     S_OK
 }
 
+/// Whether a 64-bit program's VARIANT at `at`, or the one it refers to, holds a by-reference
+/// pointer above 4 GB: none of ours, and not to be read by its low half.
+fn refers_above_4g(ctx: &Context, mut at: u32) -> bool {
+    const BY_REF: u16 = 0x4000;
+    const BY_REF_VARIANT: u16 = BY_REF | 12;
+    if !ctx.cpu.long_mode() {
+        return false;
+    }
+    // VT_VARIANT | VT_BYREF leads to one more VARIANT.
+    for _ in 0..2 {
+        let Some(raw) = rd_var(ctx, at) else {
+            return false;
+        };
+        let vt = var_u16(&raw, 0);
+        if vt & BY_REF == 0 {
+            return false;
+        }
+        let Ok(next) = u32::try_from(var_u64(&raw, 8)) else {
+            return true;
+        };
+        if vt != BY_REF_VARIANT {
+            return false;
+        }
+        at = next;
+    }
+    false
+}
+
 /// VariantCopyInd by ordinal (11).
 // Wine: dlls/oleaut32/oleaut32.spec 11 VariantCopyInd
 #[win32_derive::dllexport]
 pub fn ordinal11(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
+    if refers_above_4g(ctx, pvargSrc) {
+        crate::guest::bad_pointer("VariantCopyInd", pvargSrc);
+        return E_INVALIDARG;
+    }
     VariantCopyInd(ctx, pvargDest, pvargSrc)
 }
 

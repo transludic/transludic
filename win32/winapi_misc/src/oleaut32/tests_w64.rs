@@ -225,3 +225,38 @@ fn bstr_and_vector_64() {
         assert_eq!(ctx.memory.read::<u32>((back as u32).wrapping_sub(4)), 4);
     });
 }
+
+/// Rows "VariantCopyInd by value" (all 24 bytes) and "by reference" (vt and value). A pointer
+/// above 4 GB isn't read by its low half.
+// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); above 4 GB: robustness
+#[cfg(feature = "x64")]
+#[test]
+fn variant_copy_ind_64() {
+    use crate::test_util::call_win64;
+    in_own_process(concat!(module_path!(), "::variant_copy_ind_64"), || {
+        const REFERRED: u32 = 0x9800;
+        const BY_REF_I4: u64 = 0x4000 | VT_I4 as u64;
+        let mut ctx = setup();
+        let value: [u64; 3] = [VT_I4.into(), 0x5a5a_5a5a_0000_04d2, 0x5a5a_5a5a_5a5a_5a5a];
+        ctx.memory.write::<[u64; 3]>(VAL, value);
+        ctx.memory.write::<[u64; 3]>(DEST, [0; 3]);
+        let args = [DEST.into(), VAL.into()];
+        let copy = super::variant_ops::ordinal11_win64;
+        assert_eq!(call_win64(&mut ctx, copy, &args) as u32, 0);
+        assert_eq!(ctx.memory.read::<[u64; 3]>(DEST), value);
+
+        ctx.memory.write::<u32>(REFERRED, 0x4d2);
+        ctx.memory
+            .write::<[u64; 3]>(VAL, [BY_REF_I4, REFERRED.into(), 0]);
+        ctx.memory.write::<[u64; 3]>(DEST, [0; 3]);
+        assert_eq!(call_win64(&mut ctx, copy, &args) as u32, 0);
+        assert_eq!(ctx.memory.read::<u16>(DEST), VT_I4);
+        assert_eq!(ctx.memory.read::<u32>(DEST + 8), 0x4d2);
+
+        let above = 0x1_0000_0000 | u64::from(REFERRED);
+        ctx.memory.write::<[u64; 3]>(VAL, [BY_REF_I4, above, 0]);
+        ctx.memory.write::<[u64; 3]>(DEST, [0; 3]);
+        assert_ne!(call_win64(&mut ctx, copy, &args) as u32, 0);
+        assert_eq!(ctx.memory.read::<u32>(DEST + 8), 0);
+    });
+}
