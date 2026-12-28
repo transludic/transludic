@@ -110,3 +110,28 @@ fn x11r_covers_on_its_way_back() {
         assert!(flag(Flags::FULLSCREEN));
     });
 }
+
+/// Another thread maximizes the window, and gives it the size it takes that to have until SDL's
+/// thread has seen to it: that size isn't one that takes the state away.
+#[test]
+#[ignore = "needs an X server"]
+fn x11r_maximized_from_another_thread() {
+    in_own_process(
+        "review::x11r_maximized_from_another_thread",
+        "x11",
+        |host| {
+            let (mut window, d) = window(host);
+            let vulkan = window.vulkan();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    vulkan.set_state(WindowState::Maximized);
+                    vulkan.maximized_as(d.width - 8, d.height - 32);
+                    window.resize(d.width - 8, d.height - 32);
+                });
+            });
+            heard(host, &window);
+            assert_eq!(vulkan.state(), Some(WindowState::Maximized));
+            assert_eq!(vulkan.client_size(), Some((d.width, d.height - BAR)));
+        },
+    );
+}

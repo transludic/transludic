@@ -290,6 +290,14 @@ fn state_to_host(ctx: &mut Context, hwnd: HWND) -> Option<(u32, u32)> {
             host::WindowState::Normal
         };
         // (Without user32's lock: SDL may see to its events meanwhile.)
+        if state == host::WindowState::Maximized
+            && let Some((caption, sizing_border)) =
+                super::wnd::with_window(hwnd, |w| frame_of(w.style))
+        {
+            // One whose style just got a caption can be maximized, and one that lost it covers the
+            // display: the frame is told of before the size, which comes after this.
+            host.set_frame(caption, sizing_border);
+        }
         host.set_state(state);
         // (Another thread's window is sized when SDL tells of it.)
         if state != host::WindowState::Maximized
@@ -394,6 +402,14 @@ fn host_size_of_single_window(ctx: &mut Context, hwnd: HWND, what: u32) {
     super::wnd::send_to_window(ctx, hwnd.to_raw(), WM_SIZE, state, lparam);
 }
 
+/// Whether a window of this style has a caption, and a frame the user can size it by.
+#[cfg(not(target_family = "wasm"))]
+fn frame_of(style: u32) -> (bool, bool) {
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_CAPTION: u32 = 0x00c0_0000;
+    (style & WS_CAPTION == WS_CAPTION, style & WS_THICKFRAME != 0)
+}
+
 /// The host's window can be sized by the user if the program's has WS_THICKFRAME, and has a frame
 /// if it has a caption (Microsoft, "Window Styles"); without one it covers the display if it has the
 /// screen's size.
@@ -402,10 +418,8 @@ pub(super) fn frame_in(window: &mut super::Window, windows: &super::Windows) {
     if uses_vulkan()
         && let Some(w) = windows.windows.get(&window.hwnd.to_raw())
     {
-        const WS_THICKFRAME: u32 = 0x0004_0000;
-        const WS_CAPTION: u32 = 0x00c0_0000;
-        let caption = w.style & WS_CAPTION == WS_CAPTION;
-        window.host.set_frame(caption, w.style & WS_THICKFRAME != 0);
+        let (caption, sizing_border) = frame_of(w.style);
+        window.host.set_frame(caption, sizing_border);
     }
     #[cfg(target_family = "wasm")]
     let _ = (window, windows);

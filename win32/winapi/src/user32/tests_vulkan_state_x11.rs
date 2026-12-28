@@ -48,6 +48,8 @@ fn wm(slow: u32) -> Wm {
     assert!(cc.unwrap().success());
     let mut child = std::process::Command::new(&exe)
         .stdout(std::process::Stdio::piped())
+        // (Else it would keep the test's output open when that is aborted.)
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let mut ready = String::new();
@@ -456,3 +458,6 @@ fn smaller_with_a_paint_waiting() {
         pump(ctx);
     });
 }
+
+#[path = "tests_vulkan_state_x11_r2.rs"]
+mod r2;

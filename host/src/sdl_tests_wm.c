@@ -49,6 +49,12 @@ static void normal(void) {
     XSetInputFocus(d, win, RevertToPointerRoot, CurrentTime);
 }
 
+/* WM_SLOW: i300, it takes that many milliseconds to minimize a window; s300, to size one; x300, to maximize one. */
+static void slow(char what) {
+    const char *v = getenv("WM_SLOW");
+    if (v && *v == what) usleep(atoi(v + 1) * 1000);
+}
+
 static void message(XClientMessageEvent *m) {
     if (m->window != win) return;
     if (m->message_type == atom("_NET_WM_STATE")) {
@@ -58,11 +64,15 @@ static void message(XClientMessageEvent *m) {
 #ifdef SLOW_MS
             if (s == &covers) usleep(SLOW_MS * 1000);
 #endif
+            const char *no = getenv("WM_REFUSES");
+            if (no && (*no == 'm' ? s == &maximized : *no == 'c' && s == &covers)) s = 0;
+            if (s == &maximized) slow('x');
             if (s) *s = m->data.l[0] == 2 ? !*s : m->data.l[0];
         }
         place();
         say();
     } else if (m->message_type == atom("WM_CHANGE_STATE") && m->data.l[0] == IconicState) {
+        slow('i');
         iconic = 1;
         XUnmapWindow(d, win);
         say();
@@ -117,6 +127,7 @@ int main(int count, char **args) {
             }
             /* One that is maximized or covers the screen keeps its place. */
             if (maximized || covers) continue;
+            slow('s');
             if (c->value_mask & CWX) own.x = c->x;
             if (c->value_mask & CWY) own.y = c->y;
             if (c->value_mask & CWWidth) own.width = c->width;

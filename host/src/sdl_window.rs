@@ -247,15 +247,20 @@ struct View {
     caption: bool,
     /// The native window is to cover the display (SDL's "fullscreen", without a display mode).
     covers: bool,
+    /// It does so because the program's window did, not because the user made it.
+    ours: bool,
     /// It hasn't got `size` yet.
     sizing: bool,
+    /// The size `client_size` told of last, in SDL's units: SDL may know a newer one, which the user
+    /// gave it since. None: the program has changed the window's state after that.
+    told: Option<(i32, i32)>,
     /// The state the program gave it, not carried out yet.
     state: Option<WindowState>,
     /// The size the program's window has maximized, if that wasn't the host's to say: `resize` with
     /// it is no size that the program asks for.
     maximized_as: Option<(u32, u32)>,
     /// The state the user gave it last and `heard` told of, or that came of the program's changes.
-    settled: Option<WindowState>,
+    settled: WindowState,
     /// `arrange` is running; it was called again meanwhile.
     arranging: bool,
     again: bool,
@@ -342,7 +347,6 @@ impl Shared {
     fn arrange(&self) {
         {
             let mut v = lock(&self.view);
-            // (Posted, and destroyed since.)
             if v.window.is_null() {
                 return;
             }
@@ -386,7 +390,7 @@ impl Shared {
                 v.covers,
                 v.state
             );
-            v.covers = v.covering();
+            v.covers = v.covering() && v.ours;
             v.state = None;
             v.sizing = false;
             v.unfinished = false;
@@ -394,7 +398,10 @@ impl Shared {
         // What came of it isn't the user's doing. (But what the user did just before is yet to be
         // told: `settled` stays what the program knows.)
         let now = v.state_now();
-        if now != before && before == v.settled {
+        if let Some(now) = now
+            && before != Some(now)
+            && before == Some(v.settled)
+        {
             v.settled = now;
         }
     }
@@ -479,28 +486,37 @@ impl Shared {
     /// The frame, and the size the program asked for last: no frame, and the display's size, for a
     /// window that covers the display.
     fn dress(&self) -> Result<(), NotYet> {
-        let (window, caption, resizable, covered, covers) = {
+        let (window, caption, resizable, covers, change) = {
             let mut v = lock(&self.view);
             let covered = v.covering();
+            v.ours &= covered;
             v.covers = !v.caption
                 && match v.size {
                     Some(asked) => display().is_some_and(|d| asked.client == (d.width, d.height)),
                     // (The window manager gave it the size it has.)
                     None => covered,
                 };
+            // The user's own fullscreen stays, unless the program asks for what can't be with it.
+            let maximize = v.state == Some(WindowState::Maximized) && v.caption && v.resizable;
+            let undo = covered && !v.covers && (v.ours || v.sizing || maximize);
             if v.covers {
                 v.sizing = false;
-            } else if covered {
+                v.ours |= covered && v.size.is_some();
+            } else if v.ours {
                 v.sizing = v.size.is_some();
             }
-            (v.window, v.caption, v.resizable, covered, v.covers)
+            let change = undo || v.covers && !covered;
+            if change {
+                v.told = None;
+            }
+            (v.window, v.caption, v.resizable, v.covers, change)
         };
         unsafe {
             self.said(
                 sdl::video::SDL_SetWindowResizable(window, resizable),
                 "be made one that the user can size, or can't",
             );
-            if covers && !covered {
+            if covers && change {
                 // The program's screen is the first display.
                 let first = sdl::video::SDL_GetPrimaryDisplay();
                 if sdl::video::SDL_GetDisplayForWindow(window) != first {
@@ -508,7 +524,7 @@ impl Shared {
                     sdl::video::SDL_SetWindowPosition(window, there, there);
                 }
             }
-            if covers != covered {
+            if change {
                 self.said(
                     sdl::video::SDL_SetWindowFullscreen(window, covers),
                     if covers {
@@ -517,6 +533,8 @@ impl Shared {
                         "stop covering the display"
                     },
                 );
+                // (Before the wait: it may take longer than that.)
+                lock(&self.view).ours |= covers;
                 self.until(|v| v.covering() == covers)?;
             }
             if covers {
@@ -529,10 +547,13 @@ impl Shared {
         }
         let (size, maximized) = {
             let v = lock(&self.view);
+            let maximized = v.flag(sdl::video::SDL_WindowFlags::MAXIMIZED);
             let size = v.size.map(|a| a.sdl).filter(|_| v.sizing);
+            // (One that isn't maximized gets it even if SDL has it already: another size may still
+            // be on its way.)
             (
-                size.filter(|&s| v.sdl_size() != Some(s)),
-                v.flag(sdl::video::SDL_WindowFlags::MAXIMIZED),
+                size.filter(|&s| !maximized || v.sdl_size() != Some(s)),
+                maximized,
             )
         };
         if let Some((w, h)) = size {
@@ -755,12 +776,16 @@ impl View {
         known.then_some((w, h))
     }
 
+    /// A size the program asked for is still to be given to the window.
+    fn coming(&self) -> bool {
+        self.sizing || self.waits.is_some()
+    }
+
     /// The client size in the program's units: the one it asked for, if the window has that.
     /// (Or if it is about to have it.)
     fn client(&self) -> Option<(u32, u32)> {
         let now = self.sdl_size()?;
-        let coming = self.sizing || self.waits.is_some();
-        if let Some(asked) = self.size.filter(|a| coming || a.sdl == now) {
+        if let Some(asked) = self.size.filter(|a| self.coming() || a.sdl == now) {
             return Some(asked.client);
         }
         let units = f32::from_bits(UNITS.load(Relaxed));
@@ -941,10 +966,12 @@ impl Window {
                 resizable: false,
                 caption: true,
                 covers: false,
+                ours: false,
                 sizing: false,
+                told: None,
                 state: None,
                 maximized_as: None,
-                settled: None,
+                settled: WindowState::Normal,
                 arranging: false,
                 again: false,
                 unfinished: false,
@@ -993,9 +1020,11 @@ impl Window {
             client: (width, height),
             sdl: (sdl_size(width), sdl_size(height)),
         };
-        // The user may have given it this size, and still be at it. (Unless SDL has it from the
-        // time before a size that the program asked for and that is still on its way.)
-        let there = v.sdl_size() == Some(asked.sdl) && v.size.is_none_or(|s| s.sdl == asked.sdl);
+        // The user may have given it this size, and still be at it: SDL may know the next one.
+        // (Unless it had this one before a size that the program asked for and that is still on
+        // its way.)
+        let known = v.told.or_else(|| v.sdl_size());
+        let there = known == Some(asked.sdl) && v.size.is_none_or(|s| s.sdl == asked.sdl);
         if v.maximized_as.take() == Some(asked.client) && v.caption {
             // (Its own is the window manager's to say.)
             return;
@@ -1017,14 +1046,7 @@ impl Window {
     /// The program's window has a caption, and a frame the user can size it by. No window can be
     /// sized until this says so. For a program that uses Vulkan.
     pub fn set_frame(&mut self, caption: bool, resizable: bool) {
-        let mut v = lock(&self.0.view);
-        v.caption = caption;
-        v.resizable = resizable;
-        if v.window.is_null() {
-            return;
-        }
-        drop(v);
-        self.0.arrange_soon();
+        self.vulkan().set_frame(caption, resizable);
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
@@ -1123,6 +1145,9 @@ impl VulkanWindow {
         self.0.finish();
         let mut v = lock(&self.0.view);
         let size = v.client();
+        if !v.coming() {
+            v.told = v.sdl_size();
+        }
         if v.size.map(|s| s.client) != size {
             // The user gave it another.
             v.size = None;
@@ -1132,13 +1157,30 @@ impl VulkanWindow {
         size
     }
 
+    /// `Window::set_frame`, without `user32`'s lock.
+    pub fn set_frame(&self, caption: bool, resizable: bool) {
+        let mut v = lock(&self.0.view);
+        // (Told with every size, too: then there is nothing to do, and the user's newest size isn't
+        // to be asked for in between.)
+        if (v.caption, v.resizable) == (caption, resizable) {
+            return;
+        }
+        (v.caption, v.resizable) = (caption, resizable);
+        if v.window.is_null() {
+            return;
+        }
+        drop(v);
+        self.0.arrange_soon();
+    }
+
     /// The program gives its window this state. Without `user32`'s lock, as `client_size`.
     pub fn set_state(&self, state: WindowState) {
         let mut v = lock(&self.0.view);
         v.state = Some(state);
         v.maximized_as = None;
+        v.told = None;
         if v.state_now().is_none() {
-            v.settled = Some(state);
+            v.settled = state;
         }
         if v.window.is_null() {
             return;
@@ -1164,10 +1206,10 @@ impl VulkanWindow {
         if v.waits.is_some() || v.state_now().is_some_and(|now| now != state) {
             return StateChange::Past;
         }
-        if v.settled == Some(state) {
+        if v.settled == state {
             return StateChange::Programs;
         }
-        v.settled = Some(state);
+        v.settled = state;
         v.state = None;
         StateChange::Users
     }
@@ -1251,7 +1293,9 @@ impl MainThread {
                 client: (width, height),
                 sdl: (width as i32, height as i32),
             });
-            v.settled = v.state_now();
+            if let Some(now) = v.state_now() {
+                v.settled = now;
+            }
             v.make_native();
             drop(v);
             let density = sdl::video::SDL_GetWindowPixelDensity(window);
