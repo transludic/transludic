@@ -16,6 +16,8 @@ mod tests_app_calls;
 #[cfg(test)]
 mod tests_com_misc;
 #[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
 mod tests_malloc;
 #[cfg(test)]
 mod tests_mmdevapi;

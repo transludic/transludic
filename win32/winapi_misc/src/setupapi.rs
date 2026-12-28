@@ -264,3 +264,6 @@ mod tests;
 #[cfg(test)]
 #[path = "setupapi/tests_device_queries.rs"]
 mod tests_device_queries;
+#[cfg(test)]
+#[path = "setupapi/tests_doom_rev1.rs"]
+mod tests_doom_rev1;

@@ -38,6 +38,8 @@ pub use shape_regions::*;
 #[cfg(test)]
 pub(crate) mod tests_canvas3625;
 #[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
 mod tests_shape_regions;
 
 pub type HGDIOBJ = HANDLE;

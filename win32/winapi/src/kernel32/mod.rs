@@ -79,6 +79,8 @@ mod sysmsg;
 mod sysmsg_data;
 mod system;
 #[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
 mod tests_query_imports;
 mod thread;
 mod time;

@@ -1690,3 +1690,6 @@ mod folder_tests {
 #[cfg(test)]
 #[path = "shell32/tests_appbar.rs"]
 mod tests_appbar;
+#[cfg(test)]
+#[path = "shell32/tests_doom_rev1.rs"]
+mod tests_doom_rev1;
