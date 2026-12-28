@@ -286,7 +286,7 @@ pub fn CreateDIBSection(
 ) -> HBITMAP {
     // Wine: dlls/win32u/dib.c NtGdiCreateDIBSection: *bits is NULL until the section is made.
     if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, 0);
+        crate::guest::write_ptr(ctx, ppvBits.addr, 0);
     }
     // bitmapinfo_from_user_bitmapinfo (no compression), then the usage and planes checks.
     let Some(info) = dib_header(&ctx.memory, pbmi.addr) else {
@@ -362,7 +362,7 @@ pub fn CreateDIBSection(
     bitmap.dib = true;
     log::info!("CreateDIBSection: {bitmap:?}");
     if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, pixels);
+        crate::guest::write_ptr(ctx, ppvBits.addr, pixels.into());
     }
     gdi32::lock().new_bitmap_handle(bitmap).0
 }

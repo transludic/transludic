@@ -235,7 +235,10 @@ pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGD
 /// style NULL. A LOGBRUSH it can't read: NULL (Windows faults).
 #[win32_derive::dllexport(nolock)]
 pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
-    let Some(raw) = crate::guest::bytes(&ctx.memory, plbrush, LOGBRUSH_SIZE as usize) else {
+    // A 64-bit program's LOGBRUSH is 16 bytes: lbHatch, a ULONG_PTR, is 8 of them.
+    let wide = ctx.cpu.long_mode();
+    let size = if wide { 16 } else { LOGBRUSH_SIZE };
+    let Some(raw) = crate::guest::bytes(&ctx.memory, plbrush, size as usize) else {
         crate::guest::bad_pointer("CreateBrushIndirect", plbrush);
         return HGDIOBJ::null();
     };
@@ -245,6 +248,14 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
             .map_or(0, u32::from_le_bytes)
     };
     let (style, color, hatch) = (word(0), COLORREF(word(4)), word(8));
+    // Where lbHatch is a handle or an address, one above 4 GB is none of ours.
+    let pointer = matches!(
+        style,
+        BS_PATTERN | BS_PATTERN8X8 | BS_DIBPATTERN | BS_DIBPATTERNPT
+    );
+    if wide && pointer && word(12) != 0 {
+        return HGDIOBJ::null();
+    }
     match style {
         BS_NULL => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::NULL_BRUSH)),
         BS_SOLID => gdi32::CreateSolidBrush(ctx, color),
