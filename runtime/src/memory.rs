@@ -1340,7 +1340,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(
+    test,
+    not(feature = "null_page_check"),
+    target_arch = "x86_64",
+    target_os = "linux"
+))]
 mod zero_base_tests {
     use super::{Memory, NATIVE_GUARD, ZERO_BASE_MIN, linux_zero_base};
 
