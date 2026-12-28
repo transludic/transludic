@@ -29,10 +29,32 @@ const RID_INPUT: u32 = 0x1000_0003;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-/// sizeof(RAWINPUTDEVICE) (USHORT, USHORT, DWORD, HWND) and sizeof(RAWINPUTHEADER), 32-bit
-/// (Wine: include/winuser.h; its input.c passes sizeof(rid) and expects TRUE).
-const DEVICE_SIZE: u32 = 12;
-const HEADER_SIZE: u32 = 16;
+const ERROR_NOACCESS: u32 = 998;
+/// sizeof(RAWINPUTDEVICE) (USHORT, USHORT, DWORD, HWND): 12, or 16 in a 64-bit program
+/// (recorded: testdata/user32_64_input*.wine.txt).
+fn device_size(long_mode: bool) -> u32 {
+    if long_mode { 16 } else { 12 }
+}
+
+/// sizeof(RAWINPUTHEADER) (two DWORDs, HANDLE, WPARAM): 16, or 24 in a 64-bit program.
+fn header_size(long_mode: bool) -> u32 {
+    if long_mode { 24 } else { 16 }
+}
+
+/// A RAWINPUTHEADER in the program's layout.
+fn header_bytes(long_mode: bool, kind: u32, size: u32, device: u32, wparam: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    if long_mode {
+        out.extend_from_slice(&crate::guest::handle64(device).to_le_bytes());
+        out.extend_from_slice(&u64::from(wparam).to_le_bytes());
+    } else {
+        out.extend_from_slice(&device.to_le_bytes());
+        out.extend_from_slice(&wparam.to_le_bytes());
+    }
+    out
+}
 const PAGE_GENERIC: u16 = 1;
 const USAGE_MOUSE: u16 = 2;
 const USAGE_KEYBOARD: u16 = 6;
@@ -121,18 +143,20 @@ pub fn RegisterRawInputDevices(
     uiNumDevices: u32,
     cbSize: u32,
 ) -> bool {
-    if cbSize != DEVICE_SIZE {
+    let size = device_size(ctx.cpu.long_mode());
+    if cbSize != size {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     let mut devices = Vec::new();
     for i in 0..uiNumDevices {
-        let at = pRawInputDevices.wrapping_add(i.wrapping_mul(DEVICE_SIZE));
+        let at = pRawInputDevices.wrapping_add(i.wrapping_mul(size));
         let usage = ctx.memory.read::<u32>(at);
         let dev = Registered {
             page: usage as u16,
             usage: (usage >> 16) as u16,
             flags: ctx.memory.read::<u32>(at.wrapping_add(4)),
+            // (hwndTarget is at 8 in both layouts; a window handle is its low 32 bits.)
             target: ctx.memory.read::<u32>(at.wrapping_add(8)),
         };
         if (dev.flags & RIDEV_INPUTSINK != 0 && dev.target == 0)
@@ -184,8 +208,9 @@ pub fn GetRegisteredRawInputDevices(
     } else {
         Some(ctx.memory.read::<u32>(puiNumDevices))
     };
+    // (The 32-bit layout only; a 64-bit program's size of 16 is refused.)
     let Some(capacity) =
-        asked.filter(|&n| cbSize == DEVICE_SIZE && !(pRawInputDevices != 0 && n == 0))
+        asked.filter(|&n| cbSize == device_size(false) && !(pRawInputDevices != 0 && n == 0))
     else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
@@ -201,7 +226,7 @@ pub fn GetRegisteredRawInputDevices(
         return u32::MAX;
     }
     for (i, d) in list.iter().enumerate() {
-        let at = pRawInputDevices.wrapping_add((i as u32).wrapping_mul(DEVICE_SIZE));
+        let at = pRawInputDevices.wrapping_add((i as u32).wrapping_mul(device_size(false)));
         ctx.memory
             .write::<u32>(at, u32::from(d.page) | u32::from(d.usage) << 16);
         ctx.memory.write::<u32>(at.wrapping_add(4), d.flags);
@@ -230,7 +255,9 @@ pub fn GetRawInputData(
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return u32::MAX;
     };
-    if cbSizeHeader != HEADER_SIZE || (uiCommand != RID_HEADER && uiCommand != RID_INPUT) {
+    let long_mode = ctx.cpu.long_mode();
+    let head = header_size(long_mode);
+    if cbSizeHeader != head || (uiCommand != RID_HEADER && uiCommand != RID_INPUT) {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     }
@@ -240,47 +267,52 @@ pub fn GetRawInputData(
         0
     };
     if pData == 0 {
-        ctx.memory
-            .write::<u32>(pcbSize, HEADER_SIZE.wrapping_add(size));
+        ctx.memory.write::<u32>(pcbSize, head.wrapping_add(size));
         return 0;
     }
-    if ctx.memory.read::<u32>(pcbSize) < HEADER_SIZE.wrapping_add(size) {
+    if ctx.memory.read::<u32>(pcbSize) < head.wrapping_add(size) {
         crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return u32::MAX;
     }
-    let header = [
+    let header = header_bytes(
+        long_mode,
         event.kind,
-        HEADER_SIZE.wrapping_add(event.data.len() as u32),
+        head.wrapping_add(event.data.len() as u32),
         event.device,
         event.wparam,
-    ];
-    ctx.memory.write::<[u32; 4]>(pData, header);
-    if uiCommand == RID_HEADER {
-        return HEADER_SIZE;
+    );
+    let body: &[u8] = if uiCommand == RID_INPUT {
+        &event.data
+    } else {
+        &[]
+    };
+    for (i, b) in header.iter().chain(body).enumerate() {
+        ctx.memory.write::<u8>(pData.wrapping_add(i as u32), *b);
     }
-    for (i, b) in event.data.iter().enumerate() {
-        ctx.memory
-            .write::<u8>(pData.wrapping_add(HEADER_SIZE.wrapping_add(i as u32)), *b);
-    }
-    HEADER_SIZE.wrapping_add(size)
+    head.wrapping_add(size)
 }
 
-/// sizeof(RAWINPUT) on i386: the header, then the largest of RAWMOUSE (24 bytes), RAWKEYBOARD
-/// and RAWHID.
-const RAWINPUT_SIZE: u32 = HEADER_SIZE + 24;
+/// sizeof(RAWINPUT): the header, then the largest of RAWMOUSE (24 bytes), RAWKEYBOARD and
+/// RAWHID.
+fn rawinput_size(long_mode: bool) -> u32 {
+    header_size(long_mode).wrapping_add(24)
+}
 
 // Wine: dlls/win32u/rawinput.c NtUserGetRawInputBuffer and server/queue.c get_rawinput_buffer: a
 // header size other than sizeof(RAWINPUTHEADER) or a NULL size is ERROR_INVALID_PARAMETER (-1).
 // No buffer: *pcbSize is the first queued WM_INPUT's RAWINPUT size (0 for none), result 0.
 // Otherwise the queued WM_INPUTs, oldest first, are removed into the buffer (each RAWINPUT
-// DWORD-aligned on i386) while they fit in *pcbSize rounded down to 4; the result is how many.
+// DWORD-aligned on i386, 8-byte aligned in a 64-bit program) while they fit in *pcbSize rounded down to 4; the result is how many.
 // One that doesn't fit stays; if it alone is as big as *pcbSize, the result is -1
 // (ERROR_INSUFFICIENT_BUFFER) with *pcbSize its size. With none left, a buffer no bigger than
 // sizeof(RAWINPUT) is ERROR_INSUFFICIENT_BUFFER too, and an empty queue sets *pcbSize to 0.
 // Taking any sets GetMessageTime to the last one's time.
 #[win32_derive::dllexport(nolock)]
 pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHeader: u32) -> u32 {
-    if cbSizeHeader != HEADER_SIZE || pcbSize == 0 {
+    let long_mode = ctx.cpu.long_mode();
+    let head = header_size(long_mode);
+    let align: u32 = if long_mode { 7 } else { 3 };
+    if cbSizeHeader != head || pcbSize == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     }
@@ -295,7 +327,7 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
     if pData == 0 {
         let next = super::message::first_raw_input(ctx.thread_id)
             .and_then(size_of)
-            .map_or(0, |e| HEADER_SIZE.wrapping_add(e.data.len() as u32));
+            .map_or(0, |e| head.wrapping_add(e.data.len() as u32));
         ctx.memory.write::<u32>(pcbSize, next);
         return 0;
     }
@@ -312,24 +344,20 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
             wparam: 0,
             data: Vec::new(),
         });
-        let size = HEADER_SIZE.saturating_add(event.data.len() as u32);
+        let size = head.saturating_add(event.data.len() as u32);
         if total.saturating_add(size) > buffer_size {
             next = size;
             return false;
         }
         let at = pData.wrapping_add(total);
-        let hdr = [event.kind, size, event.device, event.wparam];
-        let mut hdr_bytes = [0u8; 16];
-        for (i, w) in hdr.iter().enumerate() {
-            hdr_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        if !crate::guest::write_bytes(memory, at, &hdr_bytes)
-            || !crate::guest::write_bytes(memory, at.wrapping_add(HEADER_SIZE), &event.data)
+        let header = header_bytes(long_mode, event.kind, size, event.device, event.wparam);
+        if !crate::guest::write_bytes(memory, at, &header)
+            || !crate::guest::write_bytes(memory, at.wrapping_add(head), &event.data)
         {
             crate::guest::bad_pointer("GetRawInputBuffer", at);
             return false;
         }
-        total = total.saturating_add(size.saturating_add(3) & !3);
+        total = total.saturating_add(size.saturating_add(align) & !align);
         true
     });
     if count != 0 {
@@ -338,7 +366,7 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
     let mut reply_size = max;
     if next == 0 {
         if count != 0 {
-            next = RAWINPUT_SIZE;
+            next = rawinput_size(long_mode);
         } else {
             reply_size = 0;
         }
@@ -349,6 +377,61 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
         return u32::MAX;
     }
     ctx.memory.write::<u32>(pcbSize, reply_size);
+    count
+}
+
+// Wine: dlls/user32/tests/input.c test_GetRawInputDeviceList (its checks), dlls/win32u/rawinput.c
+// NtUserGetRawInputDeviceList. The list is the host's mouse and keyboard.
+#[win32_derive::dllexport(nolock)]
+pub fn GetRawInputDeviceList(
+    ctx: &mut Context,
+    pRawInputDeviceList: u32,
+    puiNumDevices: u32,
+    cbSize: u32,
+) -> u32 {
+    // RAWINPUTDEVICELIST: HANDLE hDevice, DWORD dwType.
+    let long_mode = ctx.cpu.long_mode();
+    let (size, type_at) = if long_mode { (16, 8) } else { (8, 4) };
+    if cbSize != size {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
+    if puiNumDevices == 0 {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return u32::MAX;
+    }
+    let devices = [
+        (MOUSE_DEVICE, RIM_TYPEMOUSE),
+        (KEYBOARD_DEVICE, RIM_TYPEKEYBOARD),
+    ];
+    let count = devices.len() as u32;
+    if pRawInputDeviceList == 0 {
+        ctx.memory.write::<u32>(puiNumDevices, count);
+        return 0;
+    }
+    if ctx.memory.read::<u32>(puiNumDevices) < count {
+        ctx.memory.write::<u32>(puiNumDevices, count);
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return u32::MAX;
+    }
+    for (i, (device, kind)) in devices.iter().enumerate() {
+        let at = pRawInputDeviceList.wrapping_add((i as u32).wrapping_mul(size));
+        let handle = if long_mode {
+            crate::guest::handle64(*device).to_le_bytes().to_vec()
+        } else {
+            device.to_le_bytes().to_vec()
+        };
+        if !crate::guest::write_user(&mut ctx.memory, at, &handle)
+            || !crate::guest::write_user(
+                &mut ctx.memory,
+                at.wrapping_add(type_at),
+                &kind.to_le_bytes(),
+            )
+        {
+            crate::kernel32::set_last_error(ERROR_NOACCESS);
+            return u32::MAX;
+        }
+    }
     count
 }
 

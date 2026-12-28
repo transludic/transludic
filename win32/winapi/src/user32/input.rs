@@ -2012,15 +2012,21 @@ fn inject(inputs: Vec<Injected>) {
 }
 
 /// sizeof(INPUT) on i386: the type, then the largest of MOUSEINPUT (24 bytes), KEYBDINPUT and
-/// HARDWAREINPUT.
-const INPUT_SIZE: u32 = 28;
+/// HARDWAREINPUT. A 64-bit program's is 40: the union starts at 8 and dwExtraInfo is 8 bytes.
+fn input_size(long_mode: bool) -> u32 {
+    if long_mode { 40 } else { 28 }
+}
 
 // Wine: dlls/win32u/input.c NtUserSendInput: a size other than sizeof(INPUT) and a count of 0
 // are ERROR_INVALID_PARAMETER, a NULL array ERROR_NOACCESS (all returning 0); INPUT_HARDWARE
 // stops there with ERROR_CALL_NOT_IMPLEMENTED; the result is how many were sent.
 #[win32_derive::dllexport(nolock)]
 pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> u32 {
-    if cbSize as u32 != INPUT_SIZE || cInputs == 0 {
+    let long_mode = ctx.cpu.long_mode();
+    let size = input_size(long_mode);
+    // Where the union starts, and dwExtraInfo in MOUSEINPUT.
+    let (union_at, extra_at) = if long_mode { (8, 32) } else { (4, 24) };
+    if cbSize as u32 != size || cInputs == 0 {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
@@ -2033,19 +2039,27 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
     let mut out = Vec::new();
     let mut sent = 0;
     for i in 0..cInputs {
-        let at = pInputs.wrapping_add(i.wrapping_mul(INPUT_SIZE));
+        let at = pInputs.wrapping_add(i.wrapping_mul(size));
         let read = |off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
+        // A member of the union, by its offset from the union's start.
+        let member = |off: u32| read(union_at + off);
         match read(0) {
             0 => {
                 let inputs = mouse_input(
-                    read(4) as i32,
-                    read(8) as i32,
-                    read(12),
-                    read(16),
+                    member(0) as i32,
+                    member(4) as i32,
+                    member(8),
+                    member(12),
                     &mut held,
                 );
-                let (data, time, extra) = (read(12), read(20), read(24));
-                let raw = raw_mouse(&inputs, read(16), data, extra);
+                let (data, time) = (member(8), member(16));
+                let extra = if long_mode {
+                    ctx.memory.read::<u64>(at.wrapping_add(extra_at))
+                } else {
+                    u64::from(read(extra_at))
+                };
+                // (RAWMOUSE.ulExtraInformation is a ULONG.)
+                let raw = raw_mouse(&inputs, member(12), data, extra as u32);
                 if hooked {
                     // (Through the hooks one INPUT at a time, in order with what came before.)
                     inject(std::mem::take(&mut out));
@@ -2056,13 +2070,13 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
                 }
             }
             1 => {
-                let flags = read(8);
+                let flags = member(4);
                 if flags & KEYEVENTF_SCANCODE != 0 {
                     // A keypad scan code follows NumLock and shift as the INPUTs before it
                     // left them (Wine: server/queue.c takes each INPUT in order).
                     inject(std::mem::take(&mut out));
                 }
-                out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, flags))
+                out.extend(key_input(member(0) as u16, (member(0) >> 16) as u16, flags))
             }
             2 => {
                 inject(out);
@@ -2101,7 +2115,7 @@ pub fn mouse_event(
     let mut held = lock().input.mouse.held();
     let inputs = mouse_input(dx as i32, dy as i32, dwData, dwFlags, &mut held);
     let raw = raw_mouse(&inputs, dwFlags, dwData, dwExtraInfo);
-    inject_mouse(ctx, inputs, raw, dwData, 0, dwExtraInfo);
+    inject_mouse(ctx, inputs, raw, dwData, 0, u64::from(dwExtraInfo));
 }
 
 const WH_MOUSE_LL: i32 = 14;
@@ -2120,7 +2134,7 @@ fn inject_mouse(
     raw: Option<super::rawinput::RawEvent>,
     data: u32,
     time: u32,
-    extra: u32,
+    extra: u64,
 ) {
     // Wine: queue_mouse_message dispatches the raw input before the hooks see the messages:
     // their verdict, or a SetCursorPos inside one, doesn't change it.
@@ -2199,12 +2213,18 @@ fn inject_mouse(
             data << 16,
             LLMHF_INJECTED,
             time,
-            extra,
         ];
+        // dwExtraInfo is a ULONG_PTR: in a 64-bit program's struct at 24, after padding.
+        let wide_extra = [0, extra as u32, (extra >> 32) as u32];
+        let extra_words: &[u32] = if ctx.cpu.long_mode() {
+            &wide_extra
+        } else {
+            &wide_extra[1..2]
+        };
         // The MSLLHOOKSTRUCT below the stack, as cbt_create's CREATESTRUCT (wnd.rs).
         let saved_esp = ctx.cpu.regs.esp;
         let at = saved_esp.wrapping_sub(0x40) & !0xf;
-        for (i, v) in info.iter().enumerate() {
+        for (i, v) in info.iter().chain(extra_words).enumerate() {
             ctx.memory
                 .write::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)), *v);
         }

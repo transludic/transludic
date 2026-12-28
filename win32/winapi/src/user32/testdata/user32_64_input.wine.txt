@@ -1,0 +1,107 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7AA00000: builtin
+window made=1 foreground=1 focus=1
+sendinput
+  cbsize 0 r=0 err=57
+  cbsize 27 r=0 err=57
+  cbsize 28 r=1 err=1234
+  cbsize 32 r=0 err=57
+  cbsize 39 r=0 err=57
+  cbsize 40 r=0 err=57
+  cbsize 41 r=0 err=57
+  count0 r=0 err=57
+  type3 r=1 err=1234
+  hooks set=1
+three key releases in one call
+  hook.ll_keyboard w=00000000:00000101 vk=87 scan=0 flags=90 extra=00000000:00005a01
+  hook.ll_keyboard w=00000000:00000101 vk=86 scan=0 flags=90 extra=00000000:00005a02
+  hook.ll_keyboard w=00000000:00000101 vk=85 scan=0 flags=90 extra=00000000:00005a03
+  sent r=3 err=1234
+  hook.keyboard w=00000000:00000087 l=00000000:c0000001
+  got 101 same_hwnd=1 w=00000000:00000087 l=00000000:c0000001 extra=00000000:00005a01
+  hook.keyboard w=00000000:00000086 l=00000000:c0000001
+  got 101 same_hwnd=1 w=00000000:00000086 l=00000000:c0000001 extra=00000000:00005a02
+  hook.keyboard w=00000000:00000085 l=00000000:c0000001
+  got 101 same_hwnd=1 w=00000000:00000085 l=00000000:c0000001 extra=00000000:00005a03
+  collected 3 of 3
+relative moves
+  hook.ll_mouse w=00000000:00000200 data=00000000 flags=1 extra=00000000:00005a10
+  hook.mouse w=00000000:00000200 same_hwnd=1 hittest=1 data=00000000 extra=00000000:00005a10
+  got 200 same_hwnd=1 w=00000000:00000000 l=- extra=00000000:00005a10
+  collected 1 of 1
+  hook.ll_mouse w=00000000:00000200 data=00000000 flags=1 extra=00000000:00005a11
+  hook.mouse w=00000000:00000200 same_hwnd=1 hittest=1 data=00000000 extra=00000000:00005a11
+  got 200 same_hwnd=1 w=00000000:00000000 l=- extra=00000000:00005a11
+  collected 1 of 1
+wheel back
+  hook.ll_mouse w=00000000:0000020a data=ff880000 flags=1 extra=00000000:00005a12
+  sent r=1 err=1234
+  hook.mouse w=00000000:0000020a same_hwnd=1 hittest=1 data=ff880000 extra=00000000:00005a12
+  got 20a same_hwnd=1 w=00000000:ff880000 l=- extra=00000000:00005a12
+  collected 1 of 1
+extrainfo set prev_low=5a00
+extrainfo get 00000000:00005a20
+rawinput register
+  register cbsize 8 r=0 err=57
+  register cbsize 11 r=0 err=57
+  register cbsize 12 r=1 err=1234
+  register cbsize 13 r=0 err=57
+  register cbsize 16 r=0 err=57
+  register cbsize 17 r=0 err=57
+  register r=1 err=1234
+  registered r=1 n=1 err=1234 page=1 usage=6 flags=0 same_target=1
+rawinput data
+  wm_input came=1
+  wm_input w=00000000:00000000 l_nonzero=1 l_sign_extended=1
+  data header_size 0 r=-1 size=52428 err=57
+  data header_size 16 r=0 size=16 err=1234
+  data header_size 24 r=-1 size=52428 err=57
+  data query r=0 size=32 err=1234
+  data short r=-1 size=4 err=7a first=cc
+  data r=32 type=1 size=32 device_null=0 w=00000000:00000000
+  keyboard make=0 flags=1 vkey=87 message=101 extra=00005a30
+rawinput buffer
+  buffer query r=0 size=40 err=1234
+  buffer wrong_header r=-1 err=57
+  buffer r=2 err=1234
+  block type=1 size=40 vkey_at_header=0
+  block type=1 size=40 vkey_at_header=0
+rawinput remove with_target r=0 err=57
+rawinput remove r=1 err=1234
+devicelist wrong_size r=-1 err=57
+devicelist query r=0 err=1234 some=1
+trackmouseevent
+  query cbsize 0 r=0 err=57
+  query cbsize 15 r=0 err=57
+  query cbsize 17 r=0 err=57
+  query cbsize 20 r=0 err=57
+  query cbsize 16 r=1 err=1234
+  query cbsize 24 r=0 err=57
+  query cbsize 16 r=1 err=1234
+  query.idle r=1 err=1234 cbsize=16 flags=0 track=none hover=0
+  leave.inside r=1 err=57
+  query.tracking r=1 err=1234 cbsize=16 flags=2 track=window hover=190
+  cursor moves out
+  query.after_leave r=1 err=1234 cbsize=16 flags=2 track=window hover=190
+  leave with the cursor outside
+  leave.outside r=1 err=1234
+  msg 2a3 w=00000000:00000000 l=00000000:00000000
+  query.after_outside r=1 err=1234 cbsize=16 flags=2 track=window hover=190
+  leave.again r=1 err=1234
+  cancel r=1 err=1234
+  query.cancelled r=1 err=1234 cbsize=16 flags=0 track=none hover=0
+  nonclient_while_in_client r=1 err=57
+  query.nonclient r=1 err=1234 cbsize=16 flags=12 track=window hover=190
+  cancel r=1 err=1234
+  flags0 r=1 err=57
+  flags_unknown r=1 err=1234
+  leave.bad_window r=0 err=578
+  null r=-1073741819 err=1234
+getguithreadinfo
+  cbsize 0 r=0 err=57 flags_untouched=1
+  cbsize 44 r=0 err=57 flags_untouched=1
+  cbsize 56 r=0 err=57 flags_untouched=1
+  own r=1 err=1234 cbsize=30 flags=1 active=1 focus=1 capture=1 menu=0 movesize=0 caret=1 rc=5,6-7,16
+  foreground r=1 err=1234 cbsize=30 flags=1 active=1 focus=1 capture=1 menu=0 movesize=0 caret=1 rc=5,6-7,16
+  bad_thread r=1 err=1234 flags_untouched=0
+done

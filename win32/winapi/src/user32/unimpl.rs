@@ -222,12 +222,6 @@ pub fn GetRawInputDeviceInfoA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3:
     crate::unimplemented_call!("user32!GetRawInputDeviceInfoA", 0x0u32, a0, a1, a2, a3)
 }
 
-// Wine: dlls/win32u/rawinput.c NtUserGetRawInputDeviceList
-#[win32_derive::dllexport(nolock)]
-pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetRawInputDeviceList", 0xffffffffu32, a0, a1, a2)
-}
-
 static DEV_NOTIFY_HANDLES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 static NEXT_DEV_NOTIFY: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0x4d00_0001);
