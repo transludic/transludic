@@ -137,6 +137,10 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     if src_vt & VT_BYREF == 0 {
         return ordinal10(ctx, pvargDest, pvargSrc);
     }
+    if refers_above_4g(ctx, pvargSrc) {
+        crate::guest::bad_pointer("VariantCopyInd", pvargSrc);
+        return E_INVALIDARG;
+    }
 
     let base = src_vt & VT_TYPEMASK;
     let no_bad_flags = (src_vt & (VT_VECTOR | VT_RESERVED)) == 0;
@@ -194,11 +198,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         };
         let n = ordinal149(ctx, bstr);
         let copy = ordinal150(ctx, bstr, n);
-        crate::guest::write_user(
-            &mut ctx.memory,
-            pvargDest.wrapping_add(8),
-            &copy.to_le_bytes(),
-        );
+        crate::guest::write_ptr(ctx, pvargDest.wrapping_add(8), copy.into());
         crate::guest::write_user(&mut ctx.memory, pvargDest, &VT_BSTR.to_le_bytes());
         return if copy == 0 { E_OUTOFMEMORY } else { S_OK };
     }
@@ -218,11 +218,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         if unk != 0 {
             crate::ole32::guest_method(ctx, unk, 1, &[]);
         }
-        crate::guest::write_user(
-            &mut ctx.memory,
-            pvargDest.wrapping_add(8),
-            &unk.to_le_bytes(),
-        );
+        crate::guest::write_ptr(ctx, pvargDest.wrapping_add(8), unk.into());
         crate::guest::write_user(&mut ctx.memory, pvargDest, &base.to_le_bytes());
         return S_OK;
     }
@@ -251,6 +247,34 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     let out_vt = src_vt & !VT_BYREF;
     crate::guest::write_user(&mut ctx.memory, pvargDest, &out_vt.to_le_bytes());
     S_OK
+}
+
+/// Whether a 64-bit program's VARIANT at `at`, or the one it refers to, holds a by-reference
+/// pointer above 4 GB: none of ours, and not to be read by its low half.
+fn refers_above_4g(ctx: &Context, mut at: u32) -> bool {
+    const BY_REF: u16 = 0x4000;
+    const BY_REF_VARIANT: u16 = BY_REF | 12;
+    if !ctx.cpu.long_mode() {
+        return false;
+    }
+    // VT_VARIANT | VT_BYREF leads to one more VARIANT.
+    for _ in 0..2 {
+        let Some(raw) = rd_var(ctx, at) else {
+            return false;
+        };
+        let vt = var_u16(&raw, 0);
+        if vt & BY_REF == 0 {
+            return false;
+        }
+        let Ok(next) = u32::try_from(var_u64(&raw, 8)) else {
+            return true;
+        };
+        if vt != BY_REF_VARIANT {
+            return false;
+        }
+        at = next;
+    }
+    false
 }
 
 /// VariantCopyInd by ordinal (11).
@@ -310,7 +334,7 @@ pub fn VarBstrFromBool(
     if bstr == 0 {
         return E_OUTOFMEMORY;
     }
-    if !crate::guest::write_user(&mut ctx.memory, pbstrOut, &bstr.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pbstrOut, bstr.into()) {
         ordinal6(ctx, bstr);
         crate::guest::bad_pointer("VarBstrFromBool", pbstrOut);
         return E_INVALIDARG;
@@ -365,7 +389,7 @@ pub fn VarBstrCat(ctx: &mut Context, pbstrLeft: u32, pbstrRight: u32, pbstrOut: 
         ordinal6(ctx, out);
         return E_INVALIDARG;
     }
-    if !crate::guest::write_user(&mut ctx.memory, pbstrOut, &out.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pbstrOut, out.into()) {
         ordinal6(ctx, out);
         crate::guest::bad_pointer("VarBstrCat", pbstrOut);
         return E_INVALIDARG;
@@ -768,20 +792,22 @@ fn var_to_bstr(
         return Err(DISP_E_TYPEMISMATCH);
     }
 
+    // Two VARIANTs: 16 bytes each, in a 64-bit program 24, which VariantCopy writes whole.
+    let variant: u32 = if ctx.cpu.long_mode() { 24 } else { 16 };
     let Some(tmp) = crate::kernel32::lock()
         .process_heap
-        .try_alloc(&mut ctx.memory, 32)
+        .try_alloc(&mut ctx.memory, variant.saturating_mul(2))
     else {
         return Err(E_OUTOFMEMORY);
     };
     let tmp_src = tmp;
-    let tmp_dst = tmp.wrapping_add(16);
+    let tmp_dst = tmp.wrapping_add(variant);
     let mut clean_src = *raw;
     let [v0, v1] = vt.to_le_bytes();
     clean_src[0] = v0;
     clean_src[1] = v1;
+    crate::guest::fill(&mut ctx.memory, tmp, variant.saturating_mul(2) as usize, 0);
     crate::guest::write_user(&mut ctx.memory, tmp_src, &clean_src);
-    crate::guest::write_user(&mut ctx.memory, tmp_dst, &[0u8; 16]);
 
     let hr = VariantChangeTypeEx(ctx, tmp_dst, tmp_src, lcid, flags, VT_BSTR);
     let out_bstr = rd32(ctx, tmp_dst.wrapping_add(8)).unwrap_or(0);

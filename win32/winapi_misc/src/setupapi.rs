@@ -17,7 +17,11 @@ const INVALID_HANDLE_VALUE: u32 = 0xffff_ffff;
 const DUMMY_DEVINFO_SET: u32 = 1;
 const DIGCF_ALLCLASSES: u32 = 0x4;
 const SP_DEVICE_INTERFACE_DATA_SIZE: u32 = 28;
+const SP_DEVICE_INTERFACE_DATA_SIZE64: u32 = 32;
 const SP_DEVINFO_DATA_SIZE: u32 = 28;
+/// The same for a 64-bit program, whose Reserved is 8 bytes (winapi's
+/// gdi32/testdata/layouts3.w64.wine.txt, "SP_DEVINFO_DATA: 32 bytes").
+const SP_DEVINFO_DATA_SIZE64: u32 = 32;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
@@ -103,7 +107,12 @@ pub fn SetupDiEnumDeviceInfo(
         return 0;
     };
     let cb_size = <[u8; 4]>::try_from(cb_bytes).map_or(0, u32::from_le_bytes);
-    if cb_size != SP_DEVINFO_DATA_SIZE {
+    let size = if ctx.cpu.long_mode() {
+        SP_DEVINFO_DATA_SIZE64
+    } else {
+        SP_DEVINFO_DATA_SIZE
+    };
+    if cb_size != size {
         crate::kernel32::set_last_error(ERROR_INVALID_USER_BUFFER);
         return 0;
     }
@@ -137,16 +146,20 @@ pub fn SetupDiEnumDeviceInterfaces(
         return 0;
     };
     let cb_size = <[u8; 4]>::try_from(cb_bytes).map_or(0, u32::from_le_bytes);
-    if cb_size != SP_DEVICE_INTERFACE_DATA_SIZE {
+    // Reserved is a ULONG_PTR in both structures.
+    let long = ctx.cpu.long_mode();
+    let (size, devinfo_size) = if long {
+        (SP_DEVICE_INTERFACE_DATA_SIZE64, SP_DEVINFO_DATA_SIZE64)
+    } else {
+        (SP_DEVICE_INTERFACE_DATA_SIZE, SP_DEVINFO_DATA_SIZE)
+    };
+    if cb_size != size {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let mut cleared = [0u8; 28];
+    let mut cleared = vec![0u8; size as usize];
     if let Some(dst) = cleared.get_mut(0..4) {
-        for (d, b) in dst
-            .iter_mut()
-            .zip(SP_DEVICE_INTERFACE_DATA_SIZE.to_le_bytes())
-        {
+        for (d, b) in dst.iter_mut().zip(size.to_le_bytes()) {
             *d = b;
         }
     }
@@ -163,9 +176,7 @@ pub fn SetupDiEnumDeviceInterfaces(
     // devinfo_data) when devinfo_data != NULL; since our set is empty, no device matches
     // and get_device fails with ERROR_INVALID_PARAMETER.
     if devinfo_data != 0 {
-        if crate::guest::user_bytes(&ctx.memory, devinfo_data, SP_DEVINFO_DATA_SIZE as usize)
-            .is_none()
-        {
+        if crate::guest::user_bytes(&ctx.memory, devinfo_data, devinfo_size as usize).is_none() {
             crate::guest::bad_pointer("SetupDiEnumDeviceInterfaces", devinfo_data);
         }
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);

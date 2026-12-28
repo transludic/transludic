@@ -170,9 +170,103 @@ pub(crate) fn bitmap_object(
     (DIBSECTION_SIZE, v)
 }
 
+/// The bytes of `v` from `at` to `end`, appended to `to`.
+fn append(to: &mut Vec<u8>, v: &[u8], at: usize, end: usize) {
+    to.extend_from_slice(v.get(at..end).unwrap_or_default());
+}
+
+/// GetObject of a bitmap for a 64-bit program: BITMAP is 32 bytes (bmBits, 8 bytes, at +24)
+/// and DIBSECTION 104 (dsBmih at +32, dsBitfields at +72, dshSection, 8 bytes, at +88,
+/// dsOffset at +96). Recording: testdata/layouts3.w64.wine.txt, "BITMAP", "DIBSECTION".
+fn bitmap_object64(bitmap: &crate::bitmap_format::Bitmap, count: u32, out: u32) -> (u32, Vec<u8>) {
+    // The count that stands for the same amount of the 32-bit layout.
+    let count32 = if count >= 104 {
+        84
+    } else if count >= 32 {
+        24
+    } else {
+        0
+    };
+    let (n, v) = bitmap_object(bitmap, count32, out);
+    let (n, size) = match n {
+        24 => (32, 32),
+        84 => (104, 104),
+        _ => return (n, v),
+    };
+    if v.is_empty() {
+        return (n, v);
+    }
+    let mut wide = Vec::with_capacity(size);
+    append(&mut wide, &v, 0, 20); // bmType .. bmBitsPixel
+    wide.resize(24, 0);
+    append(&mut wide, &v, 20, 24); // bmBits
+    wide.resize(32, 0);
+    if n == 104 {
+        append(&mut wide, &v, 24, 76); // dsBmih, dsBitfields
+        wide.resize(88, 0);
+        append(&mut wide, &v, 76, 80); // dshSection
+        wide.resize(96, 0);
+        append(&mut wide, &v, 80, 84); // dsOffset
+        wide.resize(104, 0);
+    }
+    (n, wide)
+}
+
+/// GetObject of a brush for a 64-bit program: LOGBRUSH is 16 bytes, lbHatch 8 of them.
+fn brush_object64(handle: HGDIOBJ, count: u32) -> Option<(u32, Vec<u8>)> {
+    let (_, mut v) = gdi32::brush_object(handle, u32::MAX)?;
+    v.resize(16, 0);
+    let n = count.min(16);
+    v.truncate(n as usize);
+    Some((n, v))
+}
+
+/// GetObject of a pen for a 64-bit program. LOGPEN is the same; an EXTLOGPEN is 4 bytes longer
+/// (elpHatch is 8 bytes, so the entries start at +28). Wine: dlls/gdi32/tests/pen.c, the
+/// sizes are offsetof(EXTLOGPEN, elpStyleEntry[n]).
+fn pen_object64(handle: HGDIOBJ, count: u32, has_buffer: bool) -> Option<(u32, Vec<u8>)> {
+    // An EXTLOGPEN without entries, 32-bit: what is at least this long is one.
+    const EXTLOGPEN32: u32 = 24;
+    // sizeof(EXTLOGPEN) for a 64-bit program.
+    const EXTLOGPEN64: u32 = 32;
+    // A plain pen is described as an EXTLOGPEN (PS_NULL only) at exactly that size; at every
+    // other one, the 32-bit struct's sizes too, as a LOGPEN.
+    let plain = gdi32::pen_object(handle, 0, false)?.0 < EXTLOGPEN32;
+    if plain && count != EXTLOGPEN64 {
+        let (n, v) = gdi32::pen_object(handle, count, has_buffer)?;
+        if n >= EXTLOGPEN32 {
+            return gdi32::pen_object(handle, 16, has_buffer);
+        }
+        return Some((n, v));
+    }
+    let (n, v) = gdi32::pen_object(handle, count.saturating_sub(4), has_buffer)?;
+    if n >= EXTLOGPEN32 {
+        let mut wide = Vec::with_capacity(v.len().saturating_add(4));
+        if !v.is_empty() {
+            append(&mut wide, &v, 0, 20); // .. elpHatch
+            wide.resize(24, 0);
+            append(&mut wide, &v, 20, v.len()); // elpNumEntries, elpStyleEntry
+        }
+        return Some((n.saturating_add(4), wide));
+    }
+    let (n, v) = gdi32::pen_object(handle, count, has_buffer)?;
+    if n >= EXTLOGPEN32 {
+        // The buffer holds the 32-bit EXTLOGPEN and not this one.
+        return Some((0, Vec::new()));
+    }
+    Some((n, v))
+}
+
 fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bool) -> u32 {
+    let wide = ctx.cpu.long_mode();
     // Wine: dlls/win32u/brush.c BRUSH_GetObject (the whole LOGBRUSH's size for a NULL buffer).
-    if let Some((n, bytes)) = gdi32::brush_object(handle, if out == 0 { u32::MAX } else { count }) {
+    let brush_count = if out == 0 { u32::MAX } else { count };
+    let brush = if wide {
+        brush_object64(handle, brush_count)
+    } else {
+        gdi32::brush_object(handle, brush_count)
+    };
+    if let Some((n, bytes)) = brush {
         if out != 0 && !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, out, &bytes)
         {
             return 0;
@@ -181,7 +275,12 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
     }
     // Wine: dlls/win32u/pen.c PEN_GetObject (pen.rs). A buffer the program can't have (the
     // null page) is 0, ERROR_NOACCESS (gdi32 tests gdiobj.c 87-91).
-    if let Some((n, bytes)) = gdi32::pen_object(handle, count, out != 0) {
+    let pen = if wide {
+        pen_object64(handle, count, out != 0)
+    } else {
+        gdi32::pen_object(handle, count, out != 0)
+    };
+    if let Some((n, bytes)) = pen {
         if out != 0 && !bytes.is_empty() && !crate::guest::write_user(&mut ctx.memory, out, &bytes)
         {
             crate::kernel32::set_last_error(998); // ERROR_NOACCESS
@@ -193,6 +292,7 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
     // Bitmaps, fonts, brushes and pens are described; other objects aren't yet (0, as for an
     // invalid handle).
     let (ret, bytes) = match state.objects.get(handle) {
+        Some(Object::Bitmap(bitmap)) if wide => bitmap_object64(bitmap, count, out),
         Some(Object::Bitmap(bitmap)) => bitmap_object(bitmap, count, out),
         Some(Object::Font(raw)) => gdi32::font_object(raw, count, out, ansi),
         _ => {

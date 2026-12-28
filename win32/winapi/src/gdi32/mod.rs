@@ -519,5 +519,9 @@ mod tests_text_cp;
 #[cfg(test)]
 mod tests_text_cp_bench;
 #[cfg(test)]
+mod tests_w64_gdi;
+#[cfg(test)]
+mod tests_w64_review1;
+#[cfg(test)]
 mod tests_wmf_caps;
 mod wide_line;

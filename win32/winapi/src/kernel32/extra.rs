@@ -1571,7 +1571,9 @@ pub fn ReadProcessMemory(
 
 /// FlushInstructionCache: nothing is left to do here. The interpreter compares a block's bytes
 /// with memory before it runs it, and the JIT compares its code again after a builtin has
-/// returned (runtime code_epoch.rs), so the bytes the program wrote are what runs next.
+/// returned (runtime code_epoch.rs), so there the bytes the program wrote are what runs next.
+/// Code translated ahead of time checks its bytes only where tc found that the program writes
+/// code: elsewhere the old code goes on running, and nothing says so yet (issue 3592).
 /// Any handle and any range is TRUE, and the last error stays.
 // Microsoft: "FlushInstructionCache function (processthreadsapi.h)"; Wine: its recorded
 // behaviour (flush_icache.wine.txt, flush_icache.w64.wine.txt)

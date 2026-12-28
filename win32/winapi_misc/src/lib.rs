@@ -52,6 +52,9 @@ pub mod shfolder;
 pub mod shlwapi;
 pub mod shlwapi_stream;
 pub mod tapi32;
+#[cfg(test)]
+#[path = "setupapi/tests_w64_leaf.rs"]
+mod tests_w64_leaf;
 pub mod urlmon;
 pub mod uxtheme;
 pub mod version;

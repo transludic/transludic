@@ -5,6 +5,7 @@
 // a socket or reaches a network.
 // provenance: clean tools/wineprobe/ws2_32_nostartup.c (Wine 12 run outputs)
 
+use crate::Uptr;
 use crate::test_util::context;
 use crate::{ws2_32 as ws2, wsock32 as ws1};
 use runtime::Context;
@@ -493,7 +494,7 @@ fn byte_order_as_wine() {
 #[test]
 fn fd_isset_as_wine() {
     let mut ctx = context();
-    type F = fn(&mut Context, u32, u32) -> i32;
+    type F = fn(&mut Context, Uptr, u32) -> i32;
     for f in [
         ws2::__WSAFDIsSet as F,
         ws2::ordinal151,
@@ -501,11 +502,11 @@ fn fd_isset_as_wine() {
         ws1::ordinal151,
     ] {
         ctx.memory.write::<[u32; 4]>(SET, [2, 7, 9, 11]);
-        assert_eq!(f(&mut ctx, 9, SET), 1);
-        assert_eq!(f(&mut ctx, 11, SET), 0);
-        assert_eq!(f(&mut ctx, 7, SET), 1);
+        assert_eq!(f(&mut ctx, Uptr(9), SET), 1);
+        assert_eq!(f(&mut ctx, Uptr(11), SET), 0);
+        assert_eq!(f(&mut ctx, Uptr(7), SET), 1);
         ctx.memory.write::<u32>(SET, 0);
-        assert_eq!(f(&mut ctx, 7, SET), 0);
+        assert_eq!(f(&mut ctx, Uptr(7), SET), 0);
     }
 }
 
@@ -514,7 +515,7 @@ fn fd_isset_as_wine() {
 #[test]
 fn fd_isset_at_edges() {
     let mut ctx = context();
-    let _ = ws2::__WSAFDIsSet(&mut ctx, 9, u32::MAX - 3);
+    let _ = ws2::__WSAFDIsSet(&mut ctx, Uptr(9), u32::MAX - 3);
 }
 
 /// ws2_32's own WSAStartup is refused whatever the version: winapi's registered divergence (Wine

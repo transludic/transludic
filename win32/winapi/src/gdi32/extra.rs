@@ -161,7 +161,13 @@ pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return HBITMAP::null();
     }
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, pbm, 24) else {
+    // BITMAP: 24 bytes with bmBits at +20; 64-bit 32 bytes with it at +24.
+    let (size, bits_at) = if ctx.cpu.long_mode() {
+        (32, 24)
+    } else {
+        (24, 20)
+    };
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, pbm, size) else {
         crate::guest::bad_pointer("CreateBitmapIndirect", pbm);
         kernel32::set_last_error(87);
         return HBITMAP::null();
@@ -194,7 +200,7 @@ pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
     // bmWidthBytes at offset 12 is ignored by Windows and Wine.
     let planes = u32::from(read_u16(16));
     let bits_pixel = u32::from(read_u16(18));
-    let bits = read_u32(20);
+    let bits = read_u32(bits_at);
     CreateBitmap(ctx, width, height, planes, bits_pixel, bits)
 }
 
@@ -287,7 +293,7 @@ pub fn CreateDIBSection(
 ) -> HBITMAP {
     // Wine: dlls/win32u/dib.c NtGdiCreateDIBSection: *bits is NULL until the section is made.
     if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, 0);
+        crate::guest::write_ptr(ctx, ppvBits.addr, 0);
     }
     // bitmapinfo_from_user_bitmapinfo (no compression), then the usage and planes checks.
     let Some(info) = dib_header(&ctx.memory, pbmi.addr) else {
@@ -329,7 +335,7 @@ pub fn CreateDIBSection(
         return HBITMAP::null();
     };
     if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, pixels);
+        crate::guest::write_ptr(ctx, ppvBits.addr, pixels.into());
     }
     hbm
 }
