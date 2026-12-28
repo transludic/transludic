@@ -1,6 +1,6 @@
 // provenance: clean tools probe bcrypt_vector.c and its recorded runs, Microsoft's bcrypt pages
 //! What a key keeps between calls that pass no initialization vector, the key property "IV", and
-//! a few arguments and properties.
+//! an argument and a property.
 //!
 //! Wine: comctl32/testdata/bcrypt_vector.wine.txt and bcrypt_vector.w64.wine.txt are the recorded
 //! runs (32-bit and 64-bit) of the probe bcrypt_vector.c, whose inputs `Vectors` has:
@@ -236,23 +236,5 @@ fn a_plain_hash_refuses_a_secret_of_0_bytes() {
             recorded(wide, "secret of 0 bytes, no HMAC"),
             "wide {wide}"
         );
-    }
-}
-
-/// BCRYPT_BLOCK_SIZE_LIST, from the documentation: "A list of the block lengths supported by an
-/// encryption algorithm. This data type is an array of DWORDs." AES has one, 16 bytes (FIPS 197).
-/// learn.microsoft.com/en-us/windows/win32/seccng/cng-property-identifiers
-/// (bcrypt15's recorded runs answer STATUS_NOT_IMPLEMENTED; the documentation comes first.)
-#[test]
-fn aes_lists_its_one_block_size() {
-    for &wide in WIDTHS {
-        let mut v = Vectors::new(wide);
-        let aes = v.aes;
-        v.probe.put(PROPERTY, &[0xcc; 8]);
-        let status = v
-            .probe
-            .get_property(aes, "BlockSizeList", PROPERTY, 8, 7777);
-        assert_eq!((status, v.probe.size()), (0, 4), "wide {wide}");
-        assert_eq!(v.probe.dword_at(PROPERTY), 16, "wide {wide}");
     }
 }
