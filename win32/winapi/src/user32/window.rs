@@ -1095,6 +1095,11 @@ pub fn MoveWindow(
     bRepaint: bool,
 ) -> bool {
     let (X, Y, nWidth, nHeight) = window_pos(X, Y, nWidth, nHeight);
+    // A minimized window stays at its iconic place (as SetWindowPos; recorded: "top minimized
+    // movewindow", user32_64_windows.wine.txt).
+    if is_minimized_window(_hWnd) {
+        return true;
+    }
     // bRepaint: the window is redrawn where it now is (Wine: dlls/win32u/window.c
     // NtUserMoveWindow, SetWindowPos without SWP_NOREDRAW: its area invalidated and erased),
     // any window of the program's.

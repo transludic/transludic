@@ -61,7 +61,7 @@ fn wndproc(calls: &Calls) {
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
             calls.borrow_mut().push([a[0], a[1], a[2], a[3]]);
-            ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
+            ctx.cpu.regs.eax = u32::from(matches!(a[1], WM_NCCREATE | 0x13)); // and WM_QUERYOPEN
         }))
     });
 }

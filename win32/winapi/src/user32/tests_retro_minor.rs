@@ -164,7 +164,7 @@ fn iconic_and_map_virtual_key_ex() {
             let ctx = &mut ctx;
             ON_CALLBACK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
-                    ctx.cpu.regs.eax = u32::from(a[1] == 0x81);
+                    ctx.cpu.regs.eax = u32::from(matches!(a[1], 0x81 | 0x13)); // and WM_QUERYOPEN
                 }))
             });
             class(ctx, b"Icon\0");

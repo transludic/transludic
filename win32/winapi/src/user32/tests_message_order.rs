@@ -181,11 +181,8 @@ fn input_then_paint_then_timers() {
 
             assert_ne!(SetTimer(ctx, h, 1, 10, Ptr::new(0)), 0);
             std::thread::sleep(std::time::Duration::from_millis(30));
-            // (The timer's message is made and waits from here on.)
-            assert_eq!(
-                message(peek(ctx, 0, WM_TIMER, WM_TIMER, PM_NOREMOVE)),
-                Some(WM_TIMER)
-            );
+            // (A look at it would give it its place in the queue: tests_message_seen.rs.)
+            assert_ne!(GetQueueStatus(ctx, 0x10) & 0x10, 0); // QS_TIMER
             assert!(InvalidateRect(ctx, h, Ptr::new(0), false));
             key(ctx, false);
             assert!(PostMessageA(ctx, h, WM_USER, 0, 0));

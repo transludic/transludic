@@ -58,7 +58,7 @@ fn wndproc(calls: &Calls) {
                 a[3]
             };
             calls.borrow_mut().push([a[1], a[2], third]);
-            ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
+            ctx.cpu.regs.eax = u32::from(matches!(a[1], WM_NCCREATE | 0x13)); // and WM_QUERYOPEN
         }))
     });
 }
