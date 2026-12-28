@@ -235,7 +235,18 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         match self {
-            State::Shared(state) => *state = HashState::new(HashAlg::Md5),
+            State::Shared(HashState::Md5 { h, block, .. }) => {
+                h.fill(0);
+                block.fill(0);
+            }
+            State::Shared(HashState::Sha1 { h, block, .. }) => {
+                h.fill(0);
+                block.fill(0);
+            }
+            State::Shared(HashState::Sha256 { h, block, .. }) => {
+                h.fill(0);
+                block.fill(0);
+            }
             State::Md2 {
                 x, checksum, block, ..
             } => {
