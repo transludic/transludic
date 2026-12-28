@@ -144,6 +144,26 @@ use crate::ws2_32::null_net;
 #[cfg(all(unix, not(target_family = "wasm")))]
 use crate::ws2_32::net::addr::Reach;
 
+/// ws2_32's number for an option wsock32 names: winsock.h numbers the IPPROTO_IP options
+/// otherwise than ws2ipdef.h does (sock_opt).
+fn winsock2_option(level: i32, name: i32) -> i32 {
+    const IPPROTO_IP: i32 = 0;
+    if level != IPPROTO_IP {
+        return name;
+    }
+    match name {
+        2 => 9,  // IP_MULTICAST_IF
+        3 => 10, // IP_MULTICAST_TTL
+        4 => 11, // IP_MULTICAST_LOOP
+        5 => 12, // IP_ADD_MEMBERSHIP
+        6 => 13, // IP_DROP_MEMBERSHIP
+        7 => 4,  // IP_TTL
+        8 => 3,  // IP_TOS
+        9 => 14, // IP_DONTFRAGMENT
+        other => other,
+    }
+}
+
 /// A null-network call that succeeds.
 fn ok(name: &str) -> i32 {
     log::debug!("wsock32: {name} (null network)");
@@ -443,7 +463,8 @@ pub fn getsockopt(
     if null() {
         return null_net::getsockopt(ctx, s, level, optname, optval, optlen);
     }
-    ws2_32::getsockopt(ctx, s, level as i32, optname as i32, optval, optlen)
+    let name = winsock2_option(level as i32, optname as i32);
+    ws2_32::getsockopt(ctx, s, level as i32, name, optval, optlen)
 }
 
 // provenance: wine-data/fact dlls/wsock32/wsock32.spec getsockopt
@@ -641,7 +662,8 @@ pub fn setsockopt(
     if null() {
         return null_net::setsockopt(ctx, s, level, optname, optval, optlen);
     }
-    ws2_32::setsockopt(ctx, s, level as i32, optname as i32, optval, optlen as i32)
+    let name = winsock2_option(level as i32, optname as i32);
+    ws2_32::setsockopt(ctx, s, level as i32, name, optval, optlen as i32)
 }
 
 // provenance: wine-data/fact dlls/wsock32/wsock32.spec setsockopt

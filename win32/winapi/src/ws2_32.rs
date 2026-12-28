@@ -118,16 +118,17 @@ pub fn WSAIoctl(
 ) -> i32 {
     #[cfg(all(unix, not(target_family = "wasm")))]
     if net::sock::on() {
-        return net::calls::wsa_ioctl(
-            _ctx,
-            s,
-            dwIoControlCode,
-            lpvInBuffer,
-            cbInBuffer,
-            lpcbBytesReturned,
-            lpOverlapped,
-            lpCompletionRoutine,
-        );
+        let args = net::calls::Ioctl {
+            code: dwIoControlCode,
+            input: lpvInBuffer,
+            input_len: cbInBuffer,
+            output: lpvOutBuffer,
+            output_len: cbOutBuffer,
+            returned: lpcbBytesReturned,
+            overlapped: lpOverlapped,
+            completion: lpCompletionRoutine,
+        };
+        return net::calls::wsa_ioctl(_ctx, s, args);
     }
     if crate::wsock32::null() {
         return null_net::ioctl(
@@ -1033,6 +1034,8 @@ mod tests_net_mode;
 mod tests_net_replay;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_replay_life;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_opt;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_replay_select;
 #[cfg(all(test, unix, not(target_family = "wasm")))]

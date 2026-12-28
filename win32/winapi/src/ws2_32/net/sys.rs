@@ -391,6 +391,120 @@ impl HostSocket {
         self.set_int(libc::SOL_SOCKET, libc::SO_OOBINLINE, c_int::from(on))
     }
 
+    /// SO_REUSEADDR as the program set it.
+    pub fn set_reuse(&self, on: bool) -> Result<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_REUSEADDR, c_int::from(on))
+    }
+
+    pub fn set_keepalive(&self, on: bool) -> Result<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_KEEPALIVE, c_int::from(on))
+    }
+
+    pub fn set_send_buffer(&self, bytes: u32) -> Result<()> {
+        let bytes = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+        self.set_int(libc::SOL_SOCKET, libc::SO_SNDBUF, bytes)
+    }
+
+    pub fn set_nodelay(&self, on: bool) -> Result<()> {
+        self.set_int(libc::IPPROTO_TCP, libc::TCP_NODELAY, c_int::from(on))
+    }
+
+    /// A number the host takes from 1 to `most`; the nearest of those.
+    fn set_tcp_count(&self, name: c_int, value: u32, most: c_int) -> Result<()> {
+        let value = c_int::try_from(value).unwrap_or(most).clamp(1, most);
+        self.set_int(libc::IPPROTO_TCP, name, value)
+    }
+
+    /// Seconds idle before the first keepalive probe.
+    pub fn set_keep_idle(&self, seconds: u32) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        let name = libc::TCP_KEEPALIVE;
+        #[cfg(not(target_vendor = "apple"))]
+        let name = libc::TCP_KEEPIDLE;
+        self.set_tcp_count(name, seconds, 32767)
+    }
+
+    pub fn set_keep_interval(&self, seconds: u32) -> Result<()> {
+        self.set_tcp_count(libc::TCP_KEEPINTVL, seconds, 32767)
+    }
+
+    pub fn set_keep_count(&self, probes: u32) -> Result<()> {
+        self.set_tcp_count(libc::TCP_KEEPCNT, probes, 127)
+    }
+
+    pub fn set_tos(&self, tos: u32) -> Result<()> {
+        let tos = c_int::try_from(tos).unwrap_or(0);
+        self.set_int(libc::IPPROTO_IP, libc::IP_TOS, tos)
+    }
+
+    pub fn set_multicast_ttl(&self, ttl: u32) -> Result<()> {
+        let ttl = c_int::try_from(ttl).unwrap_or(c_int::MAX);
+        self.set_int(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, ttl)
+    }
+
+    pub fn set_multicast_loop(&self, on: bool) -> Result<()> {
+        self.set_int(libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, c_int::from(on))
+    }
+
+    fn set_raw<T>(&self, level: c_int, name: c_int, value: &T) -> Result<()> {
+        // SAFETY: the value is readable for the size given.
+        check(unsafe {
+            libc::setsockopt(
+                self.fd,
+                level,
+                name,
+                (&raw const *value).cast::<c_void>(),
+                size_of::<T>() as socklen_t,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The interface multicast datagrams leave from.
+    pub fn set_multicast_if(&self, address: [u8; 4]) -> Result<()> {
+        let address = libc::in_addr {
+            s_addr: u32::from_ne_bytes(address),
+        };
+        self.set_raw(libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &address)
+    }
+
+    /// Join or leave a group: `mreq` is the group's address and the interface's.
+    pub fn membership(&self, join: bool, mreq: [u8; 8]) -> Result<()> {
+        let [a, b, c, d, e, f, g, h] = mreq;
+        let mreq = libc::ip_mreq {
+            imr_multiaddr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([a, b, c, d]),
+            },
+            imr_interface: libc::in_addr {
+                s_addr: u32::from_ne_bytes([e, f, g, h]),
+            },
+        };
+        let name = if join {
+            libc::IP_ADD_MEMBERSHIP
+        } else {
+            libc::IP_DROP_MEMBERSHIP
+        };
+        self.set_raw(libc::IPPROTO_IP, name, &mreq)
+    }
+
+    /// Set the don't-fragment bit on what is sent (Linux; nothing elsewhere).
+    pub fn set_dont_fragment(&self, on: bool) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mode = if on {
+                libc::IP_PMTUDISC_DO
+            } else {
+                libc::IP_PMTUDISC_DONT
+            };
+            self.set_int(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, mode)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = on;
+            Ok(())
+        }
+    }
+
     /// The pending error, which this clears; 0 none.
     pub fn take_error(&self) -> i32 {
         let mut value: c_int = 0;

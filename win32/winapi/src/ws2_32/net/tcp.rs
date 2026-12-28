@@ -11,6 +11,7 @@ use super::sys::{self, HostSocket, Want};
 use runtime::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 const READ: Want = Want {
     read: true,
@@ -48,7 +49,10 @@ pub fn settle(sock: &Socket, s: &mut State) {
         return;
     }
     match host.take_error() {
-        0 => s.tcp = Tcp::Connected,
+        0 => {
+            s.tcp = Tcp::Connected;
+            s.connected_at = Some(Instant::now());
+        }
         e => {
             s.tcp = Tcp::Failed;
             s.so_error = from_errno(e);
@@ -109,6 +113,7 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
             // A success leaves the last error as it was.
             Ok(()) => {
                 s.tcp = Tcp::Connected;
+                s.connected_at = Some(Instant::now());
                 return Ok(0);
             }
             Err(libc::EINPROGRESS) => s.tcp = Tcp::Connecting,
@@ -197,6 +202,7 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
             s.broadcast,
             s.ttl,
             s.rcvbuf,
+            s.opts.clone(),
         )
     };
     {
@@ -211,7 +217,9 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
             n.broadcast,
             n.ttl,
             n.rcvbuf,
+            n.opts,
         ) = inherited;
+        n.connected_at = Some(Instant::now());
         n.tcp = Tcp::Connected;
         n.bound = true;
         n.peer = Some(from);

@@ -62,15 +62,16 @@ pub struct State {
     pub waiters: Vec<Waiter>,
     /// Sends that are blocked, awake or asleep: closesocket leaves them the host socket.
     pub sending: u32,
-    /// IP_TTL and SO_RCVBUF as the program set them (0: never).
+    /// IP_TTL (0: never set) and SO_RCVBUF as the program set them.
     pub ttl: u32,
-    pub rcvbuf: u32,
+    pub rcvbuf: Option<u32>,
     /// SO_ERROR.
     pub so_error: u32,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds, 0 none.
     pub rcvtimeo: u32,
     pub sndtimeo: u32,
-    pub linger_on: bool,
+    /// struct linger's l_onoff, as the program gave it.
+    pub linger_on: u16,
     pub linger_secs: u16,
     pub broadcast: bool,
     /// SIO_UDP_CONNRESET: a closed port is reported (Windows' default).
@@ -78,6 +79,9 @@ pub struct State {
     /// A send met a closed port's report: the next receive says so.
     pub port_reset: bool,
     pub oob_inline: bool,
+    pub opts: super::options::Opts,
+    /// When the connection was made (SO_CONNECT_TIME).
+    pub connected_at: Option<std::time::Instant>,
 }
 
 /// A blocked call: what it waits for and the event that wakes it.
@@ -270,7 +274,7 @@ pub fn teardown(sock: &Arc<Socket>) {
 pub fn release(sock: &Arc<Socket>, host: Arc<HostSocket>) {
     let (on, secs, nonblocking) = {
         let s = sock.lock();
-        (s.linger_on, s.linger_secs, s.nonblocking)
+        (s.linger_on != 0, s.linger_secs, s.nonblocking)
     };
     // A non-blocking socket's close never waits (the data goes on being sent); 0 resets.
     let lingers = sock.stream && on && secs != 0 && !nonblocking;

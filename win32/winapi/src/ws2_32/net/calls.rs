@@ -14,6 +14,7 @@ use std::sync::Arc;
 const FIONBIO: u32 = 0x8004_667e;
 const FIONREAD: u32 = 0x4004_667f;
 const SIOCATMARK: u32 = 0x4004_7307;
+const FIOASYNC: u32 = 0x8004_667d;
 
 pub const MSG_OOB: i32 = 1;
 pub const MSG_PEEK: i32 = 2;
@@ -119,6 +120,16 @@ fn ret(r: Result<i32, u32>) -> i32 {
     }
 }
 
+/// The error for a port that is held: a socket that asked to share it (SO_REUSEADDR) and may
+/// not is told WSAEACCES (sock_opt).
+fn in_use(s: &State) -> u32 {
+    if s.opts.reuseaddr {
+        WSAEACCES
+    } else {
+        WSAEADDRINUSE
+    }
+}
+
 /// Another of the program's stream sockets holds `port`.
 fn port_taken(mine: &Arc<Socket>, port: u16) -> bool {
     crate::kernel32::socket_handles()
@@ -163,13 +174,15 @@ fn do_bind(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Result
             // Windows lets a port be bound again while connections of a closed listener
             // linger on it; the host only with SO_REUSEADDR, set where none of ours holds it.
             Err(e) if from_errno(e) == WSAEADDRINUSE && sock.stream && !reused => {
+                let refused = in_use(&s);
                 drop(s);
                 if at.port() == 0 || port_taken(sock, at.port()) {
-                    return Err(WSAEADDRINUSE);
+                    return Err(refused);
                 }
                 host.reuse_address().map_err(from_errno)?;
                 reused = true;
             }
+            Err(e) if from_errno(e) == WSAEADDRINUSE => return Err(in_use(&s)),
             Err(e) => return Err(from_errno(e)),
         }
     }
@@ -264,6 +277,44 @@ pub fn ioctlsocket(ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
     ret(do_ioctl(ctx, &sock, cmd as u32, argp))
 }
 
+/// FIONREAD. A datagram socket: every queued datagram's bytes (Microsoft: FIONREAD).
+fn available(sock: &Arc<Socket>) -> Result<u32, u32> {
+    let mut s = sock.lock();
+    tcp::settle(sock, &mut s);
+    let host = s.host.clone().ok_or(WSAENOTSOCK)?;
+    Ok(if s.reset {
+        // After a reset there is nothing.
+        0
+    } else if sock.stream {
+        // (The host has no count for a listener.)
+        host.readable_bytes().unwrap_or(0)
+    } else if let Some((n, report)) = host.queued_bytes() {
+        s.port_reset |= report && s.connreset;
+        n
+    } else {
+        crate::faked::faked!(
+            "ws2_32",
+            "FIONREAD on a datagram socket: the first datagram's size only"
+        );
+        host.readable_bytes().unwrap_or(0)
+    })
+}
+
+/// SIOCATMARK. TRUE: no out-of-band data waits (Wine's sock.c check_fionread_siocatmark).
+fn at_mark(sock: &Arc<Socket>) -> Result<u32, u32> {
+    if !sock.stream {
+        return Err(WSAEINVAL);
+    }
+    let s = sock.lock();
+    let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
+    let want = Want {
+        except: true,
+        ..Want::default()
+    };
+    let ready = sys::poll(&[(host, want)], None, 0).map_err(from_errno)?;
+    Ok(u32::from(!ready.first().is_some_and(|r| r.except)))
+}
+
 fn do_ioctl(ctx: &mut Context, sock: &Arc<Socket>, cmd: u32, argp: u32) -> Result<i32, u32> {
     match cmd {
         FIONBIO => {
@@ -274,48 +325,16 @@ fn do_ioctl(ctx: &mut Context, sock: &Arc<Socket>, cmd: u32, argp: u32) -> Resul
             let on = b.iter().any(|&b| b != 0);
             sock.lock().nonblocking = on;
         }
-        // A datagram socket: every queued datagram's bytes (Microsoft: FIONREAD).
         FIONREAD => {
-            let n = {
-                let mut s = sock.lock();
-                tcp::settle(sock, &mut s);
-                let host = s.host.clone().ok_or(WSAENOTSOCK)?;
-                if s.reset {
-                    // After a reset there is nothing.
-                    0
-                } else if sock.stream {
-                    // (The host has no count for a listener.)
-                    host.readable_bytes().unwrap_or(0)
-                } else if let Some((n, report)) = host.queued_bytes() {
-                    s.port_reset |= report && s.connreset;
-                    n
-                } else {
-                    crate::faked::faked!(
-                        "ws2_32",
-                        "FIONREAD on a datagram socket: the first datagram's size only"
-                    );
-                    host.readable_bytes().unwrap_or(0)
-                }
-            };
+            let n = available(sock)?;
             put_u32(ctx, argp, n)?;
         }
-        // TRUE: no out-of-band data waits (Wine's sock.c check_fionread_siocatmark).
         SIOCATMARK => {
-            if !sock.stream {
-                return Err(WSAEINVAL);
-            }
-            let waits = {
-                let s = sock.lock();
-                let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
-                let want = Want {
-                    except: true,
-                    ..Want::default()
-                };
-                let ready = sys::poll(&[(host, want)], None, 0).map_err(from_errno)?;
-                ready.first().is_some_and(|r| r.except)
-            };
-            put_u32(ctx, argp, u32::from(!waits))?;
+            let v = at_mark(sock)?;
+            put_u32(ctx, argp, v)?;
         }
+        // Refused (sock_opt).
+        FIOASYNC => return Err(WSAEOPNOTSUPP),
         _ => {
             crate::faked::faked!("ws2_32", "ioctlsocket {cmd:#x}: WSAEOPNOTSUPP");
             return Err(WSAEOPNOTSUPP);
@@ -408,28 +427,90 @@ pub fn recvfrom(
     }
 }
 
-/// WSAIoctl on a host socket, without an OVERLAPPED: SIO_UDP_CONNRESET.
-pub fn wsa_ioctl(
-    ctx: &mut Context,
-    s: u32,
-    code: u32,
-    input: u32,
-    input_len: u32,
-    returned: u32,
-    overlapped: u32,
-    completion: u32,
-) -> i32 {
+const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+
+/// WSAIoctl's arguments after the socket.
+pub struct Ioctl {
+    pub code: u32,
+    pub input: u32,
+    pub input_len: u32,
+    pub output: u32,
+    pub output_len: u32,
+    pub returned: u32,
+    pub overlapped: u32,
+    pub completion: u32,
+}
+
+/// WSAIoctl on a host socket (sock_opt).
+pub fn wsa_ioctl(ctx: &mut Context, s: u32, args: Ioctl) -> i32 {
     let Some(sock) = sock::get(s) else {
         return sock::SOCKET_ERROR;
     };
-    if code != udp::SIO_UDP_CONNRESET || overlapped != 0 || completion != 0 {
+    ret(do_wsa_ioctl(ctx, &sock, &args).map(|()| done(0)))
+}
+
+fn do_wsa_ioctl(ctx: &mut Context, sock: &Arc<Socket>, args: &Ioctl) -> Result<(), u32> {
+    let code = args.code;
+    if args.overlapped != 0 || args.completion != 0 {
         crate::faked::faked!(
             "ws2_32",
-            "WSAIoctl {code:#x} (overlapped {overlapped:#x}): WSAEOPNOTSUPP"
+            "WSAIoctl {code:#x} with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP"
         );
-        return fail(WSAEOPNOTSUPP);
+        return Err(WSAEOPNOTSUPP);
     }
-    ret(udp::set_connreset(ctx, &sock, input, input_len)
-        .and_then(|()| put_u32(ctx, returned, 0))
-        .map(|()| done(0)))
+    if args.returned == 0 {
+        return Err(WSAEFAULT);
+    }
+    match code {
+        FIONBIO => {
+            if args.input_len < 4 {
+                return Err(WSAEFAULT);
+            }
+            do_ioctl(ctx, sock, code, args.input)?;
+            put_u32(ctx, args.returned, 0)
+        }
+        FIONREAD | SIOCATMARK => {
+            if args.output_len < 4 {
+                return Err(WSAEFAULT);
+            }
+            do_ioctl(ctx, sock, code, args.output)?;
+            put_u32(ctx, args.returned, 4)
+        }
+        udp::SIO_UDP_CONNRESET => {
+            udp::set_connreset(ctx, sock, args.input, args.input_len)?;
+            put_u32(ctx, args.returned, 0)
+        }
+        SIO_KEEPALIVE_VALS => {
+            put_u32(ctx, args.returned, 0)?;
+            keepalive_vals(ctx, sock, args.input, args.input_len)
+        }
+        _ => {
+            put_u32(ctx, args.returned, 0)?;
+            crate::faked::faked!("ws2_32", "WSAIoctl {code:#x}: WSAEOPNOTSUPP");
+            Err(WSAEOPNOTSUPP)
+        }
+    }
+}
+
+/// SIO_KEEPALIVE_VALS: struct tcp_keepalive {on, milliseconds idle, milliseconds between}.
+fn keepalive_vals(ctx: &Context, sock: &Arc<Socket>, at: u32, len: u32) -> Result<(), u32> {
+    if !sock.stream {
+        return Err(WSAEINVAL);
+    }
+    if len < 12 {
+        return Err(WSAEFAULT);
+    }
+    let b = crate::guest::user_bytes(&ctx.memory, at, 12).ok_or(WSAEFAULT)?;
+    let word = |i| u32::from_le_bytes(addr::bytes_at(b, i));
+    let (on, idle, interval) = (word(0) != 0, word(4), word(8));
+    let s = sock.lock();
+    let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
+    host.set_keepalive(on).map_err(from_errno)?;
+    if on {
+        host.set_keep_idle(idle.div_ceil(1000))
+            .map_err(from_errno)?;
+        host.set_keep_interval(interval.div_ceil(1000))
+            .map_err(from_errno)?;
+    }
+    Ok(())
 }

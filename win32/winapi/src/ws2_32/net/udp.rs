@@ -233,14 +233,16 @@ pub fn set_connreset(
     input: u32,
     input_len: u32,
 ) -> Result<(), u32> {
-    if sock.stream {
-        return Err(WSAEOPNOTSUPP);
-    }
-    if input_len < 4 || !crate::kernel32::vprot::range_allows(input, 4, false) {
+    let n = input_len.min(4);
+    if n == 0 || !crate::kernel32::vprot::range_allows(input, n, false) {
         return Err(WSAEFAULT);
     }
-    let b = crate::guest::user_bytes(&ctx.memory, input, 4).ok_or(WSAEFAULT)?;
+    let b = crate::guest::user_bytes(&ctx.memory, input, n as usize).ok_or(WSAEFAULT)?;
     let on = b.iter().any(|&b| b != 0);
+    // A stream socket takes it and has nothing to change (sock_opt).
+    if sock.stream {
+        return Ok(());
+    }
     let mut s = sock.lock();
     let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
     host.report_port_errors(sock.v6, on).map_err(from_errno)?;
