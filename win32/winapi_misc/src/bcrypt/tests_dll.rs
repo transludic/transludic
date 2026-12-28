@@ -1785,6 +1785,51 @@ fn long_data_in_place() {
     }
 }
 
+/// The plain text of a message with a wrong tag is cleared, also where it is deciphered in place.
+#[test]
+fn a_wrong_tag_leaves_no_plain_text() {
+    let mut p = Probe::new(false);
+    let aes = p.algorithm("AES", 0);
+    assert_eq!(p.set_mode(aes, "ChainingModeGCM"), 0);
+    let (_, key) = p.key(aes, KEY, 16);
+    let key = key.unwrap_or_default();
+    p.put(NONCE, &[0x42; 12]);
+    let buffer = 0x2_0000u32;
+    p.put(buffer, &[0x5a; 1200]);
+    p.info(None, 12, 0, 16);
+    let (status, _) = p.crypt(
+        Api::Encrypt,
+        key,
+        buffer,
+        1100,
+        INFO,
+        (0, 0),
+        buffer,
+        1100,
+        0,
+    );
+    assert_eq!(status, 0);
+    let mut tag = p.get(TAG, 16);
+    if let Some(first) = tag.first_mut() {
+        *first ^= 1;
+    }
+    p.put(TAG, &tag);
+    let (status, _) = p.crypt(
+        Api::Decrypt,
+        key,
+        buffer,
+        1100,
+        INFO,
+        (0, 0),
+        buffer,
+        1100,
+        0,
+    );
+    assert_eq!(status, STATUS_AUTH_TAG_MISMATCH);
+    assert_eq!(p.get(buffer, 1100), vec![0; 1100]);
+    assert_eq!(p.get(buffer + 1100, 100), vec![0x5a; 100]);
+}
+
 /// Lengths and pointers the program gets wrong fail without reading, writing or reserving.
 #[test]
 fn bad_arguments() {

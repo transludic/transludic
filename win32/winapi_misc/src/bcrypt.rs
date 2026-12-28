@@ -867,7 +867,7 @@ pub fn BCryptEncrypt(
     status(cipher::crypt(ctx, false, &call))
 }
 
-/// BCryptDecrypt with an AES key. After a wrong GCM tag the output has been written.
+/// BCryptDecrypt with an AES key. After a wrong GCM tag the output has been written, with zeros.
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptdecrypt
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_BCryptDecrypt; recorded runs of bcrypt15.c.
 /// faked: chained GCM calls (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG) are STATUS_NOT_SUPPORTED.
