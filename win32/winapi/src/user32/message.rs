@@ -571,6 +571,13 @@ pub(crate) fn paint_needed() {
 /// posted to it (PostThreadMessage, PostQuitMessage), and its changed bits are its wake bits
 /// (faked: no per-thread record of what was looked at).
 pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
+    take_queue_bits(ctx, 0)
+}
+
+/// `queue_bits`, clearing the changed bits of `clear` in the same step as they are read: with
+/// guest threads in parallel, a message that arrives between a read and a clear would lose its
+/// changed bit unseen.
+fn take_queue_bits(ctx: &Context, clear: u32) -> (u32, u32) {
     if ctx.thread_id != MAIN_THREAD_ID {
         crate::faked::faked!(
             "user32",
@@ -583,16 +590,8 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
         let bits = if waiting { QS_POSTED } else { 0 };
         // Messages other threads sent it (sent.rs, issue 2213): QS_SENDMESSAGE's wake bit
         // while one waits, its changed bit once per arrival.
-        let sent_wake = if super::sent::waiting(ctx.thread_id) {
-            QS_SENDMESSAGE
-        } else {
-            0
-        };
-        let sent_changed = if super::sent::changed(ctx.thread_id) {
-            QS_SENDMESSAGE
-        } else {
-            0
-        };
+        let (sent_wake, sent_changed) =
+            super::sent::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
         return (bits | sent_wake, bits | sent_changed);
     }
     // Other processes' posts join the queue (QS_POSTMESSAGE), and their sent messages waiting
@@ -607,19 +606,19 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
         if crate::kernel32::xproc::sent_arrived() {
             st.message_queue.changed |= QS_SENDMESSAGE;
         }
-        st.queue_bits_inner()
+        let bits = st.queue_bits_inner();
+        st.message_queue.changed &= !clear;
+        bits
     };
     if crate::kernel32::xproc::sends_waiting() {
         wake |= QS_SENDMESSAGE;
     }
     // Messages this process's other threads sent (sent.rs, issue 2213). Wine: server/queue.c
     // send_message -> set_queue_bits(QS_SENDMESSAGE).
-    if super::sent::waiting(ctx.thread_id) {
-        wake |= QS_SENDMESSAGE;
-    }
-    if super::sent::changed(ctx.thread_id) {
-        changed |= QS_SENDMESSAGE;
-    }
+    let (sent_wake, sent_changed) =
+        super::sent::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
+    wake |= sent_wake;
+    changed |= sent_changed;
     (wake, changed)
 }
 
@@ -637,13 +636,7 @@ pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
         crate::kernel32::set_last_error(ERROR_INVALID_FLAGS);
         return 0;
     }
-    let (wake, changed) = queue_bits(ctx);
-    if ctx.thread_id == MAIN_THREAD_ID {
-        lock().message_queue.changed &= !flags;
-    }
-    if flags & QS_SENDMESSAGE != 0 {
-        super::sent::clear_changed(ctx.thread_id);
-    }
+    let (wake, changed) = take_queue_bits(ctx, flags);
     ((wake & flags) << 16) | (changed & flags)
 }
 

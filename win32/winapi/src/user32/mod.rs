@@ -251,6 +251,8 @@ mod tests_post_thread_hwnd;
 #[cfg(test)]
 mod tests_present_shown;
 #[cfg(test)]
+mod tests_queue_bits_race;
+#[cfg(test)]
 mod tests_quick_exports;
 #[cfg(test)]
 mod tests_raw_input_buffer;

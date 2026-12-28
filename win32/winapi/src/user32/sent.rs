@@ -226,14 +226,20 @@ pub(crate) fn queued_for(tid: u32) -> usize {
         .count()
 }
 
-/// QS_SENDMESSAGE's changed bit for thread `tid`.
-pub(crate) fn changed(tid: u32) -> bool {
-    queues().changed.contains(&tid)
-}
-
-/// GetQueueStatus asked for QS_SENDMESSAGE: its changed bit is cleared.
-pub(crate) fn clear_changed(tid: u32) {
-    queues().changed.retain(|&t| t != tid);
+/// Thread `tid`'s (wake bit, changed bit) of QS_SENDMESSAGE, each QS_SENDMESSAGE or 0, read
+/// together; `clear` (GetQueueStatus asked for it) clears the changed bit in the same step.
+pub(crate) fn take_bits(tid: u32, clear: bool) -> (u32, u32) {
+    let mut q = queues();
+    let waiting = q
+        .entries
+        .iter()
+        .any(|e| e.to == tid && e.state == State::Queued);
+    let changed = q.changed.contains(&tid);
+    if clear {
+        q.changed.retain(|&t| t != tid);
+    }
+    let bit = |set| if set { super::QS_SENDMESSAGE } else { 0 };
+    (bit(waiting), bit(changed))
 }
 
 /// Whether thread `tid` is hung: it has sent messages waiting and hasn't looked for HUNG_MS.
