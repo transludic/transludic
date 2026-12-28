@@ -10,7 +10,7 @@ const E_INVALIDARG: u32 = 0x8007_0057;
 const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
 
 fn zero_out_ptr(ctx: &mut Context, ppv: u32) {
-    let _ = crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes());
+    let _ = crate::guest::write_ptr(ctx, ppv, 0);
 }
 
 /// CreateStdAccessibleObject: returns E_INVALIDARG for NULL output pointer, else zeros `*ppvObject`

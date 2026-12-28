@@ -154,7 +154,7 @@ fn signalled_wait_does_not_starve_others() {
                 Ptr::new(WAIT_SLOT),
                 handle,
                 crate::test_util::CALLBACK_2,
-                done.to_raw(),
+                done.to_raw().into(),
                 u32::MAX,
                 0,
             ));
@@ -194,7 +194,7 @@ fn granted_callback_survives_unregister() {
                 ctx,
                 handle,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8,
             );
@@ -235,7 +235,7 @@ fn file_and_console_waits_are_faked() {
                     ctx,
                     h,
                     crate::test_util::CALLBACK_2,
-                    complete.to_raw(),
+                    complete.to_raw().into(),
                     0,
                     8,
                 );
@@ -280,7 +280,7 @@ fn registration_holds_its_object() {
                 ctx,
                 handle,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0,
             );
@@ -298,10 +298,8 @@ fn registration_holds_its_object() {
             ));
             let dup = HANDLE::from_raw(ctx.memory.read::<u32>(dup_at));
             assert!(!dup.is_null());
-            // (Windows hands out a new handle value; here a duplicate is the same handle with
-            // one more reference to the object: a faked! "differs" in process.rs DuplicateHandle
-            // ("DuplicateHandle of an event, semaphore or thread"). Either way it stays open
-            // once the first is closed.)
+            // A handle of its own: it stays open once the first is closed.
+            assert_ne!(dup, handle);
             assert!(super::CloseHandle(ctx, handle));
             for round in 0..2 {
                 assert!(super::SetEvent(ctx, dup), "round {round}");
@@ -311,11 +309,11 @@ fn registration_holds_its_object() {
                 });
             }
             assert!(super::CloseHandle(ctx, dup));
-            // (Handles here are their objects' keys: the registration's own reference.)
-            assert!(super::lock().objects.get(handle).is_some());
+            // The registration's own reference keeps the object, under its first handle's number.
+            assert!(super::lock().objects.object(handle).is_some());
             assert!(super::UnregisterWait(ctx, w.to_raw()));
             wait_until(ctx, "the object to go", || {
-                super::lock().objects.get(handle).is_none()
+                super::lock().objects.object(handle).is_none()
             });
         },
     );
@@ -344,7 +342,7 @@ fn unregister_from_the_callback() {
                     Ptr::new(WAIT_SLOT),
                     handle,
                     crate::test_util::CALLBACK_2,
-                    complete.to_raw(),
+                    complete.to_raw().into(),
                     u32::MAX,
                     8 | 4,
                 ));
@@ -393,7 +391,7 @@ fn unregister_does_not_wait_for_the_wait_thread() {
                 ctx,
                 never,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0,
             );
@@ -457,7 +455,7 @@ fn wait_without_synchronize_only_times_out() {
                 ctx,
                 opened,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 200,
                 8, // WT_EXECUTEONLYONCE
             );

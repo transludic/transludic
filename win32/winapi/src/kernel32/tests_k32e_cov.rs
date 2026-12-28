@@ -14,8 +14,8 @@ use crate::test_util::{context, in_own_process};
 fn encode_decode_pointer_round_trip() {
     let mut ctx = context();
     for p in [0u32, 1, 0x40_1000, 0x7fff_fffc, 0xffff_ffff] {
-        let e = EncodePointer(&mut ctx, p);
-        assert_eq!(DecodePointer(&mut ctx, e), p);
+        let e = EncodePointer(&mut ctx, p.into());
+        assert_eq!(DecodePointer(&mut ctx, e).0, u64::from(p));
     }
 }
 

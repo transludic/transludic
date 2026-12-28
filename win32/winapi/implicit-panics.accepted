@@ -1379,7 +1379,6 @@ interp.rs::exec_sections::arith::s+8 1
 interp.rs::exec_sections::arith::table+k*40 1
 interp.rs::register_exe::arith::base+0x3c 1
 interp.rs::register_exe::arith::pe+0x50 1
-kernel32/apc.rs::ReadFileEx::arith::lpOverlapped+4 1
 kernel32/apc.rs::ReadFileEx::arith::n+1 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1

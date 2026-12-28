@@ -173,7 +173,7 @@ fn create_thread_fails_when_the_host_cannot_spawn() {
                     Ptr::new(0),
                     0,
                     Ptr::new(0x1100),
-                    Ptr::new(0),
+                    crate::Uptr(0),
                     flags,
                     Ptr::new(0x2000),
                 );
@@ -183,7 +183,7 @@ fn create_thread_fails_when_the_host_cannot_spawn() {
             }
             assert_eq!(lock().objects.iter().count(), objects_before);
             assert_eq!(
-                crate::msvcrt::_beginthreadex(&mut ctx, 0, 0, 0x1100, 0, 0, 0),
+                crate::msvcrt::_beginthreadex(&mut ctx, 0, 0, 0x1100, crate::Uptr(0), 0, 0),
                 0
             );
         },
@@ -337,7 +337,10 @@ fn open_event_finds_a_named_event() {
             assert!(!e.is_null());
             set_last_error(0xdeadbeef);
             let h = OpenEventA(&mut ctx, 0x1f0003, false, 0x2000);
-            assert_eq!(h, e.to_raw());
+            assert!(
+                h != 0 && h != e.to_raw(),
+                "a handle of its own (issue 3590)"
+            );
             assert!(SetEvent(&mut ctx, crate::HANDLE::from_raw(h)));
             assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
             assert_eq!(

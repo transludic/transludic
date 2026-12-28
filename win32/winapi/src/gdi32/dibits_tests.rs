@@ -454,7 +454,7 @@ fn get_dibits_palette_formats_as_wine() {
                 .collect();
             assert!(crate::guest::write_bytes(&mut ctx.memory, DATA, &rows1));
             let mono = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, DATA);
-            let deep = gdi32::CreateCompatibleBitmap(ctx, dc, 16, 16);
+            let deep = gdi32::CreateBitmap(ctx, 16, 16, 1, 32, 0);
             let rows32: Vec<u8> = (0..16)
                 .flat_map(|y| [if y % 2 == 0 { 0xff } else { 0 }; 64])
                 .collect();

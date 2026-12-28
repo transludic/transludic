@@ -592,8 +592,9 @@ fn play_record(ctx: &mut Context, hdc: HDC, ht: u32, mr: u32, handles: u32) -> b
             add_handle(ctx, ht, handles, h);
         }
         rt::CREATEBRUSHINDIRECT => {
-            // LOGBRUSH: lbStyle, lbColor, lbHatch.
-            let lb: Vec<u8> = [u32::from(w(ctx, 0)), c(ctx, 1), u32::from(w(ctx, 3))]
+            // LOGBRUSH: lbStyle, lbColor, lbHatch (a ULONG_PTR: the last 4 bytes are its high
+            // half in a 64-bit program, unread in a 32-bit one).
+            let lb: Vec<u8> = [u32::from(w(ctx, 0)), c(ctx, 1), u32::from(w(ctx, 3)), 0]
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect();

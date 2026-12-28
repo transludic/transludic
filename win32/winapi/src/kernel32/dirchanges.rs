@@ -55,7 +55,8 @@ struct Request {
     len: u32,
     /// The program's OVERLAPPED; 0 for a call without one (it waits on `event` itself).
     ov: u32,
-    /// The event to set on completion: the OVERLAPPED's hEvent, or the waiting call's own.
+    /// The event to set on completion: the OVERLAPPED's hEvent (as event.rs `event_object` gives
+    /// it, so that it is set too when only a duplicate is left), or the waiting call's own.
     event: u32,
     /// The completion routine (an APC to `thread_id`); with one, `event` isn't used.
     routine: u32,
@@ -236,6 +237,7 @@ pub(crate) fn cancel(
     thread: Option<u32>,
     ov: Option<u32>,
 ) -> usize {
+    let handle = crate::handle::key_of(handle);
     if !ANY.load(Ordering::Relaxed) {
         return 0;
     }
@@ -366,7 +368,7 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((req.event, status, bytes));
-        super::event::signal_event(HANDLE::from_raw(req.event));
+        super::event::signal_event_object(req.event);
         return;
     }
     // The IO_STATUS_BLOCK at the start of the OVERLAPPED: Internal, InternalHigh.
@@ -375,11 +377,15 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
     if req.routine != 0 {
         // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
         let error = super::file::status_to_error(status);
-        super::apc::queue(req.thread_id, req.routine, vec![error, bytes, req.ov]);
+        super::apc::queue(
+            req.thread_id,
+            req.routine,
+            vec![error.into(), bytes.into(), req.ov.into()],
+        );
         return;
     }
     if req.event != 0 {
-        super::event::signal_event(HANDLE::from_raw(req.event));
+        super::event::signal_event_object(req.event);
     }
     super::iocb::completed(ctx, handle, req.ov, status, bytes);
 }
@@ -387,6 +393,12 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
 /// Queue a request on `handle`'s watch, making the watch (with this call's filter and subtree
 /// flag) on the first call. Whether `handle` is a directory handle.
 fn queue_request(handle: u32, subtree: bool, filter: u32, req: Request) -> bool {
+    // The watch is the directory object's. (A closed handle names nothing, though a duplicate may
+    // keep the object.)
+    let handle = super::lock()
+        .objects
+        .resolve(HANDLE::from_raw(handle))
+        .to_raw();
     let Some(dir) = super::file::handle_path(handle) else {
         return false;
     };
@@ -456,7 +468,7 @@ pub fn ReadDirectoryChangesW(
         buffer: lpBuffer,
         len: nBufferLength,
         ov: lpOverlapped,
-        event,
+        event: super::event::event_object(event),
         routine,
         thread_id: ctx.thread_id,
     };

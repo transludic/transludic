@@ -1566,6 +1566,7 @@ fn cbt_destroy_allowed(ctx: &mut Context, hwnd: u32) -> bool {
 /// remove_thread_hooks).
 pub(crate) fn thread_ended(ctx: &mut Context, tid: u32) {
     super::hooks::thread_ended(tid);
+    super::extra::close_clipboard_of(ctx, tid);
     for hwnd in windows_with(tid, |w| w.tid) {
         forget_window(ctx, hwnd);
     }
@@ -1996,7 +1997,12 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
         const WS_EX_TOPMOST: u32 = 0x8;
         let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
-        return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
+        let ex_style = fix_exstyle(w.style, value);
+        if ex_style & 0x0008_0000 == 0 {
+            // WS_EX_LAYERED cleared: what SetLayeredWindowAttributes set is gone.
+            super::layered_update::forget_layered_attributes(hwnd.to_raw());
+        }
+        return std::mem::replace(&mut w.ex_style, ex_style);
     }
     if index == GWL_USERDATA {
         // A LONG, sign-extended into the 8 bytes.
@@ -2429,6 +2435,7 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
         return;
     };
     host.hwnd = HWND::from_raw(hwnd);
+    super::vulkan::frame_in(host, windows);
     let (w, h) = (
         rect.right.wrapping_sub(rect.left).max(1) as u32,
         rect.bottom.wrapping_sub(rect.top).max(1) as u32,

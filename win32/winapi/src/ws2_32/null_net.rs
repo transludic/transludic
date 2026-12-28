@@ -153,6 +153,33 @@ fn write_u32(ctx: &mut Context, addr: u32, v: u32) -> bool {
     crate::guest::write_user(&mut ctx.memory, addr, &v.to_le_bytes())
 }
 
+/// The bytes of a ULONG_PTR in an OVERLAPPED: Internal is at 0, InternalHigh at one of these,
+/// Offset at two and hEvent 8 past Offset (32 bytes in a 64-bit program, 20 in a 32-bit one).
+fn ov_ptr(ctx: &Context) -> u32 {
+    crate::guest::ptr_size(ctx)
+}
+
+/// An OVERLAPPED's Internal = `status` and InternalHigh = `bytes`, both whole; false when they
+/// can't be written.
+pub(crate) fn write_iosb(ctx: &mut Context, overlapped: u32, status: u32, bytes: u32) -> bool {
+    let iosb = if ctx.cpu.long_mode() {
+        [
+            u64::from(status).to_le_bytes(),
+            u64::from(bytes).to_le_bytes(),
+        ]
+        .concat()
+    } else {
+        [status.to_le_bytes(), bytes.to_le_bytes()].concat()
+    };
+    crate::guest::write_user(&mut ctx.memory, overlapped, &iosb)
+}
+
+/// hEvent of the OVERLAPPED at `overlapped`; None when it can't be read.
+fn ov_event(ctx: &Context, overlapped: u32) -> Option<u32> {
+    let at = overlapped.checked_add(ov_ptr(ctx).wrapping_mul(2).wrapping_add(8))?;
+    read_u32(ctx, at)
+}
+
 /// socket: a new socket of `type_` (SOCK_STREAM 1: connects are refused).
 // provenance: wine-informed dlls/ws2_32/socket.c WSASocketW
 // Wine: dlls/ws2_32/socket.c WSASocketW (socket_list_add)
@@ -174,17 +201,22 @@ pub(crate) fn open(type_: i32) -> u32 {
 // Wine: dlls/ws2_32/socket.c WS2_recv_base, WS2_sendto (with a completion routine the event is
 // NULL and socket_apc calls it with (NtStatusToWSAError(status), Information, overlapped, 0))
 fn complete(ctx: &mut Context, p: &Pending, status: u32, bytes: u32, error: u32) {
-    let iosb = [status.to_le_bytes(), bytes.to_le_bytes()].concat();
-    if !crate::guest::write_user(&mut ctx.memory, p.overlapped, &iosb) {
+    if !write_iosb(ctx, p.overlapped, status, bytes) {
         crate::guest::bad_pointer("ws2_32 overlapped completion", p.overlapped);
         return;
     }
     if p.routine != 0 {
-        crate::kernel32::queue(p.thread_id, p.routine, vec![error, bytes, p.overlapped, 0]);
-    } else if let Some(event) = p
-        .overlapped
-        .checked_add(16)
-        .and_then(|at| read_u32(ctx, at))
+        crate::kernel32::queue(
+            p.thread_id,
+            p.routine,
+            vec![
+                u64::from(error),
+                u64::from(bytes),
+                u64::from(p.overlapped),
+                0,
+            ],
+        );
+    } else if let Some(event) = ov_event(ctx, p.overlapped)
         && event != 0
     {
         crate::kernel32::signal_event(HANDLE::from_raw(event));
@@ -312,15 +344,11 @@ pub(super) fn recv(ctx: &mut Context, s: u32, count: u32, overlapped: u32, routi
         "ws2_32",
         "overlapped WSARecv on the null network: pending until closesocket (Wine receives from the host's network)"
     );
-    if !crate::guest::write_user(&mut ctx.memory, overlapped, &STATUS_PENDING.to_le_bytes())
-        || !overlapped
-            .checked_add(4)
-            .is_some_and(|at| write_u32(ctx, at, 0))
-    {
+    if !write_iosb(ctx, overlapped, STATUS_PENDING, 0) {
         return fail_with(WSAEFAULT);
     }
     if routine == 0
-        && let Some(event) = overlapped.checked_add(16).and_then(|at| read_u32(ctx, at))
+        && let Some(event) = ov_event(ctx, overlapped)
         && event != 0
     {
         crate::kernel32::ResetEvent(ctx, HANDLE::from_raw(event));
@@ -370,10 +398,11 @@ pub(super) fn send(
         return -1;
     }
     let mut total: u32 = 0;
+    // WSABUF: len u32, then the buffer's pointer: 8 bytes, 16 in a 64-bit program.
+    let stride = crate::guest::ptr_size(ctx).wrapping_mul(2);
     for i in 0..count {
-        // WSABUF (x86): len u32, buf u32.
         let len = i
-            .checked_mul(8)
+            .checked_mul(stride)
             .and_then(|off| buffers.checked_add(off))
             .and_then(|at| read_u32(ctx, at));
         let Some(len) = len else {
@@ -442,7 +471,7 @@ pub(super) fn overlapped_result(
             crate::kernel32::set_last_error(WSA_IO_INCOMPLETE);
             return false;
         }
-        let event = read(ctx, 16).unwrap_or(0);
+        let event = ov_event(ctx, overlapped).unwrap_or(0);
         if event != 0 {
             crate::kernel32::wait_handles(ctx, &[HANDLE::from_raw(event)], false, INFINITE);
         } else {
@@ -451,10 +480,12 @@ pub(super) fn overlapped_result(
         status = read(ctx, 0).unwrap_or(STATUS_CANCELLED);
     }
     if transfer != 0 {
-        write_u32(ctx, transfer, read(ctx, 4).unwrap_or(0));
+        let at = ov_ptr(ctx);
+        write_u32(ctx, transfer, read(ctx, at).unwrap_or(0));
     }
     if flags != 0 {
-        write_u32(ctx, flags, read(ctx, 8).unwrap_or(0));
+        let at = ov_ptr(ctx).wrapping_mul(2);
+        write_u32(ctx, flags, read(ctx, at).unwrap_or(0));
     }
     let (error, ok) = match status {
         0 => (0, true),
@@ -529,10 +560,11 @@ pub(crate) fn ioctl(
                 );
                 return fail_with(WSAEINVAL);
             };
-            if out_size < 4 || !write_u32(ctx, out_buf, addr) {
+            let size = crate::guest::ptr_size(ctx);
+            if out_size < size || !crate::guest::write_ptr(ctx, out_buf, addr.into()) {
                 return fail_with(WSAEFAULT);
             }
-            Some(4)
+            Some(size)
         }
         SIO_GET_INTERFACE_LIST | SIO_ADDRESS_LIST_QUERY => {
             crate::faked::faked!(
@@ -944,18 +976,39 @@ fn fd_set(ctx: &Context, set: u32) -> Option<Vec<u32>> {
         return Some(Vec::new());
     }
     let count = read_u32(ctx, set)?.min(64); // FD_SETSIZE
+    // fd_array is at +4, in a 64-bit program at +8 with 8-byte SOCKETs.
+    let size = crate::guest::ptr_size(ctx);
     (0..count)
         .map(|i| {
-            i.checked_mul(4)
-                .and_then(|o| o.checked_add(4))
-                .and_then(|o| set.checked_add(o))
-                .and_then(|a| read_u32(ctx, a))
+            let at = i
+                .checked_mul(size)
+                .and_then(|o| o.checked_add(size))
+                .and_then(|o| set.checked_add(o))?;
+            let socket = read_u32(ctx, at)?;
+            // A value above 4 GB is no socket (0 is none either).
+            if size == 8 && read_u32(ctx, at.checked_add(4)?)? != 0 {
+                return Some(0);
+            }
+            Some(socket)
         })
         .collect()
 }
 
 fn write_fd_set(ctx: &mut Context, set: u32, socks: &[u32]) {
     if set == 0 {
+        return;
+    }
+    if ctx.cpu.long_mode() {
+        // The padding after fd_count stays as it was.
+        let array: Vec<u8> = socks
+            .iter()
+            .flat_map(|&s| u64::from(s).to_le_bytes())
+            .collect();
+        if let Some(at) = set.checked_add(8)
+            && write_u32(ctx, set, socks.len() as u32)
+        {
+            crate::guest::write_user(&mut ctx.memory, at, &array);
+        }
         return;
     }
     let mut bytes = Vec::with_capacity(socks.len().saturating_add(1).saturating_mul(4));

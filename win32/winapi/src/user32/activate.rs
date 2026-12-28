@@ -497,6 +497,21 @@ fn foreground_thread() -> Option<u32> {
 /// program posts: Wine's internal messages are 0x80000000 and up too). message.rs's
 /// deliver_host_focus takes it before any posted message; wParam: 1 activate, 0 deactivate.
 pub(crate) const WM_HOST_FOCUS: u32 = 0x8000_1626;
+/// The same for the host window's size or state: wParam is what changed (vulkan.rs host_size).
+pub(crate) const WM_HOST_SIZE: u32 = 0x8000_3490;
+
+/// Whether `message` is one of these two.
+pub(crate) fn is_host_change(message: u32) -> bool {
+    matches!(message, WM_HOST_FOCUS | WM_HOST_SIZE)
+}
+
+/// The host change that waited as `msg`, told to the program now.
+pub(crate) fn host_change(ctx: &mut Context, msg: &super::MSG) {
+    match msg.message {
+        WM_HOST_SIZE => super::vulkan::host_size(ctx, msg.wParam),
+        _ => host_focus(ctx, msg.wParam != 0),
+    }
+}
 
 /// After the host's focus loss: the window that was active then, to activate on its return
 /// (0: none was). None: the program has the foreground.

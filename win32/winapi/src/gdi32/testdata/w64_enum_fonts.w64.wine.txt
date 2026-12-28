@@ -1,0 +1,13 @@
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 00006FDB400D0000: builtin
+# oleaut32: build_module Loaded L"C:\\windows\\system32\\oleaut32.dll" at 00006FDB41190000: builtin
+  callback: Tahoma, height 1, lParam 1122334455667788
+EnumFontFamiliesA: 5, called 1
+  callback: Tahoma, height 1, lParam 1122334455667788
+EnumFontFamiliesExA: 5, called 1
+  callback: Tahoma, height 1, lParam 1122334455667788
+stopped: 0, calls 1
+ChangeType I4 from byref: 00000000, vt 3, 040302018700000060aa0f40db6f0000
+ChangeType I4 from a variant's reference: 00000000, vt 3, 07000000222222222222222222222222
+ChangeType I4 to itself: 00000000, vt 3, 07000000222222222222222222222222
+CopyInd from a variant's reference: 00000000, vt 3, 07000000222222222222222222222222

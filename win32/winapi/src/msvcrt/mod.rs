@@ -104,13 +104,23 @@ mod string;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_aligned;
+#[cfg(test)]
+mod tests_crt_edges;
+#[cfg(test)]
 mod tests_crt_misc;
 #[cfg(test)]
 mod tests_path_mbcs;
 #[cfg(test)]
 mod tests_printf_ecvt;
+#[cfg(all(test, feature = "x64"))]
+mod tests_printf_ll_x64;
 #[cfg(test)]
 mod tests_string_bounds;
+#[cfg(all(test, feature = "x64"))]
+mod tests_w64_sizes;
+#[cfg(test)]
+mod tests_w64_sizes_r2;
 #[cfg(test)]
 mod tests_wcsnlen;
 #[cfg(test)]
@@ -126,6 +136,7 @@ mod time_tests;
 mod time_x64_tests;
 mod tz;
 mod undname;
+pub use undname::undname;
 #[cfg(test)]
 mod undname_tests;
 pub mod version;

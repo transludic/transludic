@@ -44,20 +44,28 @@ pub fn GetSystemPowerStatus(ctx: &mut Context, lpSystemPowerStatus: u32) -> bool
 
 /// The SYSTEM_LOGICAL_PROCESSOR_INFORMATION entries for the one CPU GetSystemInfo reports:
 /// its core, its package and NUMA node 0, each with processor mask 1 (24 bytes each on i386:
-/// ProcessorMask, Relationship, a 16-byte union).
-fn processor_entries() -> Vec<u8> {
+/// ProcessorMask, Relationship, a 16-byte union). `long`: a 64-bit program's, 32 bytes each
+/// (mingw's winnt.h declaration: ProcessorMask is a ULONG_PTR and the union, with its
+/// ULONGLONGs, starts at 16).
+fn processor_entries(long: bool) -> Vec<u8> {
     // LOGICAL_PROCESSOR_RELATIONSHIP (winnt.h).
     const RELATION_PROCESSOR_CORE: u32 = 0;
     const RELATION_NUMA_NODE: u32 = 1;
     const RELATION_PROCESSOR_PACKAGE: u32 = 3;
-    let mut out = Vec::with_capacity(72);
+    let mut out = Vec::with_capacity(96);
     for rel in [
         RELATION_PROCESSOR_CORE,
         RELATION_PROCESSOR_PACKAGE,
         RELATION_NUMA_NODE,
     ] {
         out.extend_from_slice(&1u32.to_le_bytes()); // ProcessorMask
+        if long {
+            out.extend_from_slice(&[0u8; 4]); // its upper half
+        }
         out.extend_from_slice(&rel.to_le_bytes());
+        if long {
+            out.extend_from_slice(&[0u8; 4]); // padding
+        }
         out.extend_from_slice(&[0u8; 16]); // Flags 0 / NodeNumber 0
     }
     out
@@ -82,7 +90,7 @@ pub fn GetLogicalProcessorInformation(ctx: &mut Context, Buffer: u32, ReturnLeng
         crate::guest::bad_pointer("GetLogicalProcessorInformation", ReturnLength);
         return false;
     };
-    let entries = processor_entries();
+    let entries = processor_entries(ctx.cpu.long_mode());
     let need = entries.len() as u32;
     crate::guest::write_bytes(&mut ctx.memory, ReturnLength, &need.to_le_bytes());
     if have < need {

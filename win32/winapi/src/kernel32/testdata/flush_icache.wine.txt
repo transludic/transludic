@@ -1,0 +1,17 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B130000: builtin
+own process: 1 3735928559
+own process, all: 1 3735928559
+own process, size 0: 1 3735928559
+own process, NULL with a size: 1 3735928559
+own process, address not mapped: 1 3735928559
+opened own process: 1 3735928559
+opened with query access only: 1 3735928559
+NULL handle: 1 3735928559
+event: 1 3735928559
+closed handle: 1 3735928559
+this thread: 1 3735928559
+before the first run: 1 3735928559
+run: 7
+after a change: 1 3735928559
+run: 9

@@ -197,7 +197,14 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
         BITSPIXEL if palettized() => 8,
         BITSPIXEL => 32,
         PLANES => 1,
-        LOGPIXELSX | LOGPIXELSY => 96,
+        // (96 but in a program that uses Vulkan: Microsoft, GetDeviceCaps: the system DPI.)
+        LOGPIXELSX | LOGPIXELSY => crate::user32::reported_dpi() as i32,
+        HORZRES | DESKTOPHORZRES if crate::user32::uses_vulkan() => {
+            crate::user32::screen().0 as i32
+        }
+        VERTRES | DESKTOPVERTRES if crate::user32::uses_vulkan() => {
+            crate::user32::screen().1 as i32
+        }
         HORZRES | DESKTOPHORZRES => 1024,
         VERTRES | DESKTOPVERTRES => 768,
         VREFRESH => 60,

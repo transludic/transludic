@@ -1,0 +1,119 @@
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 00006F1AD28A0000: builtin
+# advapi32: build_module Loaded L"C:\\windows\\system32\\advapi32.dll" at 00006F1AD48F0000: builtin
+# shell32: build_module Loaded L"C:\\windows\\system32\\shell32.dll" at 00006F1AD3040000: builtin
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 00006F1AD4210000: builtin
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 00006F1AD2A80000: builtin
+SHFILEINFOA: 360 bytes
+  SHFILEINFOA.iIcon +8 (4)
+  SHFILEINFOA.dwAttributes +12 (4)
+  SHFILEINFOA.szDisplayName +16 (260)
+  SHFILEINFOA.szTypeName +276 (80)
+SHFILEINFOW: 696 bytes
+  SHFILEINFOW.szTypeName +536 (160)
+SHELLEXECUTEINFOA: 112 bytes
+  SHELLEXECUTEINFOA.hwnd +8 (8)
+  SHELLEXECUTEINFOA.lpVerb +16 (8)
+  SHELLEXECUTEINFOA.lpFile +24 (8)
+  SHELLEXECUTEINFOA.lpParameters +32 (8)
+  SHELLEXECUTEINFOA.lpDirectory +40 (8)
+  SHELLEXECUTEINFOA.nShow +48 (4)
+  SHELLEXECUTEINFOA.hInstApp +56 (8)
+  SHELLEXECUTEINFOA.lpIDList +64 (8)
+  SHELLEXECUTEINFOA.lpClass +72 (8)
+  SHELLEXECUTEINFOA.hkeyClass +80 (8)
+  SHELLEXECUTEINFOA.dwHotKey +88 (4)
+  SHELLEXECUTEINFOA.hProcess +104 (8)
+SP_DEVICE_INTERFACE_DATA: 32 bytes
+  SP_DEVICE_INTERFACE_DATA.Flags +20 (4)
+  SP_DEVICE_INTERFACE_DATA.Reserved +24 (8)
+SP_DEVICE_INTERFACE_DETAIL_DATA_A: 8 bytes
+SP_DEVICE_INTERFACE_DETAIL_DATA_W: 8 bytes
+SP_DEVINFO_DATA: 32 bytes
+  SP_DEVINFO_DATA.Reserved +24 (8)
+VARIANT: 24 bytes
+  VARIANT.lVal +8 (4)
+  VARIANT.pvRecord +8 (8)
+  VARIANT.pRecInfo +16 (8)
+SAFEARRAY: 32 bytes
+  SAFEARRAY.cbElements +4 (4)
+  SAFEARRAY.cLocks +8 (4)
+  SAFEARRAY.pvData +16 (8)
+  SAFEARRAY.rgsabound +24 (8)
+WSABUF: 16 bytes
+  WSABUF.buf +8 (8)
+fd_set: 520 bytes
+  fd_set.fd_array +8 (512)
+WSAOVERLAPPED: 32 bytes
+  WSAOVERLAPPED.hEvent +24 (8)
+ADDRINFOA: 48 bytes
+  ADDRINFOA.ai_addrlen +16 (8)
+  ADDRINFOA.ai_canonname +24 (8)
+  ADDRINFOA.ai_addr +32 (8)
+  ADDRINFOA.ai_next +40 (8)
+WSADATA: 408 bytes
+  WSADATA.szDescription +16 (257)
+  WSADATA.szSystemStatus +273 (129)
+  WSADATA.iMaxSockets +4 (2)
+  WSADATA.iMaxUdpDg +6 (2)
+  WSADATA.lpVendorInfo +8 (8)
+struct hostent: 32 bytes
+  struct hostent.h_aliases +8 (8)
+  struct hostent.h_addrtype +16 (2)
+  struct hostent.h_length +18 (2)
+  struct hostent.h_addr_list +24 (8)
+struct servent: 32 bytes
+  struct servent.s_aliases +8 (8)
+  struct servent.s_port +24 (2)
+  struct servent.s_proto +16 (8)
+PRINTER_DEFAULTSA: 24 bytes
+  PRINTER_DEFAULTSA.pDevMode +8 (8)
+  PRINTER_DEFAULTSA.DesiredAccess +16 (4)
+ICONINFO: 32 bytes
+  ICONINFO.xHotspot +4 (4)
+  ICONINFO.yHotspot +8 (4)
+  ICONINFO.hbmMask +16 (8)
+  ICONINFO.hbmColor +24 (8)
+DIBSECTION: 104 bytes
+  DIBSECTION.dsBmih +32 (40)
+  DIBSECTION.dsBitfields +72 (12)
+  DIBSECTION.dshSection +88 (8)
+  DIBSECTION.dsOffset +96 (4)
+BITMAP: 32 bytes
+  BITMAP.bmPlanes +16 (2)
+  BITMAP.bmBits +24 (8)
+LOGBRUSH: 16 bytes
+  LOGBRUSH.lbHatch +8 (8)
+COMBOBOXINFO: 64 bytes
+  COMBOBOXINFO.stateButton +36 (4)
+  COMBOBOXINFO.hwndCombo +40 (8)
+  COMBOBOXINFO.hwndItem +48 (8)
+  COMBOBOXINFO.hwndList +56 (8)
+STGMEDIUM: 24 bytes
+  STGMEDIUM.hGlobal +8 (8)
+  STGMEDIUM.pUnkForRelease +16 (8)
+TOKEN_USER: 16 bytes
+TOKEN_GROUPS: 24 bytes
+  TOKEN_GROUPS.Groups +8 (16)
+SID_AND_ATTRIBUTES: 16 bytes
+CryptAcquireContextW: 1, upper half written
+CryptCreateHash: 1, upper half written
+CryptHashData: 1
+CryptGetHashParam: 1, 20 bytes, a999
+CreateDIBSection: 1, upper half written
+GetObject BITMAP: 32, 5x3, stride 20, planes 1 bits 32, pixels the same 1
+GetObject DIBSECTION: 104, header 40, height 3, section 0, offset 0
+GetObject NULL: 32
+CreateDIBSection, 7 bits: 0, upper half written
+GetIconInfo: 1, fIcon 1, mask 1, color 1
+CreateIconIndirect: 1
+SHGetFileInfoA: 1, name "windows", type written 1
+SHGetSpecialFolderLocation: 1, upper half written
+OpenPrinterA, unknown: 0, upper half written
+  last error 1801
+WSAStartup: 0, version 0x202
+getaddrinfo: 1, upper half written
+  family 2, addrlen 16, port 80
+WSASend of 2 buffers: 0, 6 bytes
+select: 1, sender 0, receiver 1
+WSARecv into 2 buffers: 0, 6 bytes "abc" "def"

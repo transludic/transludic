@@ -183,8 +183,8 @@ fn open_file_mapping_a_finds_a_named_mapping() {
 fn encode_decode_pointer_round_trip() {
     let mut ctx = context();
     for p in [0u32, 1, 0x0040_1000, 0xdead_beef, u32::MAX] {
-        let e = EncodePointer(&mut ctx, p);
-        assert_eq!(DecodePointer(&mut ctx, e), p);
+        let e = EncodePointer(&mut ctx, p.into());
+        assert_eq!(DecodePointer(&mut ctx, e).0, u64::from(p));
     }
 }
 

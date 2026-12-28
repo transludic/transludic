@@ -27,7 +27,8 @@ use runtime::Context;
 
 use super::wide::{file_attributes, find_data_w, put_wstr, wstr};
 use crate::{
-    HANDLE, Ptr,
+    HANDLE, Ptr, Uptr,
+    guest::{read_ptr, write_ptr},
     kernel32::{self, Object, find_entries, lock, set_last_error},
 };
 
@@ -38,17 +39,17 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 /// No pointer obfuscation: Encode/DecodePointer are the identity (they only have to round-trip).
 // Wine: dlls/ntdll/rtl.c RtlEncodePointer
 #[win32_derive::dllexport]
-pub fn EncodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
+pub fn EncodePointer(_ctx: &mut Context, Ptr: Uptr) -> Uptr {
     pointer_identity(Ptr)
 }
 // Wine: dlls/ntdll/rtl.c RtlDecodePointer
 #[win32_derive::dllexport]
-pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
+pub fn DecodePointer(_ctx: &mut Context, Ptr: Uptr) -> Uptr {
     pointer_identity(Ptr)
 }
 
 /// Encode/DecodePointer's shared identity, logged once for both.
-fn pointer_identity(ptr: u32) -> u32 {
+fn pointer_identity(ptr: Uptr) -> Uptr {
     // Wine: dlls/ntdll/rtl.c RtlEncodePointer/RtlDecodePointer rotate the pointer XORed with
     // the process cookie; only the round trip is observable to a well-behaved program.
     crate::faked::faked!(
@@ -59,11 +60,31 @@ fn pointer_identity(ptr: u32) -> u32 {
     ptr
 }
 
-/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
+/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero. A 64-bit program's is
+/// 16 bytes: it is zeroed whole, and the list is kept in its first 8 the same way (a program
+/// sees the header only through these functions).
 /// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
 #[win32_derive::dllexport]
 pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(ListHead.wrapping_add(8), 0);
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "InitializeSListHead: a 64-bit SLIST_HEADER holds the list in its first 8 bytes, 32-bit fashion, not in Windows' 16-byte format of depth, sequence and pointer"
+        );
+    }
+}
+
+/// SLIST_ENTRY.Next, a pointer: 8 bytes in a 64-bit program, whose program walks the flushed
+/// entries through them.
+fn set_next(ctx: &mut Context, entry: u32, next: u32) {
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(entry, u64::from(next));
+    } else {
+        ctx.memory.write::<u32>(entry, next);
+    }
 }
 
 // provenance: wine-informed dlls/ntdll/sync.c RtlInterlockedPushEntrySList (lines 1076-1102, 32-bit branch) (borderline: see plans/PROVENANCE_INVENTORY.md)
@@ -77,7 +98,7 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     let mut old = ctx.memory.atomic_load::<u64>(ListHead);
     loop {
         let (first, depth, sequence) = (old as u32, (old >> 32) as u16, (old >> 48) as u16);
-        ctx.memory.write::<u32>(ListEntry, first);
+        set_next(ctx, ListEntry, first);
         let new = ListEntry as u64
             | (depth.wrapping_add(1) as u64) << 32
             | (sequence.wrapping_add(1) as u64) << 48;
@@ -155,7 +176,7 @@ pub(crate) fn slist_push_list(
         let old_first = old as u32;
         let depth = (old >> 32) as u16;
         let sequence = (old >> 48) as u16;
-        ctx.memory.write::<u32>(last, old_first);
+        set_next(ctx, last, old_first);
         let new = u64::from(first)
             | u64::from(depth.wrapping_add(count as u16)) << 32
             | u64::from(sequence.wrapping_add(1)) << 48;
@@ -179,13 +200,25 @@ pub fn InterlockedPushListSListEx(
     slist_push_list(ctx, ListHead, List, ListEnd, Count)
 }
 
+/// (Rtl)InterlockedPushListSList(ListHead, List, ListEnd, Count), given its two declared
+/// parameters. x86 is fastcall: ecx=ListHead, edx=List, and those two are ListEnd and Count. x64
+/// has one calling convention: they are ListHead and List, and ListEnd and Count are in r8 and
+/// r9.
+pub(crate) fn slist_push_list_fastcall(ctx: &mut Context, a: u32, b: u32) -> u32 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let (last, count) = (ctx.cpu64.regs.r8 as u32, ctx.cpu64.regs.r9 as u32);
+        return slist_push_list(ctx, a, b, last, count);
+    }
+    let (list_head, list) = (ctx.cpu.regs.ecx, ctx.cpu.regs.edx);
+    slist_push_list(ctx, list_head, list, a, b)
+}
+
 /// InterlockedPushListSList (x86 fastcall: ecx=ListHead, edx=List, [esp+4]=ListEnd, [esp+8]=Count).
 // Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
 #[win32_derive::dllexport]
 pub fn InterlockedPushListSList(ctx: &mut Context, ListEnd: u32, Count: u32) -> u32 {
-    let list_head = ctx.cpu.regs.ecx;
-    let list = ctx.cpu.regs.edx;
-    slist_push_list(ctx, list_head, list, ListEnd, Count)
+    slist_push_list_fastcall(ctx, ListEnd, Count)
 }
 
 // --- one-time initialization (InitOnce / RtlRunOnce) ----------------------------------------
@@ -207,6 +240,27 @@ fn run_once_status_to_error(status: u32) -> u32 {
     }
 }
 
+/// The INIT_ONCE word (winnt.h RTL_RUN_ONCE: one PVOID, so 8 bytes in a 64-bit program): the
+/// context with the state in its low two bits.
+fn once_load(ctx: &Context, once: u32) -> u64 {
+    if ctx.cpu.long_mode() {
+        ctx.memory.atomic_load::<u64>(once)
+    } else {
+        u64::from(ctx.memory.atomic_load::<u32>(once))
+    }
+}
+
+/// Compare-and-swap of the INIT_ONCE word; whether it was `old`.
+fn once_cas(ctx: &Context, once: u32, old: u64, new: u64) -> bool {
+    if ctx.cpu.long_mode() {
+        ctx.memory.atomic_cas::<u64>(once, old, new).is_ok()
+    } else {
+        ctx.memory
+            .atomic_cas::<u32>(once, old as u32, new as u32)
+            .is_ok()
+    }
+}
+
 /// RtlRunOnceBeginInitialize core state machine.
 // Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
 pub(crate) fn rtl_run_once_begin(
@@ -219,18 +273,18 @@ pub(crate) fn rtl_run_once_begin(
         if flags & RTL_RUN_ONCE_ASYNC != 0 {
             return STATUS_INVALID_PARAMETER;
         }
-        let val = ctx.memory.atomic_load::<u32>(once);
+        let val = once_load(ctx, once);
         if val & 3 != 2 {
             return STATUS_UNSUCCESSFUL;
         }
         if context_ptr != 0 {
-            ctx.memory.write::<u32>(context_ptr, val & !3);
+            write_ptr(ctx, context_ptr, val & !3);
         }
         return STATUS_SUCCESS;
     }
 
     loop {
-        let val = ctx.memory.atomic_load::<u32>(once);
+        let val = once_load(ctx, once);
         match val & 3 {
             0 => {
                 let target = if flags & RTL_RUN_ONCE_ASYNC != 0 {
@@ -238,7 +292,21 @@ pub(crate) fn rtl_run_once_begin(
                 } else {
                     1
                 };
-                if ctx.memory.atomic_cas::<u32>(once, 0, target).is_ok() {
+                // The word can be neither 0 nor a state (never initialised: 0x1000, say). Wine
+                // doesn't return from this call then (kernel32/testdata/once_and_fds, rows
+                // "begin, flags 0/2, word 0x1000: no return within 3 s") and Microsoft only asks
+                // for an initialised structure: here the initialisation begins as for 0.
+                if once_cas(ctx, once, val, target) {
+                    if val != 0 {
+                        crate::faked::hit_dyn(
+                            "differs",
+                            "ntdll",
+                            &format!(
+                                "RtlRunOnceBeginInitialize: uninitialised word {val:#x} taken \
+                                 as 0 (Wine doesn't return)"
+                            ),
+                        );
+                    }
                     return STATUS_PENDING;
                 }
             }
@@ -251,13 +319,13 @@ pub(crate) fn rtl_run_once_begin(
                 }
                 let _ = crate::gil::wait_until(
                     None,
-                    || (ctx.memory.atomic_load::<u32>(once) & 3 != 1).then_some(()),
+                    || (once_load(ctx, once) & 3 != 1).then_some(()),
                     || None,
                 );
             }
             2 => {
                 if context_ptr != 0 {
-                    ctx.memory.write::<u32>(context_ptr, val & !3);
+                    write_ptr(ctx, context_ptr, val & !3);
                 }
                 return STATUS_SUCCESS;
             }
@@ -274,7 +342,7 @@ pub(crate) fn rtl_run_once_begin(
 
 /// RtlRunOnceComplete core state machine.
 // Wine: dlls/ntdll/sync.c RtlRunOnceComplete
-pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
+pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, context: u64) -> u32 {
     if context & 3 != 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -288,10 +356,10 @@ pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, co
     };
 
     loop {
-        let val = ctx.memory.atomic_load::<u32>(once);
+        let val = once_load(ctx, once);
         match val & 3 {
             1 => {
-                if ctx.memory.atomic_cas::<u32>(once, val, new_val).is_ok() {
+                if once_cas(ctx, once, val, new_val) {
                     crate::gil::signal();
                     return STATUS_SUCCESS;
                 }
@@ -300,7 +368,7 @@ pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, co
                 if flags & RTL_RUN_ONCE_ASYNC == 0 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                if ctx.memory.atomic_cas::<u32>(once, val, new_val).is_ok() {
+                if once_cas(ctx, once, val, new_val) {
                     crate::gil::signal();
                     return STATUS_SUCCESS;
                 }
@@ -316,7 +384,7 @@ pub(crate) fn rtl_run_once_execute(
     ctx: &mut Context,
     once: u32,
     func: u32,
-    param: u32,
+    param: u64,
     context_ptr: u32,
 ) -> u32 {
     let ret = rtl_run_once_begin(ctx, once, 0, context_ptr);
@@ -324,13 +392,13 @@ pub(crate) fn rtl_run_once_execute(
         return ret;
     }
     let f = ctx.indirect32(func);
-    let ok = ctx.call_guest(f, &[once, param, context_ptr]);
+    let ok = super::thread::call_with_values(ctx, f, &[once.into(), param, context_ptr.into()]);
     if ok == 0 {
         rtl_run_once_complete(ctx, once, RTL_RUN_ONCE_INIT_FAILED, 0);
         return STATUS_UNSUCCESSFUL;
     }
     let c = if context_ptr != 0 {
-        ctx.memory.read::<u32>(context_ptr)
+        read_ptr(ctx, context_ptr).unwrap_or(0)
     } else {
         0
     };
@@ -340,7 +408,7 @@ pub(crate) fn rtl_run_once_execute(
 // Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
 #[win32_derive::dllexport]
 pub fn InitOnceInitialize(ctx: &mut Context, InitOnce: u32) {
-    ctx.memory.write::<u32>(InitOnce, 0);
+    write_ptr(ctx, InitOnce, 0);
 }
 
 // Wine: dlls/kernelbase/sync.c InitOnceBeginInitialize
@@ -367,8 +435,8 @@ pub fn InitOnceBeginInitialize(
 
 // Wine: dlls/kernelbase/sync.c InitOnceComplete
 #[win32_derive::dllexport]
-pub fn InitOnceComplete(ctx: &mut Context, lpInitOnce: u32, dwFlags: u32, lpContext: u32) -> bool {
-    let status = rtl_run_once_complete(ctx, lpInitOnce, dwFlags, lpContext);
+pub fn InitOnceComplete(ctx: &mut Context, lpInitOnce: u32, dwFlags: u32, lpContext: Uptr) -> bool {
+    let status = rtl_run_once_complete(ctx, lpInitOnce, dwFlags, lpContext.0);
     if status == STATUS_SUCCESS {
         true
     } else {
@@ -383,10 +451,10 @@ pub fn InitOnceExecuteOnce(
     ctx: &mut Context,
     InitOnce: u32,
     InitFn: u32,
-    Parameter: u32,
+    Parameter: Uptr,
     Context: u32,
 ) -> bool {
-    rtl_run_once_execute(ctx, InitOnce, InitFn, Parameter, Context) == STATUS_SUCCESS
+    rtl_run_once_execute(ctx, InitOnce, InitFn, Parameter.0, Context) == STATUS_SUCCESS
 }
 
 // provenance: wine-data dlls/ntdll/unix/system.c init_shared_data_cpuinfo (lines 549-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
@@ -481,15 +549,14 @@ pub fn QueryUnbiasedInterruptTime(ctx: &mut Context, UnbiasedTime: u32) -> bool 
     stored
 }
 
-/// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): the parent's
+/// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, 104 in a 64-bit program; pointers
+/// for strings): the parent's
 /// CreateProcess STARTUPINFO's fields (startinfo.rs); the handles only with STARTF_USESTDHANDLES.
 #[win32_derive::dllexport]
 pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
     // Wine: dlls/kernelbase/process.c GetStartupInfoW stores the structure (a bad pointer
     // faults: guest::bad_pointer) (issue 1086: the store sliced guest memory raw).
-    let (info, len) = super::startinfo::startup_info(ctx, true);
-    let info = info.get(..len).unwrap_or(&info);
-    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo, info) {
+    if !super::startinfo::store_startup_info(ctx, lpStartupInfo, true) {
         crate::guest::bad_pointer("GetStartupInfoW", lpStartupInfo);
     }
 }
@@ -688,6 +755,15 @@ pub(crate) fn memory_status() -> (u32, [u64; 6]) {
     )
 }
 
+/// memory_status for a 64-bit program: the virtual sizes agree with GetSystemInfo's address range.
+pub(crate) fn memory_status64() -> (u32, [u64; 6]) {
+    let (load, mut vals) = memory_status();
+    let total = super::extra::address_space64();
+    vals[4] = total;
+    vals[5] = vals[5].min(total);
+    (load, vals)
+}
+
 /// GlobalMemoryStatusEx. Wine: dlls/kernelbase/memory.c GlobalMemoryStatusEx: a dwLength
 /// other than sizeof(MEMORYSTATUSEX) (64) is ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
@@ -700,7 +776,11 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let (load, vals) = memory_status();
+    let (load, vals) = if ctx.cpu.long_mode() {
+        memory_status64()
+    } else {
+        memory_status()
+    };
     let mut out = Vec::with_capacity(64);
     out.extend(64u32.to_le_bytes());
     out.extend(load.to_le_bytes());
@@ -733,13 +813,32 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
 
 // Wine: dlls/kernelbase/memory.c VirtualLock
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
+pub fn VirtualLock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
+    let size = crate::whole_size(ctx, 1, dwSize);
+    if lock_range_refused(ctx, lpAddress, dwSize, size) {
+        return false;
+    }
+    crate::faked::faked!("kernel32", "VirtualLock succeeds without locking anything");
     true
 }
+
+/// A 64-bit program's size past 4 GB: ERROR_ACCESS_DENIED, unless the range wraps the address
+/// space, which 64-bit Wine accepts (testdata/huge_sizes.w64.wine.txt "VirtualLock huge: 0,
+/// last error 5", "VirtualLock max: not 0"; sizes_more.w64.wine.txt "VirtualUnlock huge/max").
+fn lock_range_refused(ctx: &Context, lpAddress: u32, dwSize: u32, size: u64) -> bool {
+    let refused =
+        ctx.cpu.long_mode() && dwSize == u32::MAX && !super::system::wraps(lpAddress, size);
+    if refused {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+    }
+    refused
+}
+
 // Wine: dlls/kernelbase/memory.c VirtualUnlock
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
-    true
+pub fn VirtualUnlock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
+    let size = crate::whole_size(ctx, 1, dwSize);
+    !lock_range_refused(ctx, lpAddress, dwSize, size)
 }
 
 // --- memory and strings ---------------------------------------------------------------------
@@ -748,7 +847,7 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 /// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
 // Wine: dlls/kernelbase/memory.c LocalAlloc
 #[win32_derive::dllexport(nolock)]
-pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
+pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, #[size_t] uBytes: u32) -> u32 {
     super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
 
@@ -941,7 +1040,7 @@ pub fn LoadLibraryExA(
 
 /// The module whose image holds `addr`: a translated module's (the exe or a DLL), or, for a
 /// program translated as a single exe, the exe's image (its SizeOfImage from the PE header).
-fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
+pub(super) fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
     if let Some(m) = crate::program::module_of(addr) {
         return Some(m.base);
     }
@@ -1997,12 +2096,13 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     let name = name.as_ref()?;
     let mut k = lock();
     let h = *k.names.get(name)?;
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(Object::FileMapping(m)) => {
             m.refs = m.refs.saturating_add(1);
+            let opened = k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h);
             drop(k);
             set_last_error(ERROR_ALREADY_EXISTS);
-            Some(h)
+            Some(opened)
         }
         Some(_) => {
             drop(k);
@@ -2058,16 +2158,6 @@ fn create_file_mapping(
     if flProtect & SEC_IMAGE_FLAG != 0 && matches!(base_protect, 0x04 | 0x40) {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return HANDLE::null();
-    }
-    if super::share::recorded(hFile.to_raw()) {
-        // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
-        // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and
-        // writes to an image mapping's file. share.rs tracks handles, not mappings.
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateFileMapping of a file: later CreateFile opens aren't checked against the mapping (Windows: ERROR_SHARING_VIOLATION / ERROR_USER_MAPPED_FILE)"
-        );
     }
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
@@ -2185,8 +2275,9 @@ fn create_file_mapping(
         None
     };
     drop(f);
+    let file = k.objects.resolve(hFile);
     let h = k.objects.add(Object::FileMapping(FileMapping {
-        file: hFile,
+        file,
         size,
         memory: None,
         protect: base_protect,
@@ -2200,6 +2291,7 @@ fn create_file_mapping(
     // Register the holder before releasing kernel32's lock so no concurrent SetEndOfFile/CloseHandle
     // sees the mapping without its holder (same lock order as event.rs CloseHandle / file.rs SetEndOfFile).
     super::k32file3::mapping_made(h.to_raw(), hFile.to_raw());
+    super::k32file3::mapping_protects(h.to_raw(), image, base_protect);
     drop(k);
     h
 }
@@ -2320,7 +2412,7 @@ fn map_view_internal(
     }
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
+    let Some(Object::File(file)) = k.objects.object_mut(file_h) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return (0, 0);
@@ -2452,7 +2544,9 @@ fn map_view_internal(
     }
     drop(read);
     let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
+    // (The holders go by the mapping's own number, not by a duplicate's or an opened handle.)
+    let mapping = k.objects.resolve(hFileMappingObject).to_raw();
+    super::k32file3::view_mapped(mapping, addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
     let view_len = if layout_image { mapped_len } else { alloc_len };
@@ -2506,6 +2600,40 @@ fn map_view(
     made
 }
 
+/// The bytes a view of the mapping `section` may ask for: the mapping's size, or any number for
+/// an image, whose view is the whole image however many are asked for
+/// (testdata/sizes_order.wine.txt "image view of SizeOfImage + 0x1000: not 0"). None if the
+/// handle isn't a mapping.
+fn section_length(section: HANDLE) -> Option<u64> {
+    match lock().objects.get(section) {
+        Some(Object::FileMapping(m)) => Some(if m.image { u64::MAX } else { m.size }),
+        _ => None,
+    }
+}
+
+/// A view of `size` bytes (0: to the end) at `offset` passes the pages of a section `length`
+/// bytes long.
+fn view_too_long(length: u64, offset: u64, size: u32) -> bool {
+    let pages = length.saturating_add(0xfff) & !0xfff;
+    size != 0 && offset.saturating_add(u64::from(size)) > pages
+}
+
+/// Why MapViewOfFile and MapViewOfFileEx refuse a view: the offset's alignment before the
+/// handle, the handle before the length (testdata/sizes_order.wine.txt "a bad handle, offset
+/// 0x100, 0x1000 bytes: 0, last error 1132"; sizes_more.w64.wine.txt "MapViewOfFile of a bad
+/// handle huge: 0, last error 6"; sizes_plain.wine.txt "MapViewOfFile of 0x10000: 0, last
+/// error 5"; huge_sizes.w64.wine.txt "MapViewOfFile huge: 0, last error 5").
+fn view_refused(section: HANDLE, offset: u64, size: u32) -> bool {
+    let error = match section_length(section) {
+        _ if offset & 0xffff != 0 => 1132, // ERROR_MAPPED_ALIGNMENT
+        None => 6,                         // ERROR_INVALID_HANDLE
+        Some(length) if view_too_long(length, offset, size) => 5, // ERROR_ACCESS_DENIED
+        Some(_) => return false,
+    };
+    set_last_error(error);
+    true
+}
+
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
 #[win32_derive::dllexport(nolock)]
 pub fn MapViewOfFile(
@@ -2514,9 +2642,12 @@ pub fn MapViewOfFile(
     dwDesiredAccess: u32,
     dwFileOffsetHigh: u32,
     dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
+    #[size_t] dwNumberOfBytesToMap: u32,
 ) -> u32 {
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    if view_refused(hFileMappingObject, offset, dwNumberOfBytesToMap) {
+        return 0;
+    }
     map_view(
         ctx,
         hFileMappingObject,
@@ -2536,7 +2667,7 @@ pub fn MapViewOfFileEx(
     dwDesiredAccess: u32,
     dwFileOffsetHigh: u32,
     dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
+    #[size_t] dwNumberOfBytesToMap: u32,
     lpBaseAddress: u32,
 ) -> u32 {
     if lpBaseAddress != 0 && lpBaseAddress & 0xffff != 0 {
@@ -2544,6 +2675,9 @@ pub fn MapViewOfFileEx(
         return 0;
     }
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    if view_refused(hFileMappingObject, offset, dwNumberOfBytesToMap) {
+        return 0;
+    }
     map_view(
         ctx,
         hFileMappingObject,
@@ -2804,7 +2938,7 @@ fn flush_file_view_range(
     };
     let same_file = super::file::handle_path(backing.file_handle.to_raw())
         .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
-    if same_file && let Some(Object::File(file)) = k.objects.get(backing.file_handle) {
+    if same_file && let Some(Object::File(file)) = k.objects.object(backing.file_handle) {
         let mut file = file.get();
         let saved = file.stream_position();
         let written = write_to(&mut file);
@@ -2861,7 +2995,11 @@ fn show_in_other_views(
 // provenance: wine-informed dlls/kernelbase/memory.c FlushViewOfFile
 // Wine: dlls/kernelbase/memory.c FlushViewOfFile; dlls/ntdll/unix/virtual.c NtFlushVirtualMemory
 #[win32_derive::dllexport(nolock)]
-pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToFlush: u32) -> bool {
+pub fn FlushViewOfFile(
+    ctx: &mut Context,
+    lpBaseAddress: u32,
+    #[size_t] dwNumberOfBytesToFlush: u32,
+) -> bool {
     const ERROR_WRITE_FAULT: u32 = 29;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const GUEST_PAGE: u64 = 0x1000;
@@ -3122,9 +3260,7 @@ pub(crate) fn nt_query_section(
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if ret_len != 0 {
-                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &16u32.to_le_bytes());
-            }
+            write_return_length(ctx, ret_len, 16);
             STATUS_SUCCESS
         }
         1 => {
@@ -3170,12 +3306,21 @@ pub(crate) fn nt_query_section(
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if ret_len != 0 {
-                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &48u32.to_le_bytes());
-            }
+            write_return_length(ctx, ret_len, 48);
             STATUS_SUCCESS
         }
         _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// NtQuerySection's PSIZE_T: 8 bytes in a 64-bit program.
+fn write_return_length(ctx: &mut Context, ret_len: u32, value: u64) {
+    if ret_len == 0 {
+        return;
+    }
+    let width = crate::guest::ptr_size(ctx) as usize;
+    if let Some(bytes) = value.to_le_bytes().get(..width) {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, bytes);
     }
 }
 
@@ -3202,7 +3347,8 @@ pub(crate) fn nt_map_view_of_section(
     const STATUS_NO_MEMORY: u32 = 0xc000_0017;
     const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
     const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
-    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_00b8;
+    // testdata/sizes_order.wine.txt "NtMapViewOfSection at 0x1231000: 0xc0000220".
+    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_0220;
     const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
     const AT_ROUND_TO_PAGE: u32 = 0x4000_0000;
     const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
@@ -3217,18 +3363,25 @@ pub(crate) fn nt_map_view_of_section(
     if zero_bits > 21 {
         return STATUS_INVALID_PARAMETER_4;
     }
-    let Some(mut req_base) = crate::guest::bytes(&ctx.memory, base_addr_ptr, 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-    else {
+    // PVOID* and PSIZE_T: 8 bytes each in a 64-bit program.
+    let width = crate::guest::ptr_size(ctx) as usize;
+    let read = |at: u32| -> Option<u64> {
+        let mut value = [0u8; 8];
+        let bytes = crate::guest::bytes(&ctx.memory, at, width)?;
+        for (d, b) in value.get_mut(..width)?.iter_mut().zip(bytes) {
+            *d = *b;
+        }
+        Some(u64::from_le_bytes(value))
+    };
+    let (Some(base), Some(size)) = (read(base_addr_ptr), read(view_size_ptr)) else {
         return STATUS_ACCESS_VIOLATION;
     };
-    let Some(req_size) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-    else {
-        return STATUS_ACCESS_VIOLATION;
+    // Nothing is mapped above 4 GB.
+    let Ok(mut req_base) = u32::try_from(base) else {
+        return STATUS_CONFLICTING_ADDRESSES;
     };
+    // A view of 4 GB or more is longer than any mapping.
+    let req_size = u32::try_from(size).unwrap_or(u32::MAX);
     if zero_bits != 0 && req_base != 0 && (req_base >> (32u32.saturating_sub(zero_bits))) != 0 {
         return STATUS_INVALID_PARAMETER_4;
     }
@@ -3251,6 +3404,11 @@ pub(crate) fn nt_map_view_of_section(
     } else {
         0
     };
+    // Before the protection (testdata/sizes_last.wine.txt "NtMapViewOfSection at offset 0x100,
+    // protection 0x77: c0000220").
+    if offset & u64::from(align_mask) != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
     let desired_access = match protect & 0xff {
         0x01 => 0,    // PAGE_NOACCESS
         0x02 => 0x04, // PAGE_READONLY -> FILE_MAP_READ
@@ -3262,6 +3420,11 @@ pub(crate) fn nt_map_view_of_section(
         0x80 => 0x21, // PAGE_EXECUTE_WRITECOPY
         _ => return STATUS_INVALID_PAGE_PROTECTION,
     };
+
+    // testdata/sizes_plain.wine.txt "NtMapViewOfSection of 0x10000: 0xc000001f".
+    if section_length(section).is_some_and(|length| view_too_long(length, offset, req_size)) {
+        return 0xc000_001f; // STATUS_INVALID_VIEW_SIZE
+    }
 
     let pe_info = {
         let k = lock();
@@ -3291,9 +3454,13 @@ pub(crate) fn nt_map_view_of_section(
         };
     }
 
-    if !crate::guest::write_bytes(&mut ctx.memory, base_addr_ptr, &addr.to_le_bytes())
-        || !crate::guest::write_bytes(&mut ctx.memory, view_size_ptr, &mapped_len.to_le_bytes())
-    {
+    let mut write = |at: u32, value: u32| {
+        u64::from(value)
+            .to_le_bytes()
+            .get(..width)
+            .is_some_and(|b| crate::guest::write_bytes(&mut ctx.memory, at, b))
+    };
+    if !write(base_addr_ptr, addr) || !write(view_size_ptr, mapped_len) {
         UnmapViewOfFile(ctx, addr);
         return STATUS_ACCESS_VIOLATION;
     }
@@ -3366,7 +3533,8 @@ mod tests {
                 assert!(!h1.is_null());
                 assert_eq!(crate::kernel32::last_error(), 0);
                 let h2 = create(&mut ctx, 0x1000);
-                assert_eq!(h2, h1);
+                assert!(!h2.is_null());
+                assert_ne!(h2, h1, "a handle of its own (issue 3590)");
                 assert_eq!(crate::kernel32::last_error(), ERROR_ALREADY_EXISTS);
 
                 let view = MapViewOfFile(&mut ctx, h1, 6, 0, 0, 0);

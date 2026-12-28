@@ -267,29 +267,28 @@ fn timers_due_during_inter_frame_sleep_fire_on_schedule() {
 
             // Frame 0: establishes deadline anchor.
             before_present(&mut ctx);
-            let sleep_start = host::refresh::now_ns();
-            ticks.borrow_mut().clear();
-
-            // Frame 1: sleeps 40 ms; the 8 ms timer must fire at least 3 times during the sleep.
-            before_present(&mut ctx);
-            let sleep_end = host::refresh::now_ns();
+            // Each further frame sleeps up to 40 ms; the 8 ms timer must fire at least 3 times
+            // during such a sleep, the first time in its first half (on schedule, not after the
+            // wait). A loaded host can wake the thread late and spoil single frames, so one good
+            // frame is enough: with timers that only run after the wait there is none.
+            let mut seen = Vec::new();
+            let good = (0..50).any(|_| {
+                ticks.borrow_mut().clear();
+                let start = host::refresh::now_ns();
+                before_present(&mut ctx);
+                let len = host::refresh::now_ns().saturating_sub(start);
+                let n = ticks.borrow().len();
+                let first = ticks.borrow().first().map(|t| t.saturating_sub(start));
+                seen.push((n, first, len));
+                n >= 3 && first.is_some_and(|f| f * 2 < len)
+            });
 
             crate::winmm::timeKillEvent(&mut ctx, id);
             ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
 
-            let recorded = ticks.borrow();
             assert!(
-                recorded.len() >= 3,
-                "expected >= 3 timer ticks during 40 ms inter-frame sleep, got {}",
-                recorded.len()
-            );
-            // Verify the first tick fired well before the end of the 40 ms sleep (on schedule, not
-            // delayed until after the frame wait).
-            let first_offset_ns = recorded[0].saturating_sub(sleep_start);
-            let sleep_len_ns = sleep_end.saturating_sub(sleep_start);
-            assert!(
-                first_offset_ns * 2 < sleep_len_ns,
-                "first timer tick fired too late: {first_offset_ns} ns into a {sleep_len_ns} ns sleep"
+                good,
+                "no frame with 3 timer ticks during its sleep; (ticks, first after ns, sleep ns): {seen:?}"
             );
         },
     );

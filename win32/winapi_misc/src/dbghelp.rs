@@ -16,6 +16,9 @@
 
 #![allow(non_snake_case)]
 
+mod undecorate;
+pub use undecorate::*;
+
 use runtime::Context;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -564,3 +567,6 @@ mod stackwalk_tests;
 #[cfg(test)]
 #[path = "dbghelp_search_path_tests.rs"]
 mod search_path_tests;
+#[cfg(test)]
+#[path = "dbghelp/tests_undecorate.rs"]
+mod tests_undecorate;

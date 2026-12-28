@@ -24,6 +24,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::Uptr;
 use crate::ws2_32;
 use runtime::Context;
 use std::sync::LazyLock;
@@ -107,16 +108,23 @@ fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
             (version & 0xffff) as u16
         };
         let (max_sockets, max_udp): (u16, u16) = if major == 1 { (32767, 65467) } else { (0, 0) };
-        // WSADATA (x86) offsets: wVersion 0, wHighVersion 2, szDescription[257] 4,
+        // WSADATA offsets: wVersion 0, wHighVersion 2, szDescription[257] 4,
         // szSystemStatus[129] 261, iMaxSockets 390, iMaxUdpDg 392, lpVendorInfo 396. Wine
-        // strcpy()s the strings, so the bytes after each NUL stay as they were.
+        // strcpy()s the strings, so the bytes after each NUL stay as they were. A 64-bit
+        // program's order differs: the two maxima at 4 and 6, lpVendorInfo at 8, the strings at
+        // 16 and 273 (gdi32's testdata/layouts3.w64.wine.txt "WSADATA").
+        let [description, status, sockets, udp] = if ctx.cpu.long_mode() {
+            [16, 273, 4, 6]
+        } else {
+            [4, 261, 390, 392]
+        };
         let fields: [(u32, &[u8]); 6] = [
             (0, &w_version.to_le_bytes()),
             (2, &0x0202u16.to_le_bytes()),
-            (4, b"WinSock 2.0\0"),
-            (261, b"Running\0"),
-            (390, &max_sockets.to_le_bytes()),
-            (392, &max_udp.to_le_bytes()),
+            (description, b"WinSock 2.0\0"),
+            (status, b"Running\0"),
+            (sockets, &max_sockets.to_le_bytes()),
+            (udp, &max_udp.to_le_bytes()),
         ];
         for (offset, bytes) in fields {
             let written = data
@@ -750,8 +758,10 @@ pub fn WSAAsyncGetHostByName(
 
 /// Bytes of the hostent WSAAsyncGetHostByName copies for the null network's "localhost", with nothing
 /// between the parts: the 16-byte hostent, the name with its NUL (10), the empty alias list (4), the
-/// address list (8) and the address (4).
+/// address list (8) and the address (4). In a 64-bit program the hostent is 32 bytes (h_aliases
+/// 8, h_addrtype 16, h_length 18, h_addr_list 24) and the lists' pointers 8 each.
 const ASYNC_HOSTENT_LEN: u32 = 42;
+const ASYNC_HOSTENT_LEN_64: u32 = 70;
 const WSAENOBUFS: u32 = 10055;
 
 /// WSAAsyncGetHostByName on the null network: every name is "localhost", 127.0.0.1, as
@@ -760,18 +770,34 @@ const WSAENOBUFS: u32 = 10055;
 /// MAKELPARAM(bytes needed, WSAENOBUFS). The layout and these two replies are not compared with a
 /// Windows or Wine run.
 fn async_localhost(ctx: &mut Context, hWnd: u32, wMsg: u32, buf: u32, buflen: i32) -> u32 {
-    let len = ASYNC_HOSTENT_LEN;
+    let wide = ctx.cpu.long_mode();
+    let len = if wide {
+        ASYNC_HOSTENT_LEN_64
+    } else {
+        ASYNC_HOSTENT_LEN
+    };
     let reply = if u32::try_from(buflen).is_ok_and(|n| n >= len) {
-        let at = |off: u32| buf.wrapping_add(off).to_le_bytes();
+        // A pointer to `off` in the buffer, and a NULL one.
+        let size = crate::guest::ptr_size(ctx) as usize;
+        let pointer = |v: u32| u64::from(v).to_le_bytes().into_iter().take(size);
+        let at = |off: u32| pointer(buf.wrapping_add(off));
+        let [name, aliases, list, addr] = if wide {
+            [32, 42, 50, 66]
+        } else {
+            [16, 26, 30, 38]
+        };
         let mut data = Vec::with_capacity(len as usize);
-        data.extend_from_slice(&at(16)); // h_name
-        data.extend_from_slice(&at(26)); // h_aliases
+        data.extend(at(name)); // h_name
+        data.extend(at(aliases)); // h_aliases
         data.extend_from_slice(&[2, 0, 4, 0]); // h_addrtype AF_INET, h_length 4
-        data.extend_from_slice(&at(30)); // h_addr_list
+        if wide {
+            data.extend_from_slice(&[0; 4]);
+        }
+        data.extend(at(list)); // h_addr_list
         data.extend_from_slice(b"localhost\0");
-        data.extend_from_slice(&0u32.to_le_bytes()); // no aliases
-        data.extend_from_slice(&at(38)); // the one address
-        data.extend_from_slice(&0u32.to_le_bytes()); // list end
+        data.extend(pointer(0)); // no aliases
+        data.extend(at(addr)); // the one address
+        data.extend(pointer(0)); // list end
         data.extend_from_slice(&[127, 0, 0, 1]);
         if crate::guest::write_user(&mut ctx.memory, buf, &data) {
             len
@@ -821,21 +847,35 @@ fn localhost_hostent(ctx: &mut Context) -> u32 {
         return h;
     }
     // hostent (16 bytes): h_name, h_aliases, h_addrtype (u16), h_length (u16), h_addr_list;
-    // then the name, the alias list (empty), the address list and the address.
+    // then the name, the alias list (empty), the address list and the address. A 64-bit
+    // program's hostent is 32 bytes and its pointers 8.
     let h = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, 64);
-    let (name, aliases, list, addr) = (h + 16, h + 28, h + 32, h + 40);
-    ctx.memory[h..][..64].fill(0);
+        .alloc(&mut ctx.memory, 80);
+    let [name, aliases, list, addr] = if ctx.cpu.long_mode() {
+        [32, 48, 56, 72]
+    } else {
+        [16, 28, 32, 40]
+    };
+    let (name, aliases, list, addr) = (
+        h.wrapping_add(name),
+        h.wrapping_add(aliases),
+        h.wrapping_add(list),
+        h.wrapping_add(addr),
+    );
+    crate::guest::fill(&mut ctx.memory, h, 80, 0);
     for (i, &b) in b"localhost\0".iter().enumerate() {
         ctx.memory.write::<u8>(name + i as u32, b);
     }
-    ctx.memory.write::<u32>(h, name);
-    ctx.memory.write::<u32>(h + 4, aliases);
-    ctx.memory.write::<u16>(h + 8, 2); // AF_INET
-    ctx.memory.write::<u16>(h + 10, 4);
-    ctx.memory.write::<u32>(h + 12, list);
-    ctx.memory.write::<u32>(list, addr);
+    let size = crate::guest::ptr_size(ctx);
+    let at = |field: u32| h.wrapping_add(field);
+    crate::guest::write_ptr(ctx, h, name.into());
+    crate::guest::write_ptr(ctx, at(size), aliases.into());
+    ctx.memory.write::<u16>(at(size.wrapping_mul(2)), 2); // AF_INET
+    ctx.memory
+        .write::<u16>(at(size.wrapping_mul(2).wrapping_add(2)), 4);
+    crate::guest::write_ptr(ctx, at(size.wrapping_mul(3)), list.into());
+    crate::guest::write_ptr(ctx, list, addr.into());
     ctx.memory
         .write::<u32>(addr, u32::from_le_bytes([127, 0, 0, 1]));
     HOSTENT.store(h, Ordering::Relaxed);
@@ -845,7 +885,7 @@ fn localhost_hostent(ctx: &mut Context) -> u32 {
 // provenance: wine-data/fact dlls/wsock32/wsock32.spec __WSAFDIsSet
 // Wine: dlls/wsock32/wsock32.spec __WSAFDIsSet (forwarded to ws2_32.__WSAFDIsSet; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
-pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+pub fn __WSAFDIsSet(ctx: &mut Context, fd: Uptr, set: u32) -> i32 {
     ws2_32::__WSAFDIsSet(ctx, fd, set)
 }
 
@@ -853,7 +893,7 @@ pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
 // Wine: dlls/wsock32/wsock32.spec __WSAFDIsSet (forwarded to ws2_32.__WSAFDIsSet; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 /// __WSAFDIsSet by ordinal (151; Halo): ws2_32's.
 #[win32_derive::dllexport]
-pub fn ordinal151(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+pub fn ordinal151(ctx: &mut Context, fd: Uptr, set: u32) -> i32 {
     __WSAFDIsSet(ctx, fd, set)
 }
 
@@ -867,6 +907,12 @@ mod tests;
 
 #[cfg(test)]
 mod tests_startup;
+
+#[cfg(test)]
+mod tests_w64;
+
+#[cfg(test)]
+mod tests_w64_review1;
 
 #[cfg(test)]
 mod tests_default_net;

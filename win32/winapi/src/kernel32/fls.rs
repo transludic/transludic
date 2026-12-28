@@ -9,6 +9,7 @@
 
 use runtime::Context;
 
+use crate::Uptr;
 use crate::fxhash::FxHashMap as HashMap;
 use crate::kernel32::set_last_error;
 
@@ -26,7 +27,7 @@ struct Fls {
     /// The highest index handed out so far (FlsFree refuses above it, as Wine's).
     high: u32,
     /// Each thread's values (a thread has them once it allocated or set one, Wine's FlsSlots).
-    values: HashMap<u32, HashMap<u32, u32>>,
+    values: HashMap<u32, HashMap<u32, u64>>,
 }
 
 impl Fls {
@@ -41,7 +42,7 @@ impl Fls {
 
     /// Free `index`: the callback and each thread's non-null value it is to be called with.
     // Wine: dlls/ntdll/thread.c RtlFlsFree
-    fn free(&mut self, index: u32) -> Option<(u32, Vec<u32>)> {
+    fn free(&mut self, index: u32) -> Option<(u32, Vec<u64>)> {
         if index == 0 || index > self.high {
             return None;
         }
@@ -56,7 +57,7 @@ impl Fls {
     }
 
     // Wine: dlls/ntdll/thread.c RtlFlsSetValue (any index below the maximum, allocated or not)
-    fn set(&mut self, thread: u32, index: u32, value: u32) -> bool {
+    fn set(&mut self, thread: u32, index: u32, value: u64) -> bool {
         if index == 0 || index >= MAX_FLS_DATA_COUNT {
             return false;
         }
@@ -65,7 +66,7 @@ impl Fls {
     }
 
     // Wine: dlls/ntdll/thread.c RtlFlsGetValue
-    fn get(&self, thread: u32, index: u32) -> Option<u32> {
+    fn get(&self, thread: u32, index: u32) -> Option<u64> {
         if index == 0 || index >= MAX_FLS_DATA_COUNT {
             return None;
         }
@@ -75,11 +76,11 @@ impl Fls {
 
     /// A thread ends: its (callback, value) pairs to call, and its values gone.
     // Wine: dlls/ntdll/thread.c RtlProcessFlsData (flag 1: the callbacks)
-    fn thread_ended(&mut self, thread: u32) -> Vec<(u32, u32)> {
+    fn thread_ended(&mut self, thread: u32) -> Vec<(u32, u64)> {
         let Some(values) = self.values.remove(&thread) else {
             return Vec::new();
         };
-        let mut calls: Vec<(u32, u32)> = values
+        let mut calls: Vec<(u32, u64)> = values
             .into_iter()
             .filter(|&(_, v)| v != 0)
             .filter_map(|(i, v)| Some((*self.slots.get(&i)?, v)))
@@ -99,9 +100,9 @@ fn fls<R>(f: impl FnOnce(&mut Fls) -> R) -> R {
 }
 
 /// Call an FLS callback (PFLS_CALLBACK_FUNCTION, stdcall) with a value.
-fn call(ctx: &mut Context, callback: u32, value: u32) {
+fn call(ctx: &mut Context, callback: u32, value: u64) {
     let f = ctx.indirect32(callback);
-    ctx.call_guest(f, &[value]);
+    super::thread::call_with_values(ctx, f, &[value]);
 }
 
 // Wine: dlls/kernelbase/thread.c FlsAlloc (dlls/ntdll/thread.c RtlFlsAlloc)
@@ -136,15 +137,15 @@ pub fn FlsFree(ctx: &mut Context, dwFlsIndex: u32) -> bool {
 // Wine: dlls/kernelbase/thread.c FlsGetValue (dlls/ntdll/thread.c RtlFlsGetValue)
 // Lock-free in parallel mode (nolock, issue 2011): FLS has its own Mutex.
 #[win32_derive::dllexport(nolock)]
-pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> u32 {
+pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> Uptr {
     match fls(|f| f.get(ctx.thread_id, dwFlsIndex)) {
         Some(v) => {
             set_last_error(0); // ERROR_SUCCESS, as kernelbase's
-            v
+            Uptr(v)
         }
         None => {
             set_last_error(ERROR_INVALID_PARAMETER);
-            0
+            Uptr(0)
         }
     }
 }
@@ -152,8 +153,8 @@ pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> u32 {
 // Wine: dlls/kernelbase/thread.c FlsSetValue (dlls/ntdll/thread.c RtlFlsSetValue)
 // Lock-free in parallel mode (nolock, issue 2011): FLS has its own Mutex.
 #[win32_derive::dllexport(nolock)]
-pub fn FlsSetValue(ctx: &mut Context, dwFlsIndex: u32, lpFlsData: u32) -> bool {
-    if fls(|f| f.set(ctx.thread_id, dwFlsIndex, lpFlsData)) {
+pub fn FlsSetValue(ctx: &mut Context, dwFlsIndex: u32, lpFlsData: Uptr) -> bool {
+    if fls(|f| f.set(ctx.thread_id, dwFlsIndex, lpFlsData.0)) {
         true
     } else {
         set_last_error(ERROR_INVALID_PARAMETER);

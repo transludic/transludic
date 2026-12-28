@@ -381,7 +381,7 @@ fn register_wait_on_console_input() {
                 crate::Ptr::new(wait),
                 hin,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8
             ));
@@ -408,7 +408,7 @@ fn register_wait_on_console_input() {
                 crate::Ptr::new(wait),
                 hin,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8
             ));
@@ -431,7 +431,7 @@ fn register_wait_on_console_input() {
                 crate::Ptr::new(wait),
                 signalled,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0
             ));
@@ -446,7 +446,7 @@ fn register_wait_on_console_input() {
                 crate::Ptr::new(0),
                 signalled,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0
             ));
@@ -468,7 +468,7 @@ fn register_wait_on_console_input() {
                 crate::Ptr::new(wait),
                 signalled,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0
             ));

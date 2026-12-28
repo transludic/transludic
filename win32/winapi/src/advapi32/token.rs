@@ -360,28 +360,51 @@ pub fn GetTokenInformation(
         }
     };
 
+    // The structures that point at a SID or an ACL, which follows them in the buffer. A 64-bit
+    // program's pointers are 8 bytes, and its SID_AND_ATTRIBUTES (Sid, Attributes) 16, not 8
+    // (mingw's winnt.h declarations).
+    let long = ctx.cpu.long_mode();
+    let word: u32 = if long { 8 } else { 4 };
+    // A pointer to `offset` bytes into the buffer.
+    let pointer = |buf: &mut Vec<u8>, offset: u32| {
+        buf.extend_from_slice(&TokenInformation.wrapping_add(offset).to_le_bytes());
+        if long {
+            buf.extend_from_slice(&[0u8; 4]);
+        }
+    };
+    let sid_and_attributes = |buf: &mut Vec<u8>, offset: u32, attributes: u32| {
+        pointer(buf, offset);
+        buf.extend_from_slice(&attributes.to_le_bytes());
+        if long {
+            buf.extend_from_slice(&[0u8; 4]);
+        }
+    };
+
     let payload: Vec<u8> = match TokenInformationClass {
         TOKEN_USER => {
-            let mut buf = Vec::with_capacity(8usize.saturating_add(USER_ADMIN_SID.len()));
-            buf.extend_from_slice(&TokenInformation.wrapping_add(8).to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            let mut buf = Vec::with_capacity(16usize.saturating_add(USER_ADMIN_SID.len()));
+            sid_and_attributes(&mut buf, word.wrapping_mul(2), 0);
             buf.extend_from_slice(&USER_ADMIN_SID);
             buf
         }
         TOKEN_GROUPS => {
-            // TOKEN_GROUPS: GroupCount (4) + 2 * SID_AND_ATTRIBUTES (16) + ADMINS_SID (16) + EVERYONE_SID (12)
-            let admins_ptr = TokenInformation.wrapping_add(20);
-            let everyone_ptr = admins_ptr.wrapping_add(ADMINS_SID.len() as u32);
+            // TOKEN_GROUPS: GroupCount (a pointer's room) + 2 SID_AND_ATTRIBUTES + ADMINS_SID
+            // (16) + EVERYONE_SID (12); the SIDs start at 20, or 40.
+            let admins_at = word.wrapping_mul(5);
+            let everyone_at = admins_at.wrapping_add(ADMINS_SID.len() as u32);
             let mut buf = Vec::with_capacity(
-                20usize
+                40usize
                     .saturating_add(ADMINS_SID.len())
                     .saturating_add(EVERYONE_SID.len()),
             );
             buf.extend_from_slice(&2u32.to_le_bytes());
-            buf.extend_from_slice(&admins_ptr.to_le_bytes());
-            buf.extend_from_slice(&0x0000_000fu32.to_le_bytes()); // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED|OWNER
-            buf.extend_from_slice(&everyone_ptr.to_le_bytes());
-            buf.extend_from_slice(&0x0000_0007u32.to_le_bytes()); // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED
+            if long {
+                buf.extend_from_slice(&[0u8; 4]);
+            }
+            // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED|OWNER
+            sid_and_attributes(&mut buf, admins_at, 0x0000_000f);
+            // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED
+            sid_and_attributes(&mut buf, everyone_at, 0x0000_0007);
             buf.extend_from_slice(&ADMINS_SID);
             buf.extend_from_slice(&EVERYONE_SID);
             buf
@@ -394,16 +417,16 @@ pub fn GetTokenInformation(
             0u32.to_le_bytes().to_vec()
         }
         TOKEN_OWNER | TOKEN_PRIMARY_GROUP => {
-            let mut buf = Vec::with_capacity(4usize.saturating_add(ADMINS_SID.len()));
-            buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
+            let mut buf = Vec::with_capacity(8usize.saturating_add(ADMINS_SID.len()));
+            pointer(&mut buf, word);
             buf.extend_from_slice(&ADMINS_SID);
             buf
         }
         TOKEN_DEFAULT_DACL => {
             let (sd_block, [_, _, dacl_off]) = security_descriptor(4);
             let acl = sd_block.get(dacl_off as usize..).unwrap_or(&[]);
-            let mut buf = Vec::with_capacity(4usize.saturating_add(acl.len()));
-            buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
+            let mut buf = Vec::with_capacity(8usize.saturating_add(acl.len()));
+            pointer(&mut buf, word);
             buf.extend_from_slice(acl);
             buf
         }
@@ -427,9 +450,9 @@ pub fn GetTokenInformation(
         TOKEN_ELEVATION => 1u32.to_le_bytes().to_vec(),      // TokenIsElevated = 1
         TOKEN_VIRTUALIZATION_ENABLED => 0u32.to_le_bytes().to_vec(),
         TOKEN_INTEGRITY_LEVEL => {
-            let mut buf = Vec::with_capacity(8usize.saturating_add(HIGH_INTEGRITY_SID.len()));
-            buf.extend_from_slice(&TokenInformation.wrapping_add(8).to_le_bytes());
-            buf.extend_from_slice(&0x0000_0060u32.to_le_bytes()); // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+            let mut buf = Vec::with_capacity(16usize.saturating_add(HIGH_INTEGRITY_SID.len()));
+            // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+            sid_and_attributes(&mut buf, word.wrapping_mul(2), 0x0000_0060);
             buf.extend_from_slice(&HIGH_INTEGRITY_SID);
             buf
         }

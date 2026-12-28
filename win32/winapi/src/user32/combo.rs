@@ -1252,7 +1252,8 @@ fn info(hwnd: u32) -> Option<[u32; 13]> {
     ])
 }
 
-/// COMBOBOXINFO (cbSize 52) filled; FALSE for a window that isn't a combo or a short cbSize.
+/// COMBOBOXINFO (cbSize 52; 64 in a 64-bit program, whose window handles are 8 bytes) filled;
+/// FALSE for a window that isn't a combo or a short cbSize.
 fn fill_info(ctx: &mut Context, hwnd: u32, p: u32) -> bool {
     if p == 0 {
         return false;
@@ -1261,11 +1262,24 @@ fn fill_info(ctx: &mut Context, hwnd: u32, p: u32) -> bool {
         crate::guest::bad_pointer("GetComboBoxInfo pcbi", p);
         return false;
     };
-    if size < 52 {
+    let long = ctx.cpu.long_mode();
+    if size < if long { 64 } else { 52 } {
         return false;
     }
     let Some(f) = info(hwnd) else { return false };
-    let b: Vec<u8> = f.iter().take(12).flat_map(|v| v.to_le_bytes()).collect();
+    // From cbSize on: two rectangles and stateButton, then the three windows.
+    let b: Vec<u8> = f
+        .iter()
+        .take(12)
+        .enumerate()
+        .flat_map(|(i, v)| {
+            let window = long && i >= 9;
+            v.to_le_bytes()
+                .into_iter()
+                .chain([0; 4])
+                .take(if window { 8 } else { 4 })
+        })
+        .collect();
     crate::guest::write_user(&mut ctx.memory, p.wrapping_add(4), &b)
 }
 

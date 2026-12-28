@@ -1,0 +1,7 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7ACA0000: builtin
+GetCurrentProcess(): 1, error 0xdeadbeef, process written, system written, a subset 1
+  the system's mask is that of dwNumberOfProcessors: 1
+a thread's handle: 0, error 0x6, process left, system left, a subset 1
+NULL: 0, error 0x6, process left, system left, a subset 1
+0xdead0: 0, error 0x6, process left, system left, a subset 1
