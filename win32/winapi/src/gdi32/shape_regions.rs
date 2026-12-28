@@ -14,7 +14,6 @@ use crate::{
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const FLOODFILLBORDER: u32 = 0;
-const FLOODFILLSURFACE: u32 = 1;
 
 /// The most rows or columns of a round shape, and the most pixels ExtFloodFill visits: far past
 /// any screen, and a bound on what a program's numbers can make us reserve.
@@ -22,10 +21,14 @@ const MAX_ROUND: i64 = 1 << 16;
 const MAX_FLOOD: usize = 1 << 28;
 
 /// How far in from the box's left (and right) edge each row of an ellipse `w` by `h` begins
-/// (`w`, `h` at least 2, at most MAX_ROUND): the midpoint walk of the ellipse's outline from the
+/// (`w`, `h` at least 2, at most MAX_ROUND): the midpoint ("Bresenham") walk of the ellipse's outline from the
 /// ends of its horizontal axis towards the ends of the vertical one, a row taking its outermost
 /// column. The walk that reproduces every recorded shape steps to the next row when
 /// 2*err <= dy and to the next column when 2*err >= dx.
+///
+/// The algorithm is Alois Zingl's plotEllipseRect ("A Rasterizing Algorithm for Drawing
+/// Curves", 2012, members.chello.at/easyfilter/Bresenham.pdf); what a row takes and the rows
+/// a thin ellipse has left over are fitted to the recorded shapes.
 fn ellipse_insets(w: i64, h: i64) -> Vec<i64> {
     let (a, b) = (w.saturating_sub(1), h.saturating_sub(1));
     let odd = b & 1;
@@ -244,8 +247,129 @@ pub fn FillRgn(ctx: &mut Context, hdc: HDC, hrgn: HRGN, hbr: HBRUSH) -> bool {
     paint(ctx, hdc, hbr, &r)
 }
 
+/// A band of a region: top, bottom and its columns, left to right.
+type Band = (i32, i32, Vec<(i32, i32)>);
+
+/// The columns in both of two sorted lists of disjoint spans.
+fn both(a: &[(i32, i32)], b: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut out = Vec::new();
+    while let (Some(&(al, ar)), Some(&(bl, br))) = (a.get(i), b.get(j)) {
+        let (left, right) = (al.max(bl), ar.min(br));
+        if left < right {
+            out.push((left, right));
+        }
+        if ar < br {
+            i = i.saturating_add(1);
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// The columns of `a` that aren't in `b` (both sorted and disjoint).
+fn without(a: &[(i32, i32)], b: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut j = 0usize;
+    let mut out = Vec::new();
+    for &(left, right) in a {
+        let mut at = left;
+        while let Some(&(bl, br)) = b.get(j) {
+            if br > at {
+                if bl >= right {
+                    break;
+                }
+                if bl > at {
+                    out.push((at, bl));
+                }
+                at = br;
+                if br >= right {
+                    break;
+                }
+            }
+            j = j.saturating_add(1);
+        }
+        if at < right {
+            out.push((at, right));
+        }
+    }
+    out
+}
+
+/// The columns of the band that holds row `y`, none between bands.
+fn spans_of(bands: &[Band], y: i32) -> &[(i32, i32)] {
+    let i = bands.partition_point(|band| band.1 <= y);
+    match bands.get(i) {
+        Some((top, _, spans)) if *top <= y => spans,
+        _ => &[],
+    }
+}
+
+/// The points of `r` with a neighbour `w` to the left or right, or `h` above or below, outside
+/// it (`w`, `h` not negative), in one walk down the region's bands: combining whole regions
+/// takes time quadratic in their rows.
+fn frame_of(r: &Region, w: i32, h: i32) -> Region {
+    // (A region's rectangles are in order, top to bottom and left to right.)
+    let mut bands: Vec<Band> = Vec::new();
+    for rc in &r.rects {
+        if rc.left >= rc.right || rc.top >= rc.bottom {
+            continue;
+        }
+        match bands.last_mut() {
+            Some(band) if band.0 == rc.top && band.1 == rc.bottom => {
+                band.2.push((rc.left, rc.right))
+            }
+            _ => bands.push((rc.top, rc.bottom, vec![(rc.left, rc.right)])),
+        }
+    }
+    // Where any of the rows y - h, y and y + h changes.
+    let mut ys: Vec<i32> = bands
+        .iter()
+        .flat_map(|band| [band.0, band.1])
+        .flat_map(|y| [y.saturating_sub(h), y, y.saturating_add(h)])
+        .collect();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut out: Vec<Band> = Vec::new();
+    for (&y0, &y1) in ys.iter().zip(ys.iter().skip(1)) {
+        let row = spans_of(&bands, y0);
+        if row.is_empty() {
+            continue;
+        }
+        let moved = |d: i32| -> Vec<(i32, i32)> {
+            row.iter()
+                .map(|&(l, r)| (l.saturating_add(d), r.saturating_add(d)))
+                .collect()
+        };
+        let inner = both(&both(row, &moved(w)), &moved(w.saturating_neg()));
+        let inner = both(&inner, spans_of(&bands, y0.saturating_sub(h)));
+        let inner = both(&inner, spans_of(&bands, y0.saturating_add(h)));
+        let spans = without(row, &inner);
+        if spans.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1 == y0 && last.2 == spans => last.1 = y1,
+            _ => out.push((y0, y1, spans)),
+        }
+    }
+    let rects = out
+        .into_iter()
+        .flat_map(|(top, bottom, spans)| {
+            spans.into_iter().map(move |(left, right)| RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        })
+        .collect();
+    Region { rects }
+}
+
 /// Draws the region's edge, `w` wide at the sides and `h` high at top and bottom: the points of
 /// the region that have a neighbour `w` to the left or right, or `h` above or below, outside it.
+/// FALSE for an empty region.
 ///
 /// Wine: the recorded rows "FrameRgn ...".
 #[win32_derive::dllexport(nolock)]
@@ -256,14 +380,10 @@ pub fn FrameRgn(ctx: &mut Context, hdc: HDC, hrgn: HRGN, hbr: HBRUSH, w: i32, h:
     let Some(r) = region_of(hrgn) else {
         return false;
     };
-    let w = w.saturating_abs();
-    let h = h.saturating_abs();
-    let inner = r
-        .combine(&r.offset(w, 0), RgnOp::And)
-        .combine(&r.offset(w.saturating_neg(), 0), RgnOp::And)
-        .combine(&r.offset(0, h), RgnOp::And)
-        .combine(&r.offset(0, h.saturating_neg()), RgnOp::And);
-    let frame = r.combine(&inner, RgnOp::Diff);
+    if r.rects.is_empty() {
+        return false;
+    }
+    let frame = frame_of(&r, w.saturating_abs(), h.saturating_abs());
     paint(ctx, hdc, hbr, &frame)
 }
 
@@ -321,8 +441,8 @@ fn connected(
 }
 
 /// Fills with the DC's brush from (x, y): with FLOODFILLBORDER the area bounded by `color`,
-/// with FLOODFILLSURFACE the area of that colour. FALSE when (x, y) isn't such a pixel or is
-/// outside the bitmap or clip region, and for another type.
+/// with FLOODFILLSURFACE (and any other type) the area of that colour. FALSE when (x, y) isn't
+/// such a pixel or is outside the bitmap or clip region.
 ///
 /// Wine: the recorded rows "ExtFloodFill ...".
 #[win32_derive::dllexport(nolock)]
@@ -334,7 +454,7 @@ pub fn ExtFloodFill(
     color: u32,
     fill_type: u32,
 ) -> bool {
-    if !known_dc(hdc) || !matches!(fill_type, FLOODFILLBORDER | FLOODFILLSURFACE) {
+    if !known_dc(hdc) {
         return false;
     }
     let (start, rop2, bmp, bk, pin) = {
@@ -382,7 +502,7 @@ pub fn ExtFloodFill(
                 return false;
             };
             let same = super::fill::get_px(bytes, column, bpp) & mask == target & mask;
-            allowed && same == (fill_type == FLOODFILLSURFACE)
+            allowed && same == (fill_type != FLOODFILLBORDER)
         };
         Some(connected(
             w,
@@ -415,4 +535,39 @@ pub fn ExtFloodFill(
     }
     pin.release(ctx);
     filled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same frame by combining whole regions.
+    fn combined(r: &Region, w: i32, h: i32) -> Region {
+        let inner = r
+            .combine(&r.offset(w, 0), RgnOp::And)
+            .combine(&r.offset(-w, 0), RgnOp::And)
+            .combine(&r.offset(0, h), RgnOp::And)
+            .combine(&r.offset(0, -h), RgnOp::And);
+        r.combine(&inner, RgnOp::Diff)
+    }
+
+    #[test]
+    fn the_frame_is_what_combining_the_moved_regions_gives() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let ring = Region::from_rect(rect(0, 0, 30, 20))
+            .combine(&Region::from_rect(rect(8, 5, 14, 9)), RgnOp::Diff);
+        let apart = Region::from_rects(&[rect(0, 0, 5, 5), rect(9, 2, 12, 20), rect(3, 30, 8, 33)]);
+        let round = round_region(0, 0, 41, 27, 41, 27).unwrap_or_default();
+        for r in [ring, apart, round] {
+            assert!(!r.rects.is_empty(), "setup: the shape");
+            for (w, h) in [(0, 0), (1, 1), (3, 2), (0, 4), (5, 0), (50, 50)] {
+                assert_eq!(frame_of(&r, w, h), combined(&r, w, h), "{w},{h} of {r:?}");
+            }
+        }
+    }
 }
