@@ -1,0 +1,17 @@
+# vk_host under the loader's own names, as a library a native program links against in the loader's
+# place: the acceptance programs run on it (deusex-web plans/VULKAN.md section 7). Its own crate, so
+# no other binary carries vk* symbols. Not named libvulkan: it opens the real one by that name.
+[package]
+name = "vk_host_so"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# rlib: without it cargo test builds no library for tests/.
+crate-type = ["cdylib", "rlib"]
+doctest = false
+test = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+log = { workspace = true }
+vk_host = { path = ".." }
