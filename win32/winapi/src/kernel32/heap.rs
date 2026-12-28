@@ -511,9 +511,14 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
     };
     let total = list.len() as u32;
     if total <= NumberOfHeaps {
+        let size = crate::guest::ptr_size(ctx); // sizeof(HANDLE)
         for (i, h) in list.iter().enumerate() {
-            ctx.memory
-                .write::<u32>(ProcessHeaps.wrapping_add(4u32.wrapping_mul(i as u32)), *h);
+            let at = ProcessHeaps.wrapping_add(size.wrapping_mul(i as u32));
+            if !crate::guest::write_handle(ctx, at, *h) {
+                crate::guest::bad_pointer("GetProcessHeaps", at);
+                kernel32::set_last_error(998); // ERROR_NOACCESS
+                return 0;
+            }
         }
     }
     total
@@ -1393,7 +1398,12 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(head) = crate::guest::bytes(&ctx.memory, lpEntry, 12).map(|b| b.to_vec()) else {
+    // PROCESS_HEAP_ENTRY (mingw's minwinbase.h declaration): lpData, cbData, cbOverhead,
+    // iRegionIndex, wFlags, then the union; 28 bytes. A 64-bit program's is 40: lpData is 8
+    // bytes (wFlags at 14, the union at 16), and so are Region's two block pointers.
+    let long = ctx.cpu.long_mode();
+    let head_len = if long { 16 } else { 12 };
+    let Some(head) = crate::guest::bytes(&ctx.memory, lpEntry, head_len).map(|b| b.to_vec()) else {
         crate::guest::bad_pointer("HeapWalk", lpEntry);
         return false;
     };
@@ -1403,7 +1413,7 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
             .map_or(0, u32::from_le_bytes)
     };
     let data = word(0);
-    let flags = (word(8) >> 16) as u16;
+    let flags = (word(head_len.saturating_sub(4)) >> 16) as u16;
     let Some(heap) = usable(hHeap) else {
         // (Not ERROR_NO_MORE_ITEMS for a damaged heap: that is a walk that reached the end.)
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
@@ -1418,15 +1428,23 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
             return false;
         }
     };
-    let mut out = Vec::with_capacity(28);
+    let mut out = Vec::with_capacity(40);
     out.extend_from_slice(&e.data.to_le_bytes());
+    if long {
+        out.extend_from_slice(&[0u8; 4]); // lpData's upper half
+    }
     out.extend_from_slice(&e.size.to_le_bytes());
     out.push(e.overhead);
     out.push(e.region_index);
     out.extend_from_slice(&e.flags.to_le_bytes());
-    if let Some(region) = e.region {
-        for v in region {
-            out.extend_from_slice(&v.to_le_bytes());
+    if let Some([committed, uncommitted, first, last]) = e.region {
+        out.extend_from_slice(&committed.to_le_bytes());
+        out.extend_from_slice(&uncommitted.to_le_bytes());
+        for block in [first, last] {
+            out.extend_from_slice(&block.to_le_bytes());
+            if long {
+                out.extend_from_slice(&[0u8; 4]);
+            }
         }
     }
     if !crate::guest::write_bytes(&mut ctx.memory, lpEntry, &out) {
@@ -1632,7 +1650,7 @@ pub fn HeapQueryInformation(
     HeapHandle: HANDLE,
     HeapInformationClass: u32,
     HeapInformation: u32,
-    HeapInformationLength: u32,
+    HeapInformationLength: crate::Uptr,
     ReturnLength: u32,
 ) -> bool {
     if heap_information_absent("HeapQueryInformation") {
@@ -1647,13 +1665,12 @@ pub fn HeapQueryInformation(
         kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    if ReturnLength != 0
-        && !crate::guest::write_bytes(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
-    {
+    // ReturnLength is a PSIZE_T.
+    if ReturnLength != 0 && !crate::guest::write_ptr(ctx, ReturnLength, 4) {
         crate::guest::bad_pointer("HeapQueryInformation", ReturnLength);
         return false;
     }
-    if HeapInformationLength < 4 {
+    if HeapInformationLength.0 < 4 {
         kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }

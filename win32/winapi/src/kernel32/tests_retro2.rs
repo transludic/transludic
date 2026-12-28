@@ -148,12 +148,14 @@ fn crt_close_counts_duplicates() {
             assert!(fd >= 0);
             let os = crate::msvcrt::_get_osfhandle(&mut ctx, fd);
             assert!(DuplicateHandle(&mut ctx, me, os, me, 0x2500, 0, false, 2));
+            let dup = ctx.memory.read::<u32>(0x2500);
+            assert_ne!(dup, os);
             assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
             put_a(&mut ctx, 0x2600, b"z");
             assert_ne!(
                 WriteFile(
                     &mut ctx,
-                    os,
+                    dup,
                     Ptr::new(0x2600),
                     1,
                     Ptr::new(0x2700),
@@ -161,9 +163,9 @@ fn crt_close_counts_duplicates() {
                 ),
                 0
             );
-            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(os)));
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
             set_last_error(0xdeadbeef);
-            assert!(!CloseHandle(&mut ctx, crate::HANDLE::from_raw(os)));
+            assert!(!CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
             assert_eq!(last_error(), 6);
         },
     );

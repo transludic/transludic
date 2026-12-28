@@ -327,7 +327,9 @@ fn get_full_path_name(
             }
             _ => 0,
         };
-        ctx.memory.write::<u32>(file_part, ptr);
+        if !crate::guest::write_ptr(ctx, file_part, u64::from(ptr)) {
+            crate::guest::bad_pointer("GetFullPathName", file_part);
+        }
     }
     len
 }
@@ -1054,13 +1056,63 @@ pub(crate) const NUMBER_OF_PROCESSORS: u32 = 1;
 /// stepping 3 (runtime ops/misc.rs cpuid; dxdiagn's szProcessorEnglish reads them).
 pub(crate) const PROCESSOR_LEVEL_REVISION: (u16, u16) = (6, 0x0303);
 
+/// lpMinimumApplicationAddress.
+const LOWEST_ADDRESS: u32 = 0x1_0000;
+
+/// A 64-bit program's lpMaximumApplicationAddress: the top of the address space it really has
+/// here, the guest memory (VirtualAlloc places nothing above it). Windows x64 says
+/// 0x7FFF_FFFE_FFFF; a program that took that at its word would reserve or test addresses that
+/// don't exist here.
+fn highest_address64() -> u64 {
+    (runtime::guest_size() as u64).saturating_sub(1)
+}
+
+/// The size of a 64-bit program's address space, from the lowest application address to the
+/// highest (GlobalMemoryStatusEx's ullTotalVirtual).
+pub(crate) fn address_space64() -> u64 {
+    highest_address64().saturating_sub(u64::from(LOWEST_ADDRESS).saturating_sub(1))
+}
+
+/// A 64-bit program's SYSTEM_INFO, 48 bytes (mingw's sysinfoapi.h declaration: the two
+/// addresses and the processor mask are 8 bytes): wProcessorArchitecture 0, dwPageSize 4,
+/// lpMinimumApplicationAddress 8, lpMaximumApplicationAddress 16, dwActiveProcessorMask 24,
+/// dwNumberOfProcessors 32, dwProcessorType 36, dwAllocationGranularity 40, wProcessorLevel 44,
+/// wProcessorRevision 46.
+fn system_info64() -> Vec<u8> {
+    const PROCESSOR_ARCHITECTURE_AMD64: u32 = 9;
+    const PROCESSOR_AMD_X8664: u32 = 8664;
+    let mut out = Vec::with_capacity(48);
+    out.extend(PROCESSOR_ARCHITECTURE_AMD64.to_le_bytes()); // and wReserved
+    out.extend(0x1000u32.to_le_bytes());
+    out.extend(u64::from(LOWEST_ADDRESS).to_le_bytes());
+    out.extend(highest_address64().to_le_bytes());
+    out.extend(1u64.to_le_bytes());
+    out.extend(NUMBER_OF_PROCESSORS.to_le_bytes());
+    out.extend(PROCESSOR_AMD_X8664.to_le_bytes());
+    out.extend(0x1_0000u32.to_le_bytes());
+    out.extend(PROCESSOR_LEVEL_REVISION.0.to_le_bytes());
+    out.extend(PROCESSOR_LEVEL_REVISION.1.to_le_bytes());
+    out
+}
+
 // Wine: dlls/kernelbase/memory.c GetSystemInfo (fields per SYSTEM_INFO)
 #[win32_derive::dllexport]
 pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     let p = lpSystemInfo;
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetSystemInfo: a 64-bit program's lpMaximumApplicationAddress is the top of the guest memory, not Windows' 0x7FFF_FFFE_FFFF"
+        );
+        if !crate::guest::write_user(&mut ctx.memory, p, &system_info64()) {
+            crate::guest::bad_pointer("GetSystemInfo", p);
+        }
+        return;
+    }
     ctx.memory.write::<u32>(p, 0); // PROCESSOR_ARCHITECTURE_INTEL, reserved
     ctx.memory.write::<u32>(p + 4, 0x1000); // dwPageSize
-    ctx.memory.write::<u32>(p + 8, 0x1_0000); // lpMinimumApplicationAddress
+    ctx.memory.write::<u32>(p + 8, LOWEST_ADDRESS); // lpMinimumApplicationAddress
     ctx.memory.write::<u32>(p + 12, 0x7ffe_ffff); // lpMaximumApplicationAddress
     ctx.memory.write::<u32>(p + 16, 1); // dwActiveProcessorMask
     ctx.memory.write::<u32>(p + 20, NUMBER_OF_PROCESSORS);
@@ -1131,7 +1183,7 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
 /// whole (Wine: dlls/kernel32/tests/heap.c test_GlobalMemoryStatus 3672-3685). No 64-bit
 /// program is known to need the low figures of the 32-bit path (issue 457).
 fn memory_status_64(ctx: &mut Context, lpBuffer: u32) {
-    let (load, vals) = super::memory_status();
+    let (load, vals) = super::vista::memory_status64();
     let mut bytes = Vec::with_capacity(56);
     bytes.extend(56u32.to_le_bytes());
     bytes.extend(load.to_le_bytes());
@@ -1352,16 +1404,24 @@ pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMa
     1
 }
 
+/// GetProcessAffinityMask: the one processor GetSystemInfo reports, for this process and its
+/// children. A handle that is no process is ERROR_INVALID_HANDLE and writes nothing.
+// Microsoft: "GetProcessAffinityMask function" (both masks are DWORD_PTR); Wine: its recorded
+// behaviour (testdata/affinity.wine.txt, the same in both widths).
 #[win32_derive::dllexport]
 pub fn GetProcessAffinityMask(
     ctx: &mut Context,
-    _hProcess: u32,
+    hProcess: u32,
     lpProcessAffinityMask: u32,
     lpSystemAffinityMask: u32,
 ) -> bool {
+    if !super::selfproc::is_current(hProcess) && super::child::child_of(hProcess, false).is_none() {
+        set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     for p in [lpProcessAffinityMask, lpSystemAffinityMask] {
-        if p != 0 {
-            ctx.memory.write::<u32>(p, 1);
+        if p != 0 && !crate::guest::write_ptr(ctx, p, 1) {
+            crate::guest::bad_pointer("GetProcessAffinityMask", p);
         }
     }
     true
@@ -1429,24 +1489,30 @@ pub fn ReadProcessMemory(
     hProcess: u32,
     lpBaseAddress: u32,
     lpBuffer: u32,
-    nSize: u32,
+    nSize: crate::Uptr,
     lpNumberOfBytesRead: u32,
 ) -> bool {
+    let count = crate::guest::ptr_size(ctx); // *lpNumberOfBytesRead is a SIZE_T
     // Wine: dlls/ntdll/unix/virtual.c NtReadVirtualMemory checks the buffer first: a NULL (page
     // 0 included) or unmapped one is STATUS_ACCESS_VIOLATION, ERROR_NOACCESS, nothing read.
-    if !guest_range_mapped(lpBuffer, nSize) {
-        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
-            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+    // (A size of 4 GB or more fits in no mapping: it fails the same way, not cut to 32 bits.)
+    let size = u32::try_from(nSize.0).ok();
+    let Some(nSize) = size.filter(|&n| guest_range_mapped(lpBuffer, n)) else {
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         // (The real result, not a stand-in for a fault: no faked line.)
-        log::warn!("ReadProcessMemory: buffer {lpBuffer:#x} ({nSize:#x} bytes) isn't writable");
+        log::warn!(
+            "ReadProcessMemory: buffer {lpBuffer:#x} ({:#x} bytes) isn't writable",
+            nSize.0
+        );
         set_last_error(ERROR_NOACCESS);
         return false;
-    }
+    };
     // Wine: server/process.c DECL_HANDLER(read_process_memory) (PROCESS_VM_READ)
     if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_READ) {
-        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
-            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
@@ -1454,9 +1520,11 @@ pub fn ReadProcessMemory(
     match super::child::suspended_read(hProcess, lpBaseAddress, nSize) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
-            if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {
-                ctx.memory
-                    .write::<u32>(lpNumberOfBytesRead, if ok { nSize } else { 0 });
+            if lpNumberOfBytesRead != 0
+                && mapped(super::mappings().vec(), lpNumberOfBytesRead, count)
+            {
+                let read = if ok { nSize } else { 0 };
+                crate::guest::write_ptr(ctx, lpNumberOfBytesRead, u64::from(read));
             }
             if !ok {
                 set_last_error(ERROR_PARTIAL_COPY);
@@ -1478,8 +1546,8 @@ pub fn ReadProcessMemory(
         log::warn!(
             "ReadProcessMemory({lpBaseAddress:#x}, {lpBuffer:#x}, {nSize:#x}): outside guest memory"
         );
-        if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {
-            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, count) {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         set_last_error(ERROR_PARTIAL_COPY);
         return false;
@@ -1487,9 +1555,93 @@ pub fn ReadProcessMemory(
     let data = ctx.memory[lpBaseAddress..][..nSize as usize].to_vec();
     ctx.memory[lpBuffer..][..nSize as usize].copy_from_slice(&data);
     if lpNumberOfBytesRead != 0 {
-        ctx.memory.write::<u32>(lpNumberOfBytesRead, nSize);
+        crate::guest::write_ptr(ctx, lpNumberOfBytesRead, u64::from(nSize));
     }
     true
+}
+
+/// FlushInstructionCache: nothing is left to do here. The interpreter compares a block's bytes
+/// with memory before it runs it, and the JIT compares its code again after a builtin has
+/// returned (runtime code_epoch.rs), so the bytes the program wrote are what runs next.
+/// Any handle and any range is TRUE, and the last error stays.
+// Microsoft: "FlushInstructionCache function (processthreadsapi.h)"; Wine: its recorded
+// behaviour (flush_icache.wine.txt, flush_icache.w64.wine.txt)
+// provenance: clean Microsoft's documentation and the recordings
+#[win32_derive::dllexport]
+pub fn FlushInstructionCache(
+    _ctx: &mut Context,
+    _hProcess: u32,
+    _lpBaseAddress: crate::Uptr,
+    _dwSize: crate::Uptr,
+) -> bool {
+    true
+}
+
+/// Writing this process's own memory. A handle that is no process is ERROR_INVALID_HANDLE. A
+/// source that can't be read is ERROR_PARTIAL_COPY with a count of 0; a destination that can't
+/// be written (NULL, unmapped, reserved, PAGE_READONLY, PAGE_NOACCESS; an executable page can
+/// be) is ERROR_NOACCESS with the count left as it was. Nothing is written either way. Of an
+/// image's and a view's pages only what VirtualProtect set counts, not the section's own
+/// protection. The memory of a child process isn't written (faked, ERROR_ACCESS_DENIED).
+// Expected values: w64_review1_wine_probe.txt; Wine's test dlls/kernel32/tests/virtual.c
+// ("test invalid source buffers": ERROR_PARTIAL_COPY, 0 written; "test readonly buffers";
+// 0 bytes: TRUE).
+#[win32_derive::dllexport]
+pub fn WriteProcessMemory(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpBaseAddress: u32,
+    lpBuffer: u32,
+    nSize: crate::Uptr,
+    lpNumberOfBytesWritten: u32,
+) -> bool {
+    let done = |ctx: &mut Context, n: u64, error: u32| {
+        if lpNumberOfBytesWritten != 0 {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesWritten, n);
+        }
+        if error != 0 {
+            set_last_error(error);
+        }
+        error == 0
+    };
+    // A refusal that leaves the count alone.
+    let refused = |error: u32| {
+        set_last_error(error);
+        false
+    };
+    if !super::selfproc::is_current(hProcess) && super::child::child_of(hProcess, false).is_none() {
+        return refused(6); // ERROR_INVALID_HANDLE
+    }
+    if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_WRITE) {
+        return done(ctx, 0, 5); // ERROR_ACCESS_DENIED
+    }
+    if !matches!(
+        super::child::suspended_read(hProcess, lpBaseAddress, 0),
+        Err(super::child::Target::Own)
+    ) {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "WriteProcessMemory to a child process: refused"
+        );
+        return done(ctx, 0, 5);
+    }
+    let size = u32::try_from(nSize.0).ok();
+    let Some(nSize) = size.filter(|&n| {
+        guest_range_mapped(lpBuffer, n)
+            && super::vprot::range_allows(lpBuffer, n, false)
+            && !super::system::protect_set_has(lpBuffer, n, &[0x01])
+    }) else {
+        return done(ctx, 0, ERROR_PARTIAL_COPY);
+    };
+    if !guest_range_mapped(lpBaseAddress, nSize)
+        || !super::vprot::range_patchable(lpBaseAddress, nSize)
+        || super::system::protect_set_has(lpBaseAddress, nSize, &[0x01, 0x02])
+        || !crate::guest::copy(&mut ctx.memory, lpBaseAddress, lpBuffer, nSize as usize)
+    {
+        return refused(ERROR_NOACCESS);
+    }
+    done(ctx, u64::from(nSize), 0)
 }
 
 /// OpenEventA: a named event this process made (names are case-sensitive), with one more
@@ -1534,16 +1686,17 @@ fn open_event(name: Option<String>) -> u32 {
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
     };
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(obj @ super::Object::Event(_)) => {
             if let Some(refs) = obj.refs() {
                 *refs = refs.wrapping_add(1);
             }
+            let opened = k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h);
             drop(k);
             if super::xproc::linked() {
                 super::event::note_xproc_named_event();
             }
-            h.to_raw()
+            opened.to_raw()
         }
         _ => {
             drop(k);

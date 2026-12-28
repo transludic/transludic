@@ -422,7 +422,7 @@ fn create_thread_bad_id_pointer() {
         Ptr::new(0),
         0,
         Ptr::new(0x1100),
-        Ptr::new(0),
+        crate::Uptr(0),
         0,
         Ptr::new(PAST),
     );

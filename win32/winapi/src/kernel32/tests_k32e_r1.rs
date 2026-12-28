@@ -174,7 +174,7 @@ fn enum_dir_maps_and_posts() {
         assert_eq!(GetLastError(&mut ctx), ERROR_NOTIFY_ENUM_DIR);
 
         // The same through a completion port.
-        let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), 7, 0);
+        let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), crate::Uptr(7), 0);
         assert!(!port.is_null());
         overlapped(&mut ctx, OV, ev.to_raw());
         assert!(rdc(&mut ctx, hdir, 0x10, DIR_NAME, OV));
@@ -245,7 +245,7 @@ fn cancel_io_cancels_pending_requests() {
             assert_eq!(GetLastError(&mut ctx), ERROR_OPERATION_ABORTED);
 
             // The same through a completion port.
-            let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), 9, 0);
+            let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), crate::Uptr(9), 0);
             assert!(!port.is_null());
             overlapped(&mut ctx, OV, ev.to_raw());
             assert!(rdc(&mut ctx, hdir, BUF_LEN, DIR_NAME, OV));
@@ -443,7 +443,7 @@ fn close_posts_cleanup_packet() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             let (_dir, hdir) = setup(&mut ctx, "winapi-k32r1-closeport");
-            let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), 5, 0);
+            let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), crate::Uptr(5), 0);
             assert!(!port.is_null());
             overlapped(&mut ctx, OV, 0);
             assert!(rdc(&mut ctx, hdir, BUF_LEN, DIR_NAME, OV));

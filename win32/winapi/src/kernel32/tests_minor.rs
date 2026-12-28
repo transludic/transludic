@@ -199,7 +199,7 @@ fn thread_failures_set_wines_errors() {
             init_state(0x40_0000, 0..0);
             let bad = crate::HANDLE::from_raw(0x1234);
             set_last_error(0xdeadbeef);
-            assert_eq!(QueueUserAPC(&mut ctx, 0x1000, bad, 0), 0);
+            assert_eq!(QueueUserAPC(&mut ctx, 0x1000, bad, crate::Uptr(0)), 0);
             assert_eq!(last_error(), 6);
             set_last_error(0xdeadbeef);
             assert!(!GetExitCodeThread(&mut ctx, bad, Ptr::new(0x2000)));
@@ -389,7 +389,10 @@ fn open_file_mapping_finds_named_mappings() {
             );
             assert!(!m.is_null());
             let h = OpenFileMappingW(&mut ctx, 2, false, 0x2000);
-            assert_eq!(h, m.to_raw());
+            assert!(
+                h != 0 && h != m.to_raw(),
+                "a handle of its own (issue 3590)"
+            );
             ctx.memory.write::<u16>(0x2000, b'X' as u16);
             set_last_error(0xdeadbeef);
             assert_eq!(OpenFileMappingW(&mut ctx, 2, false, 0x2000), 0);

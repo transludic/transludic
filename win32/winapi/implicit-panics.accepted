@@ -1379,10 +1379,7 @@ interp.rs::exec_sections::arith::s+8 1
 interp.rs::exec_sections::arith::table+k*40 1
 interp.rs::register_exe::arith::base+0x3c 1
 interp.rs::register_exe::arith::pe+0x50 1
-kernel32/apc.rs::ReadFileEx::arith::lpOverlapped+4 1
 kernel32/apc.rs::ReadFileEx::arith::n+1 1
-kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
-kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1
 kernel32/apc.rs::queue::unwrap::QUEUE.lock().unwrap() 1
 kernel32/apc.rs::run_apcs::unwrap::QUEUE.lock().unwrap() 1
 kernel32/dll.rs::GetModuleFileNameA::arith::lpFilename.addr+iasu32 1
@@ -1400,7 +1397,6 @@ kernel32/event.rs::Timer::check::div::now.wrapping_sub(due)/self.period 1 # Win3
 kernel32/event.rs::WaitNotify::wait::arith::((ms%1000)aslibc::c_long)*1_000_000 1 # ms is a u32: ms % 1000 below 1000, times 1,000,000 fits an i32
 kernel32/event.rs::WaitNotify::wait::arith::(ms/1000) 1 # ms is a u32: ms % 1000 below 1000, times 1,000,000 fits an i32
 kernel32/event.rs::add_ref::arith::*refs+=1 1
-kernel32/event.rs::close_deferred_with::arith::*refs-=1 1 # a live object has refs >= 1: made with 1 or 2, and removed under the same lock when it reaches 0
 kernel32/event.rs::named::arith::*refs+=1 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
 kernel32/event.rs::try_claim::arith::m.count+=1 1
@@ -1450,7 +1446,6 @@ kernel32/file.rs::CloseHandle::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::FindNextFileA::arith::find.index+=1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()+1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()asu32+1 1
-kernel32/file.rs::WriteFile::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::add_path_redirect::unwrap::PATH_REDIRECTS.lock().unwrap() 1
 kernel32/file.rs::drive_letter::index::b[0] 2
 kernel32/file.rs::drive_letter::index::b[1] 1
@@ -1483,7 +1478,6 @@ kernel32/nls.rs::WideCharToMultiByte::arith::lpWideCharStr.addr+2*i 1
 kernel32/nls.rs::cp1252_to_unicode::arith::(b-0x80) 1
 kernel32/nls.rs::cp1252_to_unicode::index::CP1252_HIGH[(b-0x80)asusize] 1
 kernel32/nls.rs::unicode_to_cp1252::arith::0x80+iasu8 1
-kernel32/process.rs::DuplicateHandle::arith::*refs+=1 2 # one per open duplicate, each an entry the program made: far below 2^32
 kernel32/process.rs::align_to_4::arith::(x+4-1) 1
 kernel32/process.rs::kernel32::init_process::arith::(command_line_16.as_ptr()asusize-origin) 1
 kernel32/process.rs::kernel32::init_process::arith::(command_line_8.as_ptr()asusize-origin) 1

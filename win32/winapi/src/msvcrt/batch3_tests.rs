@@ -455,7 +455,7 @@ fn environment_time_version_threads() {
             ));
 
             set_errno0(&mut ctx);
-            let th = _beginthreadex(&mut ctx, 0, 0, 0, 0, 0, E);
+            let th = _beginthreadex(&mut ctx, 0, 0, 0, crate::Uptr(0), 0, E);
             wine(&format!(
                 "_beginthreadex(NULL)={th} errno={}",
                 errno(&mut ctx)
