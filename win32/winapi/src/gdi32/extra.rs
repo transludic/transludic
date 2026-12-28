@@ -341,12 +341,15 @@ pub fn CreateDIBSection(
     // region of their own, page-aligned.
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
     const PAGE_READWRITE: u32 = 4;
-    let pixels = kernel32::VirtualAlloc(
+    // (virtual_alloc_ex: VirtualAlloc itself reads a 64-bit program's size from this call's own
+    // arguments.)
+    let pixels = kernel32::virtual_alloc_ex(
         ctx,
         Ptr::new(0),
         size.max(4),
         MEM_COMMIT_RESERVE,
         PAGE_READWRITE,
+        false,
     );
     if pixels == 0 {
         return HBITMAP::null();

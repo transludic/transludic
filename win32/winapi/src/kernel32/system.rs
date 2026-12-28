@@ -171,7 +171,7 @@ pub(super) fn free_size(addr: u32, size: u64, ty: u32) -> u32 {
 /// last error 87"), within it a lack of memory (sizes_more.w64.wine.txt "reserve of more than
 /// is free: 0, last error 8").
 pub(super) fn refused_size_error(size: u64) -> u32 {
-    // The highest user address of 64-bit Windows is below 0x7fffffff0000.
+    // The bound lies between the two recorded sizes, 0x7f0000000000 (8) and 0x7fffffffffff0000 (87).
     if size >= 0x7fff_ffff_0000 {
         return 87; // ERROR_INVALID_PARAMETER
     }
