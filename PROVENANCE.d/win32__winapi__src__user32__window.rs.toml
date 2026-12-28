@@ -7,6 +7,6 @@ licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 dlls/user32/win.c CloseWindow, OpenIcon"]
 introduced_by = []
 found_by = "review"
-status = "tainted"
-replaced_by = {}
-note = "CloseWindow, OpenIcon follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own"
+status = "replaced"
+replaced_by = { branch = "lane/msg-64" }
+note = "CloseWindow and OpenIcon now call iconic.rs, written clean room from recordings; the rest of the file is wine-informed or its own"

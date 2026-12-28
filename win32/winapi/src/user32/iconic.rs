@@ -100,25 +100,33 @@ pub(crate) fn set_placement(hwnd: u32, normal: RECT, min_pos: Option<(i32, i32)>
     ws.iconic.insert(hwnd, Iconic { normal, min_pos });
 }
 
-/// CloseWindow's work: the window minimized (and shown, if hidden); false for no window.
+/// CloseWindow's work: a top-level window minimized (and shown, if hidden); false, with nothing
+/// done and the last error left alone, for a child, and false for no window (recorded:
+/// testdata/user32_closewindow.wine.txt; for no
+/// window Wine says TRUE and sets ERROR_INVALID_WINDOW_HANDLE, we keep FALSE).
 pub(crate) fn minimize_window(ctx: &mut Context, hwnd: HWND) -> bool {
     let raw = hwnd.to_raw();
     if !super::wnd::is_window(raw) {
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
+    if super::wnd::with_window(hwnd, |w| w.style & WS_CHILD != 0) == Some(true) {
+        return false;
+    }
     super::ShowWindow(ctx, hwnd, SW_MINIMIZE);
     true
 }
 
-/// OpenIcon's work: a minimized window restored; false for no window.
+/// OpenIcon's work: a minimized window restored; false for one that isn't minimized (the last
+/// error left alone) and for no window (recorded: testdata/user32_closewindow.wine.txt).
 pub(crate) fn restore_window(ctx: &mut Context, hwnd: HWND) -> bool {
     if !super::wnd::is_window(hwnd.to_raw()) {
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
-    if super::IsIconic(ctx, hwnd) {
-        super::ShowWindow(ctx, hwnd, SW_RESTORE);
+    if !super::IsIconic(ctx, hwnd) {
+        return false;
     }
+    super::ShowWindow(ctx, hwnd, SW_RESTORE);
     true
 }
