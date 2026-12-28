@@ -143,6 +143,8 @@ pub fn no_entry_stdcall(_: &mut Context) -> Cont {
 }
 
 #[cfg(test)]
+mod tests_messages;
+#[cfg(test)]
 mod tests_review;
 
 #[cfg(test)]

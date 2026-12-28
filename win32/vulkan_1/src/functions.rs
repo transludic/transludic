@@ -122,8 +122,9 @@ fn call(f: u32, what: &str, args: &[u64]) -> Option<u64> {
     }
 }
 
-/// As `call`, with copies in the program's memory: `places` has the arguments that point to them.
-/// `lost` says what the program misses when there is no room for them.
+/// As `call`, with copies in the program's memory if any of it lies above 4 GB: `places` has the
+/// arguments that point to them. `lost` says what the program misses when there is no room for
+/// them.
 fn call_with(
     f: u32,
     what: &str,
@@ -136,6 +137,9 @@ fn call_with(
     if ctx.is_null() {
         skipped(what, &lost());
         return None;
+    }
+    if !low.above {
+        return call(f, what, args);
     }
     // SAFETY: as in `call`.
     let Some(placed) = low.place(unsafe { &mut *ctx }) else {

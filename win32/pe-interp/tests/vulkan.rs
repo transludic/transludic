@@ -224,6 +224,13 @@ fn messages() {
     same("messages");
 }
 
+/// All that such a message has, and VK_EXT_debug_report's strings, on several threads. A message
+/// that the program sends itself comes back as the structure that it sent.
+#[test]
+fn names() {
+    same("names");
+}
+
 /// The one difference is vk_host's, on purpose: the software driver has no depthBounds (feature
 /// 14), and creates the device without it (vk_host/so/tests/programs.rs, `refuse`).
 #[test]

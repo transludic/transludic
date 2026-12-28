@@ -13,6 +13,9 @@ pub struct Low {
     bytes: Vec<u8>,
     /// Where a pointer is, and what it points to.
     pointers: Vec<(usize, usize)>,
+    /// Something copied lies above 4 GB. A message of the program's own does not
+    /// (vkSubmitDebugUtilsMessageEXT): it stays the structure that the program sent.
+    pub above: bool,
 }
 
 impl Low {
@@ -21,6 +24,7 @@ impl Low {
     /// # Safety
     /// They are there.
     unsafe fn add(&mut self, p: *const c_void, size: usize) -> usize {
+        self.above |= u32::try_from(p as u64).is_err();
         self.bytes.resize(self.bytes.len().next_multiple_of(8), 0);
         let at = self.bytes.len();
         let from = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), size) };
