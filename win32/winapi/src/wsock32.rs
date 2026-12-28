@@ -236,7 +236,8 @@ const WSAVERNOTSUPPORTED: u32 = 10092;
 // provenance: wine-informed dlls/ws2_32/socket.c WSAStartup
 // Wine: dlls/ws2_32/socket.c WSAStartup; dlls/ws2_32/tests/protocol.c test_startup
 fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
-    fill_startup(ctx, version, data, false)
+    let wide = ctx.cpu.long_mode();
+    fill_startup(ctx, version, data, wide)
 }
 
 /// null_startup's WSADATA and result, in the 32-bit layout or the 64-bit one (`wide`).
