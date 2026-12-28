@@ -741,6 +741,15 @@ pub(crate) fn memory_status() -> (u32, [u64; 6]) {
     )
 }
 
+/// memory_status for a 64-bit program: the virtual sizes agree with GetSystemInfo's address range.
+pub(crate) fn memory_status64() -> (u32, [u64; 6]) {
+    let (load, mut vals) = memory_status();
+    let total = super::extra::address_space64();
+    vals[4] = total;
+    vals[5] = vals[5].min(total);
+    (load, vals)
+}
+
 /// GlobalMemoryStatusEx. Wine: dlls/kernelbase/memory.c GlobalMemoryStatusEx: a dwLength
 /// other than sizeof(MEMORYSTATUSEX) (64) is ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
@@ -753,13 +762,11 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let (load, mut vals) = memory_status();
-    if ctx.cpu.long_mode() {
-        // ullTotalVirtual and ullAvailVirtual agree with GetSystemInfo's address range.
-        let total = super::extra::address_space64();
-        vals[4] = total;
-        vals[5] = vals[5].min(total);
-    }
+    let (load, vals) = if ctx.cpu.long_mode() {
+        memory_status64()
+    } else {
+        memory_status()
+    };
     let mut out = Vec::with_capacity(64);
     out.extend(64u32.to_le_bytes());
     out.extend(load.to_le_bytes());
@@ -2119,16 +2126,6 @@ fn create_file_mapping(
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return HANDLE::null();
     }
-    if super::share::recorded(hFile.to_raw()) {
-        // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
-        // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and
-        // writes to an image mapping's file. share.rs tracks handles, not mappings.
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateFileMapping of a file: later CreateFile opens aren't checked against the mapping (Windows: ERROR_SHARING_VIOLATION / ERROR_USER_MAPPED_FILE)"
-        );
-    }
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;
@@ -2261,6 +2258,7 @@ fn create_file_mapping(
     // Register the holder before releasing kernel32's lock so no concurrent SetEndOfFile/CloseHandle
     // sees the mapping without its holder (same lock order as event.rs CloseHandle / file.rs SetEndOfFile).
     super::k32file3::mapping_made(h.to_raw(), hFile.to_raw());
+    super::k32file3::mapping_protects(h.to_raw(), image, base_protect);
     drop(k);
     h
 }

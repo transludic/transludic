@@ -3035,17 +3035,23 @@ mod wait_ref_tests {
                 ));
                 let dup = HANDLE::from_raw(ctx.memory.read::<u32>(0x2000));
                 let tid = ctx.thread_id;
-                let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
-                    // Not before the other thread waits: it may start first.
-                    while !test_event_waiters(h).contains(&tid) {
-                        crate::kernel32::Sleep(ctx, 1);
-                    }
-                    assert!(crate::kernel32::CloseHandle(ctx, h));
-                    assert!(SetEvent(ctx, dup));
-                    assert!(crate::kernel32::CloseHandle(ctx, dup));
-                });
+                let (closer, _) =
+                    lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                        // Not before the other thread waits: it may start first.
+                        while !test_event_waiters(h).contains(&tid) {
+                            crate::kernel32::Sleep(ctx, 1);
+                        }
+                        assert!(crate::kernel32::CloseHandle(ctx, h));
+                        assert!(SetEvent(ctx, dup));
+                        assert!(crate::kernel32::CloseHandle(ctx, dup));
+                    });
                 assert_eq!(WaitForSingleObject(&mut ctx, h, INFINITE), WAIT_OBJECT_0);
-                // The waiter's reference was the last: the event is gone now.
+                // The other thread may still hold its duplicate: it closes that after SetEvent.
+                assert_eq!(
+                    WaitForSingleObject(&mut ctx, closer, INFINITE),
+                    WAIT_OBJECT_0
+                );
+                // No handle and no waiter is left: the event is gone now.
                 assert!(lock().objects.object(h).is_none());
             },
         );

@@ -466,19 +466,17 @@ fn differs(what: &str) -> u64 {
         .sum()
 }
 
-/// Two things Windows does to a file that is open, and the hosts here don't, are logged (issue
-/// 3071): a deleted file's name stays taken until its last handle closes (Wine:
-/// dlls/ntdll/tests/file.c 3303-3334, ERROR_ACCESS_DENIED, todo_wine), and a replacing move
-/// over it is refused (the same file, test_file_rename_information, STATUS_ACCESS_DENIED).
-/// Neither is logged for a file nobody has open.
+/// A deleted file's name stays taken until its last handle closes on Windows (Wine:
+/// dlls/ntdll/tests/file.c 3303-3334, ERROR_ACCESS_DENIED, todo_wine) and not here, which is
+/// logged (issue 3071); a replacing move over an open file is refused (kernel32 tests file.c
+/// 6562-6569). A file nobody has open is deleted and replaced without either.
 #[test]
-fn deleting_or_replacing_an_open_file_is_logged() {
+fn deleting_an_open_file_is_logged_and_replacing_one_refused() {
     const DELETED: &str = "DeleteFile of a file that is still open";
-    const REPLACED: &str = "MoveFileEx(MOVEFILE_REPLACE_EXISTING) over a file that is open";
     in_own_process(
         concat!(
             module_path!(),
-            "::deleting_or_replacing_an_open_file_is_logged"
+            "::deleting_an_open_file_is_logged_and_replacing_one_refused"
         ),
         || {
             let root = tree("open-gone");
@@ -496,7 +494,7 @@ fn deleting_or_replacing_an_open_file_is_logged() {
                 Ptr::new(0x3000),
                 1 // MOVEFILE_REPLACE_EXISTING
             ));
-            assert_eq!((differs(DELETED), differs(REPLACED)), (0, 0));
+            assert_eq!(differs(DELETED), 0);
 
             let h = open(
                 &mut ctx,
@@ -507,15 +505,20 @@ fn deleting_or_replacing_an_open_file_is_logged() {
             );
             assert!(!h.is_invalid());
             put_a(&mut ctx, 0x2000, b"b.dat\0");
-            assert!(MoveFileExA(&mut ctx, Ptr::new(0x2000), Ptr::new(0x3000), 1));
-            assert_eq!((differs(DELETED), differs(REPLACED)), (0, 1));
+            assert!(!MoveFileExA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                Ptr::new(0x3000),
+                1
+            ));
+            assert_eq!(last_error(), 5);
             assert!(DeleteFileA(&mut ctx, Ptr::new(0x3000)));
-            assert_eq!((differs(DELETED), differs(REPLACED)), (1, 1));
+            assert_eq!(differs(DELETED), 1);
 
             assert!(CloseHandle(&mut ctx, h));
             put_a(&mut ctx, 0x3000, b"c.dat\0");
             assert!(DeleteFileA(&mut ctx, Ptr::new(0x3000)));
-            assert_eq!((differs(DELETED), differs(REPLACED)), (1, 1));
+            assert_eq!(differs(DELETED), 1);
             std::env::set_current_dir(std::env::temp_dir()).unwrap();
             let _ = std::fs::remove_dir_all(root);
         },

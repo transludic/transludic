@@ -11,6 +11,8 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod clipboard_bitmap;
+mod clipboard_data;
 mod combo;
 mod controls;
 mod cursor_clip;
@@ -249,6 +251,8 @@ mod tests_post_thread_hwnd;
 #[cfg(test)]
 mod tests_present_shown;
 #[cfg(test)]
+mod tests_queue_bits_race;
+#[cfg(test)]
 mod tests_quick_exports;
 #[cfg(test)]
 mod tests_raw_input_buffer;
@@ -264,6 +268,8 @@ mod tests_retro_minor;
 mod tests_route_clock;
 #[cfg(test)]
 mod tests_screen_coords;
+#[cfg(test)]
+mod tests_section_copies;
 #[cfg(test)]
 mod tests_send_registerclass;
 #[cfg(test)]
@@ -362,6 +368,8 @@ pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
+// Explicit, so these names are exported in place of the glob-imported ones.
+mod section_copy;
 pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
@@ -373,6 +381,9 @@ pub use msgbox_ex::*;
 pub use oem::*;
 pub use rect::*;
 pub use resource::*;
+#[cfg(feature = "x64")]
+pub use section_copy::CopyImage_win64;
+pub use section_copy::{CopyImage, CopyImage_POPS, CopyImage_STUB, CopyImage_stdcall};
 pub use sent::*;
 pub use sysparams::*;
 pub use text::*;
@@ -439,6 +450,14 @@ mod tests_class_extra;
 mod tests_clipboard_destroy_c18;
 #[cfg(test)]
 mod tests_clipboard_extra;
+#[cfg(test)]
+mod tests_clipboard_formats;
+#[cfg(all(test, feature = "x64"))]
+mod tests_clipboard_formats_x64;
+#[cfg(test)]
+mod tests_clipboard_made;
+#[cfg(test)]
+mod tests_clipboard_rules;
 #[cfg(test)]
 mod tests_close_window;
 #[cfg(test)]

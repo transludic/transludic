@@ -1,0 +1,13 @@
+# Texts and bitmaps the clipboard makes. Not every row of the run is listed.
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7A890000: builtin
+before: one
+replaced: one
+reopened: one
+text_of_oem_and_unicode: oem
+unicode_of_text_and_oem: ansi
+oem_of_text_and_unicode: uni
+sequence: set=1 close=2
+dib formats: 8 2 17
+bitmap_of_dib: got=1 type=7 w=2 h=1 0000ff 00ff00
+dibv5_of_dib: got=1 size=124

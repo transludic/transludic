@@ -22,6 +22,12 @@ pub use crate::last_error::{flush_last_error, last_error, set_last_error};
 /// The Windows error code for a host I/O error.
 pub fn io_error_code(err: &std::io::Error) -> u32 {
     use std::io::ErrorKind::*;
+    if let Some(refused) = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<super::share::Refused>())
+    {
+        return refused.0;
+    }
     match err.kind() {
         NotFound => 2,            // ERROR_FILE_NOT_FOUND
         PermissionDenied => 5,    // ERROR_ACCESS_DENIED

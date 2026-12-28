@@ -1566,6 +1566,7 @@ fn cbt_destroy_allowed(ctx: &mut Context, hwnd: u32) -> bool {
 /// remove_thread_hooks).
 pub(crate) fn thread_ended(ctx: &mut Context, tid: u32) {
     super::hooks::thread_ended(tid);
+    super::extra::close_clipboard_of(ctx, tid);
     for hwnd in windows_with(tid, |w| w.tid) {
         forget_window(ctx, hwnd);
     }
