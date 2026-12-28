@@ -3,7 +3,10 @@
 use std::{
     ffi::CString,
     mem::MaybeUninit,
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{
+        LazyLock, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,6 +31,91 @@ fn check_ptr<T>(t: *mut T) -> *mut T {
 
 /// The type of the user event `Host::wake` pushes (0: SDL has none left to give).
 static WAKE_EVENT: LazyLock<u32> = LazyLock::new(|| unsafe { sdl::events::SDL_RegisterEvents(1) });
+
+/// Set by `Host::wake`, cleared by the `wait` that returns for it. The event alone can be lost:
+/// SDL_WaitEvent looks at its queue and only then makes itself wakeable (SDL 3.4.8
+/// SDL_events.c SDL_WaitEventTimeout_Device; SDL_SendWakeupEvent does nothing until then), so
+/// a push in between is queued and slept through, and a full queue takes no push at all.
+static WOKEN: AtomicBool = AtomicBool::new(false);
+
+/// The one-shot SDL timer that pushes the wake again while WOKEN stays set.
+struct Repeat {
+    armed: bool,
+    /// How many more pushes it makes; each `wake` starts the count again.
+    left: u32,
+}
+static REPEAT: Mutex<Repeat> = Mutex::new(Repeat {
+    armed: false,
+    left: 0,
+});
+const REPEAT_MS: u32 = 20;
+/// The repeats end here when no `wait` follows a wake (5 s). WOKEN stays set, so a later
+/// `wait` still returns for it.
+const REPEATS: u32 = 250;
+
+/// Tests: the next push is lost.
+#[cfg(test)]
+static LOSE_PUSH: AtomicBool = AtomicBool::new(false);
+/// Tests: how many pushes of the wake event were tried.
+#[cfg(test)]
+static PUSHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Push the wake event; false if SDL refused it.
+fn push_wake() -> bool {
+    #[cfg(test)]
+    {
+        PUSHES.fetch_add(1, Ordering::SeqCst);
+        if LOSE_PUSH.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+    }
+    let typ = *WAKE_EVENT;
+    if typ == 0 {
+        return false;
+    }
+    // SAFETY: all zeroes is a valid SDL_Event, and SDL copies what is pushed.
+    unsafe {
+        let mut event: sdl::events::SDL_Event = std::mem::zeroed();
+        event.r#type = typ;
+        sdl::events::SDL_PushEvent(&mut event)
+    }
+}
+
+/// On SDL's timer thread. It touches nothing but the wake's own state.
+unsafe extern "C" fn push_again(
+    _userdata: *mut std::ffi::c_void,
+    _id: sdl::timer::SDL_TimerID,
+    _interval: u32,
+) -> u32 {
+    {
+        let mut repeat = REPEAT.lock().unwrap_or_else(PoisonError::into_inner);
+        if repeat.left == 0 || !WOKEN.load(Ordering::SeqCst) {
+            repeat.armed = false;
+            return 0;
+        }
+        repeat.left -= 1;
+    }
+    push_wake();
+    REPEAT_MS
+}
+
+/// Have the wake pushed again until a `wait` has seen it.
+fn arm_repeat() {
+    let mut repeat = REPEAT.lock().unwrap_or_else(PoisonError::into_inner);
+    repeat.left = REPEATS;
+    if repeat.armed {
+        return;
+    }
+    // SAFETY: the callback takes no userdata and lives as long as the program.
+    let id = unsafe { sdl::timer::SDL_AddTimer(REPEAT_MS, Some(push_again), std::ptr::null_mut()) };
+    repeat.armed = id.0 != 0;
+    if !repeat.armed {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            log::warn!("wake: no SDL timer to repeat it; a wake can come late");
+        }
+    }
+}
 
 fn is_wake(event: &sdl::events::SDL_Event) -> bool {
     // (Every event begins with its type.)
@@ -372,6 +460,10 @@ impl MainThread {
         loop {
             // (With a ramp still to be shown, no longer than until its time.)
             let ramp = show_new_ramp(RAMP_WAIT);
+            // Before each sleep: a wake's event may be lost (WOKEN).
+            if WOKEN.swap(false, Ordering::SeqCst) {
+                return None;
+            }
             let event = unsafe {
                 let mut event = MaybeUninit::uninit();
                 if let Some(left) = ramp {
@@ -384,8 +476,9 @@ impl MainThread {
                 };
                 event.assume_init()
             };
+            // The look at WOKEN above answers it; one already answered is nothing.
             if is_wake(&event) {
-                return None;
+                continue;
             }
             if let Some(msg) = self.msg_from_event(&event) {
                 return Some(msg);
@@ -744,23 +837,17 @@ impl Host {
     }
 
     /// Ends the `wait` SDL's thread is in, or else its next one: that wait returns None, and
-    /// `poll` skips the event. Any thread may call it (SDL_PushEvent is thread-safe), once SDL's
-    /// thread has made the host.
+    /// `poll` skips the event. Any thread may call it (SDL_PushEvent and SDL_AddTimer are
+    /// thread-safe), once SDL's thread has made the host.
     pub fn wake(&self) {
-        let typ = *WAKE_EVENT;
-        if typ == 0 {
-            log::warn!("wake: SDL has no user event left; the wait goes on");
-            return;
+        // First: `wait` looks at this whatever becomes of the event.
+        WOKEN.store(true, Ordering::SeqCst);
+        if !push_wake() {
+            // SAFETY: SDL's error string is valid until the next SDL call on this thread.
+            let err = unsafe { std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()) };
+            log::warn!("wake: SDL_PushEvent: {}", err.to_string_lossy());
         }
-        // SAFETY: all zeroes is a valid SDL_Event, and SDL copies what is pushed.
-        unsafe {
-            let mut event: sdl::events::SDL_Event = std::mem::zeroed();
-            event.r#type = typ;
-            if !sdl::events::SDL_PushEvent(&mut event) {
-                let err = std::ffi::CStr::from_ptr(sdl::error::SDL_GetError());
-                log::warn!("wake: SDL_PushEvent: {}", err.to_string_lossy());
-            }
-        }
+        arm_repeat();
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
         if self.headless_elsewhere() {

@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -312,18 +312,8 @@ impl Host {
 
     /// Nothing here: the page answers `wait` when it has input (web/host.ts MessageQueue), and
     /// no worker can end that wait, so a message posted meanwhile is seen at the next input
-    /// (ticket 3628). Said once.
-    pub fn wake(&self) {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if SAID.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        log::warn!("host: wake() doesn't end the page's wait for input (ticket 3628)");
-        crate::report(
-            "faked",
-            "{\"kind\":\"faked\",\"area\":\"host\",\"what\":\"wake(): a message posted by another thread doesn't end the page's wait for input (ticket 3628)\",\"n\":1}",
-        );
-    }
+    /// (ticket 3628). The caller reports it (winapi's faked! table).
+    pub fn wake(&self) {}
 
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
         Window::new(title, width, height)
