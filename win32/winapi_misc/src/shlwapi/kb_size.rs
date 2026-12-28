@@ -40,7 +40,7 @@ fn grouped(digits: &str, grouping: &str, separator: &str) -> String {
 }
 
 /// `qdw` bytes as kilobytes, rounded up, grouped as the user's locale does, followed by " KB"
-/// (a negative size is "0 KB"). Returns pszBuf. A buffer too small for the text and its
+/// (-1023..-1 are "0 KB", -1024 and below give an empty string). Returns pszBuf. A buffer too small for the text and its
 /// terminator gets as much of the text as fits, unterminated, and NULL is returned; a size of
 /// 0 touches nothing and returns pszBuf.
 ///
@@ -58,11 +58,15 @@ pub fn StrFormatKBSizeA(ctx: &mut Context, qdw: u64, pszBuf: u32, cchBuf: u32) -
             .and_then(|l| crate::kernel32::info_w(l, lctype).ok())
             .unwrap_or(default)
     };
-    let text = grouped(
-        &kilobytes.to_string(),
-        info(LOCALE_SGROUPING, "3;0"),
-        info(LOCALE_STHOUSAND, ","),
-    ) + " KB";
+    let text = if qdw as i64 <= -1024 {
+        String::new()
+    } else {
+        grouped(
+            &kilobytes.to_string(),
+            info(LOCALE_SGROUPING, "3;0"),
+            info(LOCALE_STHOUSAND, ","),
+        ) + " KB"
+    };
     // The locale's separator in the ANSI code page: the default locale's are Latin-1.
     let mut out: Vec<u8> = text
         .chars()
