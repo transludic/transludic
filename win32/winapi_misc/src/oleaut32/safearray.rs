@@ -81,12 +81,12 @@ const IID_IDISPATCH: [u8; 16] = [0, 4, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0,
 // bytes and the bounds are at +24 (winapi's gdi32/testdata/layouts3.w64.wine.txt, "SAFEARRAY").
 
 /// Where pvData is.
-fn off_data(ctx: &Context) -> u32 {
+pub(super) fn off_data(ctx: &Context) -> u32 {
     if ctx.cpu.long_mode() { 16 } else { OFF_DATA }
 }
 
 /// Where rgsabound is.
-fn off_bounds(ctx: &Context) -> u32 {
+pub(super) fn off_bounds(ctx: &Context) -> u32 {
     if ctx.cpu.long_mode() { 24 } else { OFF_BOUNDS }
 }
 
@@ -347,19 +347,21 @@ fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) 
         crate::ole32::guest_method(ctx, rec, 2, &[]);
         return S_OK;
     }
+    let pointer = vt_size_in(ctx, VT_BSTR);
+    let variant = vt_size_in(ctx, VT_VARIANT);
     for i in start..cells {
         if d.features & (FADF_UNKNOWN | FADF_DISPATCH) != 0 {
-            let at = d.data.wrapping_add(i.wrapping_mul(4));
+            let at = d.data.wrapping_add(i.wrapping_mul(pointer));
             if let Some(obj) = rd32(ctx, at).filter(|&o| o != 0) {
                 crate::ole32::guest_method(ctx, obj, 2, &[]);
             }
         } else if d.features & FADF_BSTR != 0 {
-            let at = d.data.wrapping_add(i.wrapping_mul(4));
+            let at = d.data.wrapping_add(i.wrapping_mul(pointer));
             if let Some(b) = rd32(ctx, at) {
                 super::ordinal6(ctx, b);
             }
         } else if d.features & FADF_VARIANT != 0 {
-            super::ordinal9(ctx, d.data.wrapping_add(i.wrapping_mul(16)));
+            super::ordinal9(ctx, d.data.wrapping_add(i.wrapping_mul(variant)));
         }
     }
     S_OK

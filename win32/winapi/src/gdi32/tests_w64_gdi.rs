@@ -169,3 +169,23 @@ fn brush_and_pen_64() {
     assert_eq!(ctx.memory.read::<u32>(OUT + 24), 0);
     assert_eq!(ctx.memory.read::<u32>(OUT + 28), 0xcccc_cccc);
 }
+
+/// Row "BITMAP: 32 bytes", "BITMAP.bmBits +24": CreateBitmapIndirect reads it there.
+#[cfg(feature = "x64")]
+#[test]
+fn bitmap_indirect_64() {
+    use crate::test_util::call_win64;
+    let mut ctx = setup();
+    poison(&mut ctx, OUT, 32);
+    for (at, value) in [(0u32, 0u32), (4, 2), (8, 1), (12, 8), (16, 0x20_0001)] {
+        ctx.memory.write::<u32>(OUT + at, value);
+    }
+    ctx.memory.write::<u64>(OUT + 24, u64::from(BRUSH));
+    ctx.memory.write::<u64>(BRUSH, 0x0011_2233_0044_5566);
+    let bitmap = call_win64(&mut ctx, CreateBitmapIndirect_win64, &[OUT.into()]);
+    assert_ne!(bitmap, 0);
+    poison(&mut ctx, BMI, 8);
+    let args = [bitmap, 8, BMI.into()];
+    assert_eq!(call_win64(&mut ctx, GetBitmapBits_win64, &args), 8);
+    assert_eq!(ctx.memory.read::<u64>(BMI), 0x0011_2233_0044_5566);
+}

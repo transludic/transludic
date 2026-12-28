@@ -150,7 +150,7 @@ pub fn VectorFromBstr(ctx: &mut Context, bstr: u32, ppsa: u32) -> u32 {
         return E_OUTOFMEMORY;
     }
     if len > 0 && bstr != 0 {
-        let Some(data) = rd32(ctx, psa.wrapping_add(12)) else {
+        let Some(data) = rd32(ctx, psa.wrapping_add(super::safearray::off_data(ctx))) else {
             SafeArrayDestroy(ctx, psa);
             return E_OUTOFMEMORY;
         };
@@ -159,7 +159,7 @@ pub fn VectorFromBstr(ctx: &mut Context, bstr: u32, ppsa: u32) -> u32 {
             return E_INVALIDARG;
         }
     }
-    if !crate::guest::write_user(&mut ctx.memory, ppsa, &psa.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, ppsa, psa.into()) {
         SafeArrayDestroy(ctx, psa);
         crate::guest::bad_pointer("VectorFromBstr", ppsa);
         return E_INVALIDARG;
@@ -182,24 +182,24 @@ pub fn BstrFromVector(ctx: &mut Context, psa: u32, pbstr: u32) -> u32 {
     if pbstr == 0 {
         return E_INVALIDARG;
     }
-    if !crate::guest::write_user(&mut ctx.memory, pbstr, &0u32.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pbstr, 0) {
         crate::guest::bad_pointer("BstrFromVector", pbstr);
         return E_INVALIDARG;
     }
     if psa == 0 || SafeArrayGetDim(ctx, psa) != 1 || SafeArrayGetElemsize(ctx, psa) != 1 {
         return E_INVALIDARG;
     }
-    let Some(data) = rd32(ctx, psa.wrapping_add(12)) else {
+    let Some(data) = rd32(ctx, psa.wrapping_add(super::safearray::off_data(ctx))) else {
         return E_INVALIDARG;
     };
-    let Some(count) = rd32(ctx, psa.wrapping_add(16)) else {
+    let Some(count) = rd32(ctx, psa.wrapping_add(super::safearray::off_bounds(ctx))) else {
         return E_INVALIDARG;
     };
     let bstr = ordinal150(ctx, data, count);
     if bstr == 0 {
         return E_OUTOFMEMORY;
     }
-    crate::guest::write_user(&mut ctx.memory, pbstr, &bstr.to_le_bytes());
+    crate::guest::write_ptr(ctx, pbstr, bstr.into());
     S_OK
 }
 
@@ -700,10 +700,10 @@ pub fn VariantChangeTypeEx(
             if psa == 0 || SafeArrayGetDim(ctx, psa) != 1 || SafeArrayGetElemsize(ctx, psa) != 1 {
                 return E_INVALIDARG;
             }
-            let Some(data) = rd32(ctx, psa.wrapping_add(12)) else {
+            let Some(data) = rd32(ctx, psa.wrapping_add(super::safearray::off_data(ctx))) else {
                 return E_INVALIDARG;
             };
-            let Some(count) = rd32(ctx, psa.wrapping_add(16)) else {
+            let Some(count) = rd32(ctx, psa.wrapping_add(super::safearray::off_bounds(ctx))) else {
                 return E_INVALIDARG;
             };
             let bstr = ordinal150(ctx, data, count);
@@ -718,7 +718,8 @@ pub fn VariantChangeTypeEx(
             let bstr = var_u32(&deref, 8);
             let Some(out_psa) = crate::kernel32::lock()
                 .process_heap
-                .try_alloc(&mut ctx.memory, 4)
+                .try_alloc(&mut ctx.memory, 8)
+            // a SAFEARRAY*, 8 bytes in 64-bit
             else {
                 return E_OUTOFMEMORY;
             };
@@ -746,7 +747,8 @@ pub fn VariantChangeTypeEx(
             let psa = var_u32(&deref, 8);
             let Some(out_psa) = crate::kernel32::lock()
                 .process_heap
-                .try_alloc(&mut ctx.memory, 4)
+                .try_alloc(&mut ctx.memory, 8)
+            // a SAFEARRAY*, 8 bytes in 64-bit
             else {
                 return E_OUTOFMEMORY;
             };

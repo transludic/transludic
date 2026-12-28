@@ -192,3 +192,35 @@ fn variant_copy_32() {
         assert_eq!(ctx.memory.read::<u64>(DEST + 16), POISON);
     });
 }
+
+/// VectorFromBstr and BstrFromVector: the array and the string pointer written whole.
+#[cfg(feature = "x64")]
+#[test]
+fn bstr_and_vector_64() {
+    use super::variant::*;
+    use crate::test_util::call_win64;
+    in_own_process(concat!(module_path!(), "::bstr_and_vector_64"), || {
+        let mut ctx = setup();
+        ctx.memory.write::<u32>(VAL, 0x0062_0061); // "ab"
+        ctx.memory.write::<u32>(VAL + 4, 0);
+        let bstr = super::ordinal2(&mut ctx, VAL);
+        ctx.memory.write::<u64>(OUT, POISON);
+        let args = [bstr.into(), OUT.into()];
+        assert_eq!(call_win64(&mut ctx, VectorFromBstr_win64, &args), 0);
+        let psa = ctx.memory.read::<u64>(OUT);
+        assert!(psa != 0 && psa >> 32 == 0, "*ppsa {psa:#x}");
+        assert_eq!(ctx.memory.read::<u32>(psa as u32 + 24), 4);
+        let data = ctx.memory.read::<u64>(psa as u32 + 16) as u32;
+        assert_eq!(ctx.memory.read::<u32>(data), 0x0062_0061);
+
+        ctx.memory.write::<u64>(OUT, POISON);
+        assert_eq!(
+            call_win64(&mut ctx, BstrFromVector_win64, &[psa, OUT.into()]),
+            0
+        );
+        let back = ctx.memory.read::<u64>(OUT);
+        assert!(back != 0 && back >> 32 == 0, "*pbstr {back:#x}");
+        assert_eq!(ctx.memory.read::<u32>(back as u32), 0x0062_0061);
+        assert_eq!(ctx.memory.read::<u32>((back as u32).wrapping_sub(4)), 4);
+    });
+}

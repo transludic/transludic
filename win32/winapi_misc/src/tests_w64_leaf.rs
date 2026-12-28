@@ -67,3 +67,23 @@ fn accessible_object_pointers_64() {
     assert_eq!(got as u32, E_NOTIMPL);
     assert_eq!(ctx.memory.read::<u64>(OUT), 0);
 }
+
+/// Rows "SP_DEVICE_INTERFACE_DATA: 32 bytes", ".Reserved +24 (8)": that cbSize passes the check
+/// and the rest is cleared; the 32-bit one is ERROR_INVALID_PARAMETER.
+#[cfg(feature = "x64")]
+#[test]
+fn device_interface_data_64() {
+    use crate::setupapi::*;
+    use crate::test_util::call_win64;
+    let mut ctx = crate::test_util::context();
+    for (size, error, rest) in [(28u32, 87, POISON), (32, 259, 0)] {
+        assert!(crate::guest::fill(&mut ctx.memory, OUT, 40, 0xcc));
+        ctx.memory.write::<u32>(OUT, size);
+        let args = [1, 0, NAME.into(), 0, OUT.into()];
+        let got = call_win64(&mut ctx, SetupDiEnumDeviceInterfaces_win64, &args);
+        assert_eq!(got as u32, 0);
+        assert_eq!(last_error(&mut ctx), error, "cbSize {size}");
+        assert_eq!(ctx.memory.read::<u64>(OUT + 24), rest);
+        assert_eq!(ctx.memory.read::<u64>(OUT + 32), POISON);
+    }
+}

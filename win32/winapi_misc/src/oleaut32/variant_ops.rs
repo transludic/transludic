@@ -194,11 +194,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         };
         let n = ordinal149(ctx, bstr);
         let copy = ordinal150(ctx, bstr, n);
-        crate::guest::write_user(
-            &mut ctx.memory,
-            pvargDest.wrapping_add(8),
-            &copy.to_le_bytes(),
-        );
+        crate::guest::write_ptr(ctx, pvargDest.wrapping_add(8), copy.into());
         crate::guest::write_user(&mut ctx.memory, pvargDest, &VT_BSTR.to_le_bytes());
         return if copy == 0 { E_OUTOFMEMORY } else { S_OK };
     }
@@ -218,11 +214,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         if unk != 0 {
             crate::ole32::guest_method(ctx, unk, 1, &[]);
         }
-        crate::guest::write_user(
-            &mut ctx.memory,
-            pvargDest.wrapping_add(8),
-            &unk.to_le_bytes(),
-        );
+        crate::guest::write_ptr(ctx, pvargDest.wrapping_add(8), unk.into());
         crate::guest::write_user(&mut ctx.memory, pvargDest, &base.to_le_bytes());
         return S_OK;
     }
@@ -365,7 +357,7 @@ pub fn VarBstrCat(ctx: &mut Context, pbstrLeft: u32, pbstrRight: u32, pbstrOut: 
         ordinal6(ctx, out);
         return E_INVALIDARG;
     }
-    if !crate::guest::write_user(&mut ctx.memory, pbstrOut, &out.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pbstrOut, out.into()) {
         ordinal6(ctx, out);
         crate::guest::bad_pointer("VarBstrCat", pbstrOut);
         return E_INVALIDARG;
