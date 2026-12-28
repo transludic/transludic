@@ -9,7 +9,7 @@ use runtime::Context;
 
 use crate::{
     FromABIParam, Ptr, RECT,
-    test_util::{CALLBACK_4, ON_CALLBACK, context_of, in_own_process},
+    test_util::{CALLBACK_4, ON_CALLBACK, context_of, in_own_process, in_own_process_with_env},
     user32::*,
 };
 
@@ -328,3 +328,7 @@ mod second;
 
 #[path = "tests_vulkan_state.rs"]
 mod states;
+
+#[cfg(target_os = "linux")]
+#[path = "tests_vulkan_state_x11.rs"]
+mod x11;

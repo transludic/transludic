@@ -6,7 +6,9 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static Display *d;
 static Window root, win;
@@ -53,6 +55,9 @@ static void message(XClientMessageEvent *m) {
         for (int i = 1; i <= 2; i++) {
             Atom a = m->data.l[i];
             int *s = a == atom("_NET_WM_STATE_MAXIMIZED_VERT") ? &maximized : a == atom("_NET_WM_STATE_FULLSCREEN") ? &covers : 0;
+#ifdef SLOW_MS
+            if (s == &covers) usleep(SLOW_MS * 1000);
+#endif
             if (s) *s = m->data.l[0] == 2 ? !*s : m->data.l[0];
         }
         place();
@@ -68,8 +73,14 @@ static void message(XClientMessageEvent *m) {
 
 static int ignore(Display *display, XErrorEvent *e) { (void)display, (void)e; return 0; }
 
-int main(void) {
+int main(int count, char **args) {
     if (!(d = XOpenDisplay(0))) return 1;
+    if (count > 1) {
+        /* Not the window manager: another client, which minimizes the window with this number, as a button would. */
+        XIconifyWindow(d, strtoul(args[1], 0, 10), DefaultScreen(d));
+        XSync(d, False);
+        return 0;
+    }
     XSetErrorHandler(ignore);
     root = DefaultRootWindow(d);
     sw = DisplayWidth(d, DefaultScreen(d)), sh = DisplayHeight(d, DefaultScreen(d));

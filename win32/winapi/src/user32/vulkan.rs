@@ -230,20 +230,37 @@ pub(super) fn state_rect(ctx: &mut Context, hwnd: u32, rect: [i32; 4]) -> [i32; 
         }
         None => state_to_host(ctx, h),
     };
-    let Some((width, height)) = size else {
-        return rect;
-    };
     let menu = super::GetMenu(ctx, h) != 0;
     let Some((style, ex_style)) = super::wnd::with_window(h, |w| (w.style, w.ex_style)) else {
         return rect;
     };
-    let client = crate::RECT {
-        left: 0,
-        top: 0,
-        right: width as i32,
-        bottom: height as i32,
+    let outer = |(width, height): (u32, u32)| {
+        let client = crate::RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        super::wnd::adjust_window_rect(client, style, menu, ex_style)
     };
-    let outer = super::wnd::adjust_window_rect(client, style, menu, ex_style);
+    let Some(size) = size else {
+        // Not known yet: SDL tells of it.
+        #[cfg(not(target_family = "wasm"))]
+        if super::IsZoomed(ctx, h) {
+            let frame = outer((0, 0));
+            let client = |size: i32, low: i32, high: i32| {
+                size.wrapping_sub(high.wrapping_sub(low)).max(1) as u32
+            };
+            if let Some(w) = lock().window.as_ref().filter(|w| w.hwnd == h) {
+                w.host.vulkan().maximized_as(
+                    client(rect[2], frame.left, frame.right),
+                    client(rect[3], frame.top, frame.bottom),
+                );
+            }
+        }
+        return rect;
+    };
+    let outer = outer(size);
     [
         rect[0],
         rect[1],
@@ -341,14 +358,6 @@ fn sized_by_user(ctx: &mut Context, hwnd: HWND) {
         && !super::IsIconic(ctx, hwnd)
         && (cw, ch) != (width as i32, height as i32)
     {
-        // (A maximized one keeps its size.)
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let host = lock().window.as_ref().map(|w| w.host.vulkan());
-            if let Some(h) = host.filter(|h| h.state() == Some(host::WindowState::Maximized)) {
-                h.set_state(host::WindowState::Normal);
-            }
-        }
         if let Some(w) = lock().window.as_mut().filter(|w| w.hwnd == hwnd)
             && !w.mode_pinned()
         {

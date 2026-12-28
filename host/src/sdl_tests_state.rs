@@ -13,19 +13,24 @@ const CHILD: &str = "HOST_STATE_CHILD";
 /// The display less the window manager's bar.
 const BAR: u32 = 24;
 
-struct Wm(std::process::Child);
+struct Wm(std::process::Child, std::path::PathBuf);
 
 impl Drop for Wm {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        let _ = std::fs::remove_file(&self.1);
     }
 }
 
 impl Wm {
+    fn exe() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sdl_wm_{}", std::process::id()))
+    }
+
     fn new() -> Wm {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sdl_tests_wm.c");
-        let exe = std::env::temp_dir().join(format!("sdl_wm_{}", std::process::id()));
+        let exe = Self::exe();
         let cc = std::process::Command::new("cc")
             .args(["-O1", "-Wall", "-Wextra", "-Werror", "-o"])
             .args([&exe, &src])
@@ -34,14 +39,15 @@ impl Wm {
         assert!(cc.unwrap().success());
         let mut wm = std::process::Command::new(&exe)
             .stdout(std::process::Stdio::piped())
+            // (Else it would keep the test's output open when that is aborted.)
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let mut ready = String::new();
         let out = wm.stdout.take().unwrap();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut ready).unwrap();
-        std::fs::remove_file(&exe).unwrap();
         assert_eq!(ready, "ready\n");
-        Wm(wm)
+        Wm(wm, exe)
     }
 }
 
@@ -235,3 +241,6 @@ fn x11_covers_the_display() {
         assert!(flag(Flags::BORDERLESS));
     });
 }
+
+#[path = "sdl_tests_state_review.rs"]
+mod review;

@@ -302,6 +302,9 @@ impl MainThread {
                 | SDL_EventType::WINDOW_MINIMIZED
                 | SDL_EventType::WINDOW_RESTORED
                 | SDL_EventType::WINDOW_MAXIMIZED
+                // (A window that has waited for this has its size yet to get: `Shared::arrange`.)
+                | SDL_EventType::WINDOW_ENTER_FULLSCREEN
+                | SDL_EventType::WINDOW_LEAVE_FULLSCREEN
                     if window::uses_vulkan() =>
                 {
                     return Some(window::change(event.r#type));
