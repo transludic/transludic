@@ -56,9 +56,9 @@ pub fn hex(b: &[u8]) -> String {
 
 pub fn sockaddr(family: u16, ip: u32, port: [u8; 2]) -> [u8; 16] {
     let mut a = [0u8; 16];
-    a[0..2].copy_from_slice(&family.to_le_bytes());
-    a[2..4].copy_from_slice(&port);
-    a[4..8].copy_from_slice(&ip.to_be_bytes());
+    [a[0], a[1]] = family.to_le_bytes();
+    [a[2], a[3]] = port;
+    [a[4], a[5], a[6], a[7]] = ip.to_be_bytes();
     a
 }
 

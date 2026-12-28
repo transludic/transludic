@@ -259,10 +259,15 @@ fn do_ioctl(ctx: &mut Context, sock: &Arc<Socket>, cmd: u32, argp: u32) -> Resul
         }
         FIONREAD => {
             let n = {
-                let s = sock.lock();
+                let mut s = sock.lock();
+                tcp::settle(sock, &mut s);
                 let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
-                // (The host has no count for a listener.)
-                host.readable_bytes().unwrap_or(0)
+                // (The host has no count for a listener. After a reset there is nothing.)
+                if s.reset {
+                    0
+                } else {
+                    host.readable_bytes().unwrap_or(0)
+                }
             };
             put_u32(ctx, argp, n)?;
         }

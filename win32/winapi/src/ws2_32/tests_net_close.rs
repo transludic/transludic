@@ -127,11 +127,10 @@ fn terminate_thread_under_recv_and_accept() {
         for h in handles {
             assert!(crate::kernel32::TerminateThread(&mut ctx, h, 1));
         }
-        // Neither call returned.
-        assert_eq!(t.join().unwrap(), None);
-        assert_eq!(u.join().unwrap(), None);
+        // Neither call returns: a terminated thread is parked for good, so it is never joined.
         blocked(c, 0);
         blocked(l, 0);
+        assert!(!t.is_finished() && !u.is_finished());
         assert_eq!(ws2_32::send(&mut ctx, a, BUF, 3, 0), 3);
         assert_eq!(recv(&mut ctx, c).0, 3);
         let d = tcp(&mut ctx);

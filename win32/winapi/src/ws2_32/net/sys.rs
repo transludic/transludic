@@ -540,8 +540,9 @@ pub fn poll(set: &[(&HostSocket, Want)], wake: Option<&Wake>, ms: i32) -> Result
         Ok(_) | Err(libc::EINTR) => {}
         Err(e) => return Err(e),
     }
-    Ok(fds[..set.len()]
+    Ok(fds
         .iter()
+        .take(set.len())
         .map(|p| Ready {
             read: p.revents & libc::POLLIN != 0,
             write: p.revents & libc::POLLOUT != 0,

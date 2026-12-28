@@ -10,6 +10,13 @@ pub const AF_INET: u16 = 2;
 /// Winsock's number, not the host's.
 pub const AF_INET6: u16 = 23;
 
+/// The `N` bytes at `at`; zeros if they aren't all there.
+pub fn bytes_at<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    b.get(at..at.saturating_add(N))
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; N])
+}
+
 const LEN_V4: u32 = 16;
 const LEN_V6: u32 = 28;
 
@@ -100,7 +107,7 @@ pub fn read(
         crate::guest::user_bytes(&ctx.memory, name, n as usize).ok_or(WSAEFAULT)
     };
     let head = bytes(2)?;
-    let family = u16::from_le_bytes([head[0], head[1]]);
+    let family = u16::from_le_bytes(bytes_at(head, 0));
     let want = match family {
         AF_INET => LEN_V4,
         AF_INET6 => LEN_V6,
@@ -113,17 +120,13 @@ pub fn read(
     if (family == AF_INET6) != v6 {
         return Err(WSAEAFNOSUPPORT);
     }
-    let port = u16::from_be_bytes([b[2], b[3]]);
+    let port = u16::from_be_bytes(bytes_at(b, 2));
     Ok(if v6 {
-        let mut ip = [0u8; 16];
-        ip.copy_from_slice(&b[8..24]);
-        let scope = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        let ip: [u8; 16] = bytes_at(b, 8);
+        let scope = u32::from_le_bytes(bytes_at(b, 24));
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(ip), port, 0, scope))
     } else {
-        SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(b[4], b[5], b[6], b[7]),
-            port,
-        ))
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(bytes_at::<4>(b, 4)), port))
     })
 }
 
@@ -154,7 +157,7 @@ pub fn read_len(ctx: &mut Context, len_ptr: u32) -> Result<i32, u32> {
         return Err(WSAEFAULT);
     }
     let b = crate::guest::user_bytes(&ctx.memory, len_ptr, 4).ok_or(WSAEFAULT)?;
-    Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Ok(i32::from_le_bytes(bytes_at(b, 0)))
 }
 
 /// Store `addr` at `name` (room: *len_ptr) and its length in *len_ptr. `short` is the error for

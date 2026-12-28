@@ -28,10 +28,16 @@ const EXCEPT: Want = Want {
     except: true,
 };
 
-/// Learn how a connect under way ended, if it has. `s` is `sock`'s state.
+/// Learn how a connect under way ended, or that the connection was reset. `s` is `sock`'s
+/// state.
 pub fn settle(sock: &Socket, s: &mut State) {
-    if !sock.stream || s.tcp != Tcp::Connecting {
+    if !sock.stream {
         return;
+    }
+    match s.tcp {
+        Tcp::Connecting => {}
+        Tcp::Connected => return find_reset(s),
+        _ => return,
     }
     let Some(host) = &s.host else {
         return;
@@ -50,11 +56,28 @@ pub fn settle(sock: &Socket, s: &mut State) {
     }
 }
 
+/// What came in before a reset and wasn't read is lost to the program (sock_life: "abortive"),
+/// so look for the reset before reading: the host would give the data first.
+fn find_reset(s: &mut State) {
+    if s.reset {
+        return;
+    }
+    let Some(host) = &s.host else {
+        return;
+    };
+    let broken = sys::poll(&[(host, Want::default())], None, 0)
+        .is_ok_and(|ready| ready.first().is_some_and(|r| r.error));
+    if broken && host.take_error() != 0 {
+        s.reset = true;
+    }
+}
+
 pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Result<i32, u32> {
     {
         let mut s = sock.lock();
         settle(sock, &mut s);
         // The state is checked before the address (sock_tcp: "connect family 23").
+        let refused_before = s.tcp == Tcp::Failed;
         match s.tcp {
             Tcp::Listening => return Err(WSAEINVAL),
             Tcp::Connected => return Err(WSAEISCONN),
@@ -71,7 +94,12 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
             return Err(WSAECONNREFUSED);
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
-        let started = host.connect(&at);
+        let mut started = host.connect(&at);
+        // Linux answers the first connect after a failed one with ECONNABORTED, and only
+        // then lets the socket start again.
+        if refused_before && started == Err(libc::ECONNABORTED) {
+            started = host.connect(&at);
+        }
         s.bound = true;
         // Connected, getsockname names the address the connection has.
         s.any = false;
@@ -258,9 +286,9 @@ pub fn send(
             return Ok(Step::Done(0));
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
-        match host.send(&bytes[sent..], oob) {
+        match host.send(bytes.get(sent..).unwrap_or_default(), oob) {
             Ok(n) => {
-                sent += n;
+                sent = sent.saturating_add(n);
                 if sent >= len || s.nonblocking {
                     Ok(Step::Done(sent))
                 } else {
@@ -291,7 +319,11 @@ pub fn recv(
     let peek = flags & MSG_PEEK != 0;
     // Every other flag is ignored, MSG_WAITALL too: the recorded receive returns what is there
     // (sock_tcp).
+    let mut first = true;
     let n = block(ctx, sock, how, |ctx, s| {
+        // shutdown(SD_RECEIVE) refuses calls that start after it, not one blocked already
+        // (sock_life).
+        let starting = std::mem::replace(&mut first, false);
         settle(sock, s);
         if let Some(e) = unconnected(s) {
             return Err(e);
@@ -300,7 +332,7 @@ pub fn recv(
         if s.tcp == Tcp::Connecting {
             return Ok(Step::Wait(more));
         }
-        if s.shut_recv {
+        if starting && s.shut_recv {
             return Err(WSAESHUTDOWN);
         }
         if s.reset {

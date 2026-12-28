@@ -3,6 +3,7 @@
 //! size the program chooses is allocated: only each distinct socket is remembered
 //! (kernel32/testdata/sock_select.wine.txt).
 
+use super::addr::bytes_at;
 use super::errors::*;
 use super::sock::{Socket, State, Tcp, done, fail};
 use super::sys::{self, Want};
@@ -31,7 +32,7 @@ fn count(ctx: &Context, set: u32, write: bool) -> Result<u32, u32> {
         crate::guest::user_bytes(&ctx.memory, at, len as usize).ok_or(WSAEFAULT)
     };
     let b = read(set, 4)?;
-    let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let n = u32::from_le_bytes(bytes_at(b, 0));
     if n != 0 {
         let len = n.checked_mul(size).ok_or(WSAEFAULT)?;
         read(set.checked_add(start).ok_or(WSAEFAULT)?, len)?;
@@ -42,10 +43,14 @@ fn count(ctx: &Context, set: u32, write: bool) -> Result<u32, u32> {
 /// Entry `i` of a set that `count` has checked.
 fn entry(ctx: &Context, set: u32, i: u32) -> u64 {
     let (start, size) = layout(ctx);
-    let at = set + start + i * size;
+    let at = set
+        .saturating_add(start)
+        .saturating_add(i.saturating_mul(size));
     let mut b = [0u8; 8];
     if let Some(src) = crate::guest::user_bytes(&ctx.memory, at, size as usize) {
-        b[..size as usize].copy_from_slice(src);
+        for (to, from) in b.iter_mut().zip(src) {
+            *to = *from;
+        }
     }
     u64::from_le_bytes(b)
 }
@@ -82,6 +87,7 @@ fn gather(ctx: &Context, sets: [u32; 3]) -> Result<Sockets, u32> {
                         .ok()
                         .and_then(|h| crate::kernel32::socket_of(crate::HANDLE::from_raw(h)))
                         .ok_or(WSAENOTSOCK)?;
+                    let at = socks.all.len();
                     socks.all.push(Asked {
                         sock,
                         handle,
@@ -89,11 +95,13 @@ fn gather(ctx: &Context, sets: [u32; 3]) -> Result<Sockets, u32> {
                         ready: [false; 3],
                         written: [false; 3],
                     });
-                    socks.by_handle.insert(handle, socks.all.len() - 1);
-                    socks.all.len() - 1
+                    socks.by_handle.insert(handle, at);
+                    at
                 }
             };
-            socks.all[at].sets[k] = true;
+            if let Some(asked) = socks.all.get_mut(at).and_then(|a| a.sets.get_mut(k)) {
+                *asked = true;
+            }
         }
     }
     Ok(socks)
@@ -155,9 +163,9 @@ fn look(socks: &mut Sockets, mut waiting: Option<&mut Waiting>) -> bool {
     for a in &mut socks.all {
         let mut s = a.sock.lock();
         let ready = now(&a.sock, &mut s, a.sets);
-        for k in [READ, WRITE, EXCEPT] {
-            a.ready[k] = a.sets[k] && ready[k];
-            any |= a.ready[k];
+        for ((out, asked), holds) in a.ready.iter_mut().zip(a.sets).zip(ready) {
+            *out = asked && holds;
+            any |= *out;
         }
         if let Some(w) = waiting.as_deref_mut() {
             let want = Want {
@@ -191,13 +199,21 @@ fn answer(ctx: &mut Context, sets: [u32; 3], socks: &mut Sockets) -> Result<i32,
             let Some(&at) = socks.by_handle.get(&handle) else {
                 continue;
             };
-            let a = &mut socks.all[at];
-            if a.ready[k] && !a.written[k] {
-                a.written[k] = true;
-                let to = set + start + kept * size;
+            let Some(a) = socks.all.get_mut(at) else {
+                continue;
+            };
+            if a.ready.get(k) == Some(&true)
+                && a.written
+                    .get_mut(k)
+                    .is_some_and(|w| !std::mem::replace(w, true))
+            {
+                let to = set
+                    .saturating_add(start)
+                    .saturating_add(kept.saturating_mul(size));
                 let bytes = a.handle.to_le_bytes();
-                crate::guest::write_user(&mut ctx.memory, to, &bytes[..size as usize]);
-                kept += 1;
+                let bytes = bytes.get(..size as usize).unwrap_or(&bytes);
+                crate::guest::write_user(&mut ctx.memory, to, bytes);
+                kept = kept.saturating_add(1);
             }
         }
         crate::guest::write_user(&mut ctx.memory, set, &kept.to_le_bytes());
@@ -212,9 +228,11 @@ fn milliseconds(ctx: &Context, at: u32) -> Result<u64, u32> {
         return Err(WSAEFAULT);
     }
     let b = crate::guest::user_bytes(&ctx.memory, at, 8).ok_or(WSAEFAULT)?;
-    let sec = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let usec = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-    let micros = i64::from(sec) * 1_000_000 + i64::from(usec);
+    let sec = i32::from_le_bytes(bytes_at(b, 0));
+    let usec = i32::from_le_bytes(bytes_at(b, 4));
+    let micros = i64::from(sec)
+        .saturating_mul(1_000_000)
+        .saturating_add(i64::from(usec));
     Ok(u64::try_from(micros).unwrap_or(0).div_ceil(1000))
 }
 

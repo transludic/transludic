@@ -35,7 +35,7 @@ pub fn tcp(ctx: &mut Context) -> u32 {
 pub fn loopback(ctx: &mut Context, port: [u8; 2]) {
     let mut a = [0u8; 16];
     a[0] = 2;
-    a[2..4].copy_from_slice(&port);
+    [a[2], a[3]] = port;
     a[4] = 127;
     a[7] = 1;
     assert!(crate::guest::write_user(&mut ctx.memory, ADDR, &a));
@@ -93,6 +93,8 @@ pub fn guest_thread<R: Send + 'static>(
         crate::gil::thread_body(ticket, || {
             let mut ctx = context_with(size);
             ctx.thread_id = tid;
+            // TerminateThread and SuspendThread know the thread by this; `ctx` stays here.
+            crate::crash::set_context(&ctx);
             out = Some(f(&mut ctx));
         });
         out

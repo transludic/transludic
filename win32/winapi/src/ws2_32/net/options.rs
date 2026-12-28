@@ -48,7 +48,7 @@ fn set(
         return Err(WSAEFAULT);
     }
     let b = crate::guest::user_bytes(&ctx.memory, value, 4).ok_or(WSAEFAULT)?;
-    let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let v = u32::from_le_bytes(addr::bytes_at(b, 0));
     let mut s = sock.lock();
     let host = s.host.clone().ok_or(WSAENOTSOCK)?;
     match (level, name) {

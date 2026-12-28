@@ -1044,6 +1044,14 @@ mod tests_net_udp;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_util;
 
+/// Thread `tid` has ended: whatever it was blocked in here is over.
+pub(crate) fn thread_ended(tid: u32) {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    net::wait::thread_ended(tid);
+    #[cfg(not(all(unix, not(target_family = "wasm"))))]
+    let _ = tid;
+}
+
 // The null network's sockets, for wsock32's calls and ws2_32's WSAIoctl, WSASend, WSARecv,
 // WSASendTo, WSARecvFrom and WSAGetOverlappedResult.
 pub(crate) mod null_net;

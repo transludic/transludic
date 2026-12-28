@@ -169,12 +169,15 @@ pub fn recv_from(
     };
     let peek = flags & MSG_PEEK != 0;
     // The other flags are ignored, MSG_OOB too (sock_udp).
+    let mut first = true;
     let (n, truncated, sender) = block(ctx, sock, how, |ctx, s| {
+        // As for a stream: shutdown refuses calls that start after it.
+        let starting = std::mem::replace(&mut first, false);
         // Unbound: WSAEINVAL (Microsoft: recvfrom).
         if !s.bound {
             return Err(WSAEINVAL);
         }
-        if s.shut_recv {
+        if starting && s.shut_recv {
             return Err(WSAESHUTDOWN);
         }
         // The pointers are checked before a datagram is taken (sock_udp: "after NULL buffer").

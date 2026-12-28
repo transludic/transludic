@@ -10,4 +10,4 @@ pub mod sys;
 mod tcp;
 mod thread;
 mod udp;
-mod wait;
+pub mod wait;
