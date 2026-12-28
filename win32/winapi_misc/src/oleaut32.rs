@@ -295,9 +295,6 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn ordinal12(ctx: &mut Context, pvargDest: u32, pvarSrc: u32, wFlags: u16, vt: u16) -> u32 {
     const LOCALE_USER_DEFAULT: u32 = 0x0400;
-    if let Some(hr) = variant::change_to_same_type(ctx, pvargDest, pvarSrc, vt) {
-        return hr;
-    }
     VariantChangeTypeEx(ctx, pvargDest, pvarSrc, LOCALE_USER_DEFAULT, wFlags, vt)
 }
 

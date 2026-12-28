@@ -778,11 +778,13 @@ pub fn VariantChangeTypeEx(
         // can be freed before it is copied (M1, X2).
         let Some(tmp) = crate::kernel32::lock()
             .process_heap
-            .try_alloc(&mut ctx.memory, 16)
+            .try_alloc(&mut ctx.memory, 24)
         else {
             return E_OUTOFMEMORY;
         };
-        crate::guest::write_user(&mut ctx.memory, tmp, &[0u8; 16]);
+        // A VARIANT is 24 bytes in a 64-bit program, all of which VariantCopy writes.
+        let size = if ctx.cpu.long_mode() { 24 } else { 16 };
+        crate::guest::write_user(&mut ctx.memory, tmp, &[0u8; 24]);
         let hr = VariantCopyInd(ctx, tmp, pvargSrc);
         if (hr as i32) < 0 {
             crate::kernel32::lock()
@@ -798,8 +800,9 @@ pub fn VariantChangeTypeEx(
                 .free(&mut ctx.memory, tmp);
             return clear_hr;
         }
-        let copied = rd_var(ctx, tmp).unwrap_or([0u8; 16]);
-        let ok = crate::guest::write_user(&mut ctx.memory, pvargDest, &copied);
+        let copied = crate::guest::user_bytes(&ctx.memory, tmp, size).map(<[u8]>::to_vec);
+        let ok = copied
+            .is_some_and(|copied| crate::guest::write_user(&mut ctx.memory, pvargDest, &copied));
         if !ok {
             ordinal9(ctx, tmp);
         }
@@ -999,25 +1002,6 @@ pub fn VariantChangeTypeEx(
     commit_dest(ctx, pvargDest, make_var(vt, payload), |_| {})
 }
 
-/// A 64-bit program's VARIANT changed to the type it already has, into another VARIANT, is a
-/// VariantCopy of all its 24 bytes, with no temporary of VariantChangeTypeEx's 16. None for
-/// every other call.
-pub(super) fn change_to_same_type(
-    ctx: &mut Context,
-    pvargDest: u32,
-    pvargSrc: u32,
-    vt: u16,
-) -> Option<u32> {
-    if !ctx.cpu.long_mode() || pvargDest == pvargSrc {
-        return None;
-    }
-    let held = crate::guest::user_bytes(&ctx.memory, pvargSrc, 24)?
-        .get(..2)
-        .and_then(|b| <[u8; 2]>::try_from(b).ok())
-        .map(u16::from_le_bytes)?;
-    (held == vt).then(|| super::ordinal10(ctx, pvargDest, pvargSrc))
-}
-
 /// VariantChangeTypeEx by ordinal (147).
 // Wine: dlls/oleaut32/oleaut32.spec 147 VariantChangeTypeEx
 #[win32_derive::dllexport]
@@ -1029,8 +1013,5 @@ pub fn ordinal147(
     wFlags: u16,
     vt: u16,
 ) -> u32 {
-    if let Some(hr) = change_to_same_type(ctx, pvargDest, pvargSrc, vt) {
-        return hr;
-    }
     VariantChangeTypeEx(ctx, pvargDest, pvargSrc, lcid, wFlags, vt)
 }

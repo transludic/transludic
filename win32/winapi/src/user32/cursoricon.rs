@@ -775,7 +775,8 @@ fn resolve_standin(
     }
     let mut bits_ptr = 0u32;
     let hbm_color = super::controls::with_guest_bytes(ctx, &bmi, |ctx, bmi_addr| {
-        super::controls::with_guest_bytes(ctx, &[0u8; 4], |ctx, ppv_addr| {
+        super::controls::with_guest_bytes(ctx, &[0u8; 8], |ctx, ppv_addr| {
+            // 8 bytes: a 64-bit program's CreateDIBSection writes a whole pointer.
             let bmp = gdi32::CreateDIBSection(
                 ctx,
                 HDC::null(),

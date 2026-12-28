@@ -130,3 +130,48 @@ fn a_pattern_brush_ignores_the_handles_upper_half_64() {
         },
     );
 }
+
+/// Recording testdata/w64_enum_fonts.w64.wine.txt: the callback gets all 8 bytes of lParam and
+/// a readable LOGFONT, and its last answer is the result; 0 stops the enumeration.
+// provenance: recording testdata/w64_enum_fonts.w64.wine.txt (Wine 12, 64-bit)
+#[test]
+fn enum_font_families_callback_64() {
+    use crate::test_util::{CALLBACK_64, ON_CALLBACK, SEEN_64};
+    const BIG: u64 = 0x1122_3344_5566_7788;
+    in_own_process(
+        concat!(module_path!(), "::enum_font_families_callback_64"),
+        || {
+            let mut ctx = setup();
+            for answer in [5u64, 0] {
+                let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = calls.clone();
+                ON_CALLBACK.with(|c| {
+                    *c.borrow_mut() = Some(Box::new(move |ctx, _, _| {
+                        let lf = ctx.cpu64.regs.rcx as u32;
+                        // lfFaceName is at 28 in a LOGFONTA.
+                        assert_eq!(ctx.memory.read::<[u8; 7]>(lf + 28), *b"Tahoma\0");
+                        seen.set(seen.get() + 1);
+                        ctx.cpu64.regs.rax = answer;
+                    }))
+                });
+                ctx.memory.write::<[u8; 60]>(BRUSH, [0; 60]);
+                ctx.memory.write::<u8>(BRUSH + 23, 1); // lfCharSet: DEFAULT_CHARSET
+                ctx.memory.write::<[u8; 6]>(BRUSH + 28, *b"Tahoma");
+                let args = [0, u64::from(BRUSH), CALLBACK_64.into(), BIG, 0];
+                let r = call_win64(&mut ctx, EnumFontFamiliesExA_win64, &args);
+                assert_eq!(r as u32, answer as u32, "EnumFontFamiliesExA");
+                assert_eq!(ctx.memory.read::<u64>(SEEN_64 + 24), BIG);
+                assert!(calls.get() >= 1);
+                if answer == 0 {
+                    assert_eq!(calls.get(), 1);
+                }
+                ctx.memory.write::<u64>(SEEN_64 + 24, 0);
+                let args = [0, u64::from(BRUSH) + 28, CALLBACK_64.into(), BIG];
+                let r = call_win64(&mut ctx, EnumFontFamiliesA_win64, &args);
+                assert_eq!(r as u32, answer as u32, "EnumFontFamiliesA");
+                assert_eq!(ctx.memory.read::<u64>(SEEN_64 + 24), BIG);
+            }
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+        },
+    );
+}

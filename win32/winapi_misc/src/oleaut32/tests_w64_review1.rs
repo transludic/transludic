@@ -126,3 +126,46 @@ fn destroying_a_bstr_array_leaves_strings_at_the_lower_half_64() {
         },
     );
 }
+
+/// Rows "ChangeType I4 from a variant's reference", "ChangeType I4 to itself" and "CopyInd from
+/// a variant's reference" of testdata/w64_variant_refs.w64.wine.txt: by name too, all 24 bytes
+/// of the VARIANT arrive, and the heap's next block is left alone.
+// provenance: recording testdata/w64_variant_refs.w64.wine.txt (Wine 12, 64-bit)
+#[test]
+fn a_variant_behind_a_reference_arrives_whole_64() {
+    use super::variant::VariantChangeTypeEx_win64;
+    use super::variant_ops::VariantCopyInd_win64;
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_variant_behind_a_reference_arrives_whole_64"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.cpu.long_mode = true;
+            let (inner, by_ref) = (VAL, VAL + 32);
+            let mut want = [0x22u8; 24];
+            want[..2].copy_from_slice(&VT_I4.to_le_bytes());
+            want[8..12].copy_from_slice(&7u32.to_le_bytes());
+            ctx.memory.write::<[u8; 24]>(inner, want);
+            ctx.memory.write::<[u8; 24]>(by_ref, [0x11; 24]);
+            ctx.memory.write::<u16>(by_ref, 0x400c); // VT_BYREF | VT_VARIANT
+            ctx.memory.write::<u64>(by_ref + 8, inner.into());
+            for (row, source) in [("from a reference", by_ref), ("to itself", inner)] {
+                ctx.memory.write::<[u8; 24]>(DEST, [0xcc; 24]);
+                ctx.memory.write::<u16>(DEST, 0);
+                let args = [DEST.into(), source.into(), 0x409, 0, VT_I4.into()];
+                assert_eq!(call_win64(&mut ctx, VariantChangeTypeEx_win64, &args), 0);
+                let got = ctx.memory.read::<[u8; 24]>(DEST);
+                assert_eq!(got[8..], want[8..], "ChangeType I4 {row}");
+                assert_eq!(got[..2], want[..2]);
+            }
+            ctx.memory.write::<[u8; 24]>(DEST, [0xcc; 24]);
+            ctx.memory.write::<u16>(DEST, 0);
+            let args = [DEST.into(), by_ref.into()];
+            assert_eq!(call_win64(&mut ctx, VariantCopyInd_win64, &args), 0);
+            let got = ctx.memory.read::<[u8; 24]>(DEST);
+            assert_eq!(got[8..], want[8..], "CopyInd");
+        },
+    );
+}
