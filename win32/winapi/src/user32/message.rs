@@ -391,11 +391,17 @@ pub(crate) fn try_post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam:
         return false;
     }
     st.message_queue.push(msg, QS_POSTED);
+    drop(st);
+    wake_main();
     true
 }
 
 /// Post a message to the target window's owning thread queue (ignoring delivery failure when
 /// the owning thread has already exited).
+///
+/// This is what a thread of the host (not a program thread) posts with, or try_post_message:
+/// neither needs a Context or the turn (gil.rs), and both end the receiving thread's wait for
+/// messages. A null window posts to the main thread.
 // Wine: dlls/win32u/message.c NtUserPostMessage, server/queue.c send_message
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
     let _ = try_post_message(hwnd, message, wParam, lParam);
@@ -1701,6 +1707,103 @@ fn queue_due_timers_matching(queue: &mut MessageQueue, want_hwnd: impl Fn(u32) -
     any
 }
 
+/// Where the main thread waits for a message, for a post into its queue to end the wait.
+static MAIN_WAIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(AWAKE);
+const AWAKE: u32 = 0;
+/// In the host's wait (get_main_message): host().wake() ends it.
+const IN_HOST_WAIT: u32 = 1;
+/// In a timed wait in gil: gil::signal() ends it.
+const NAPPING: u32 = 2;
+/// How many other threads are in a wait that a post to them must signal (Waiting::Other).
+static THREADS_NAPPING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A wait for messages that is about to look at its queue: made before that look, it notes
+/// where the thread is going to sleep, and a post from then on ends the sleep. Dropped, the
+/// thread is awake again.
+///
+/// No post goes unseen. The main thread stores its state, then looks at its queue under
+/// user32's lock; a post enters the queue under that lock, then reads the state. A post that
+/// had the lock before the look is found by it. One that had it after reads the state stored
+/// before the look (the lock orders the two) or a later one: AWAKE by the main thread itself,
+/// which looks again before it sleeps again, or by another post, which then wakes it. A wake
+/// before the sleep isn't lost either: SDL keeps the event queued (nothing between the look and
+/// host().wait() reads the queue), and gil::wait_until reads the signal count before it asks
+/// `ended`. Another thread is the same with THREAD_MESSAGES' lock and THREAD_MSG_SEQ.
+pub(super) enum Waiting {
+    Main,
+    Other { seq: u32 },
+}
+
+impl Waiting {
+    /// Thread `thread_id` is about to look, then wait in gil.
+    pub(super) fn napping(thread_id: u32) -> Self {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if thread_id == MAIN_THREAD_ID {
+            MAIN_WAIT.store(NAPPING, Relaxed);
+            Waiting::Main
+        } else {
+            THREADS_NAPPING.fetch_add(1, Relaxed);
+            Waiting::Other {
+                seq: THREAD_MSG_SEQ.load(Acquire),
+            }
+        }
+    }
+
+    /// The main thread is about to look, then wait in the host.
+    fn in_host() -> Self {
+        MAIN_WAIT.store(IN_HOST_WAIT, std::sync::atomic::Ordering::Relaxed);
+        Waiting::Main
+    }
+
+    /// Whether a post came since a `napping` wait was made: its sleep is over.
+    pub(super) fn ended(&self) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        match *self {
+            Waiting::Main => MAIN_WAIT.load(Relaxed) != NAPPING,
+            Waiting::Other { seq } => THREAD_MSG_SEQ.load(Acquire) != seq,
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self {
+            Waiting::Main => MAIN_WAIT.store(AWAKE, Relaxed),
+            Waiting::Other { .. } => {
+                THREADS_NAPPING.fetch_sub(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// A post entered the main thread's queue, and user32's lock is released: end its wait, if it
+/// is in one (Waiting). Taking the state down makes a burst of posts wake it once.
+fn wake_main() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MAIN_WAIT.load(Relaxed) == AWAKE {
+        return;
+    }
+    match MAIN_WAIT.swap(AWAKE, Relaxed) {
+        IN_HOST_WAIT => host::host().wake(),
+        NAPPING => crate::gil::signal(),
+        _ => {}
+    }
+}
+
+/// The longest a wait for messages naps before it looks for input again, ms.
+pub(super) fn nap_ms() -> u32 {
+    // (Tests make it longer than the test, so that only a post ends a nap.)
+    #[cfg(test)]
+    if let ms @ 1.. = TEST_NAP_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        return ms;
+    }
+    10
+}
+
+#[cfg(test)]
+pub(super) static TEST_NAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// GetMessage's message on the main thread: the next one, waiting for one if there's none.
 /// With SetTimer timers, the wait for input lasts until the next is due and makes its WM_TIMER
 /// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
@@ -1719,10 +1822,12 @@ fn get_main_message() -> MSG {
         let next = super::misc::next_timer_in();
         // Only with no other thread may the wait block in the host's event wait: it holds the
         // turn, so another thread's post (or its first instruction) would never come (issue
-        // 1422: Wine's clipboard.c test_messages). Otherwise the loop below looks every 10 ms.
+        // 1422: Wine's clipboard.c test_messages). Otherwise the loop below naps.
         // Nor while another process may post to this one (kernel32 xproc.rs).
+        // (A thread of the host posts without the turn, and ends the wait: wake_main.)
         if next.is_none() && crate::gil::thread_count() <= 1 && !crate::kernel32::xproc::linked() {
             loop {
+                let waiting = Waiting::in_host();
                 {
                     let mut st = lock();
                     st.message_queue.looked_at(0, true);
@@ -1731,6 +1836,11 @@ fn get_main_message() -> MSG {
                     }
                 }
                 let message = host::host().wait();
+                drop(waiting);
+                // None: woken for a post, which the next look takes.
+                let Some(message) = message else {
+                    continue;
+                };
                 let mut notify = DinputNotify::default();
                 {
                     let mut st = lock();
@@ -1740,6 +1850,7 @@ fn get_main_message() -> MSG {
             }
         }
         poll_host();
+        let waiting = Waiting::napping(MAIN_THREAD_ID);
         {
             let mut st = lock();
             queue_due_timers(&mut st.message_queue);
@@ -1749,25 +1860,20 @@ fn get_main_message() -> MSG {
             }
         }
         // Input is looked for again at least every 10 ms meanwhile; other threads run. A
-        // message another thread sends ends the wait at once.
-        let ms = next.unwrap_or(10).clamp(1, 10);
-        nap(MAIN_THREAD_ID, ms);
+        // message posted, or sent by another thread, ends the nap at once.
+        let ms = next.unwrap_or(nap_ms()).clamp(1, nap_ms());
+        nap(MAIN_THREAD_ID, ms, &waiting);
     }
 }
 
-/// A GetMessage wait's pause of `ms`, other threads running meanwhile, ended early by a message
-/// another thread sends to thread `tid` (sent.rs signals; a plain sleep would make each
-/// inter-thread send wait for the next 10 ms look).
-fn nap(tid: u32, ms: u32) {
-    // (No other thread: nothing can send; the plain sleep, as before.)
-    if !crate::gil::threaded() {
-        crate::gil::sleep(ms);
-        return;
-    }
+/// A GetMessage wait's pause of `ms`, other threads running meanwhile, ended early by a post
+/// (`waiting`) or by a message another thread sends to thread `tid` (sent.rs): both raise
+/// gil::signal. (Also with no other program thread: a thread of the host may post.)
+fn nap(tid: u32, ms: u32, waiting: &Waiting) {
     let end = host::host().time().wrapping_add(ms);
     crate::gil::wait_until(
         Some(end),
-        || super::sent::waiting(tid).then_some(()),
+        || (super::sent::waiting(tid) || waiting.ended()).then_some(()),
         || None,
     );
 }
@@ -1811,12 +1917,17 @@ fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Op
         if !filter_window_ok(hWnd) {
             return None;
         }
+        // (Before the look: a post from here on ends the nap. A window procedure the look runs
+        // may wait itself, which ends this nap at once: one more round.)
+        let waiting = Waiting::napping(ctx.thread_id);
         if let Some(msg) = peek_message(ctx, hWnd, min, max, true, 0) {
             return Some(msg);
         }
         // Input is looked for again at least every 10 ms meanwhile; other threads run.
-        let ms = super::misc::next_timer_in().unwrap_or(10).clamp(1, 10);
-        nap(ctx.thread_id, ms);
+        let ms = super::misc::next_timer_in()
+            .unwrap_or(nap_ms())
+            .clamp(1, nap_ms());
+        nap(ctx.thread_id, ms, &waiting);
     }
 }
 
@@ -2066,13 +2177,19 @@ static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 static THREAD_MSG_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn push_thread_message(owner: u32, msg: MSG) -> usize {
-    let depth = {
+    let (depth, napping) = {
         let mut queue = thread_messages();
         queue.push((owner, msg));
         THREAD_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
-        queue.len()
+        // (Read under the lock a napping thread's look takes: Waiting.)
+        let napping = THREADS_NAPPING.load(std::sync::atomic::Ordering::Relaxed) != 0;
+        (queue.len(), napping)
     };
+    // GetMessage waits on the condvar; MsgWaitForMultipleObjects naps in gil.
     THREAD_MESSAGE_POSTED.notify_all();
+    if napping {
+        crate::gil::signal();
+    }
     depth
 }
 
@@ -2544,6 +2661,7 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
         time: 0,
         pt: POINT::default(),
     });
+    wake_main();
 }
 
 /// Wine: dlls/win32u/message.c NtUserPostMessage: a null window posts to the thread
