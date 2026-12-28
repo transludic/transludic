@@ -44,6 +44,8 @@ pub const EXPORTS: &[&str] = &[
     "glGenProgramsARB",
     "glGetBufferParameteriv",
     "glGetBufferParameterivARB",
+    "glGetBufferPointerv",
+    "glGetBufferPointervARB",
     "glGetBufferSubData",
     "glGetBufferSubDataARB",
     "glGetCompressedTexImage",
@@ -595,6 +597,16 @@ pub fn glIsProgramARB(ctx: &mut Context, a0: u32) -> u32 {
     crate::gl::exports::glIsProgramARB(ctx, a0)
 }
 
+/// GL_ARB_vertex_buffer_object (never compiled into display lists, as every query).
+// Wine: include/wine/wgl.h glGetBufferPointervARB
+#[win32_derive::dllexport]
+pub fn glGetBufferPointervARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    if !list::outside_begin_end() {
+        return;
+    }
+    crate::gl::exports::glGetBufferPointervARB(ctx, a0, a1, a2)
+}
+
 /// Mesa: main/bufferobj.c _mesa_MapBuffer (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glMapBufferARB(ctx: &mut Context, a0: u32, a1: u32) -> u32 {
@@ -774,6 +786,13 @@ pub fn glBufferSubData(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
 #[win32_derive::dllexport]
 pub fn glGetBufferSubData(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     glGetBufferSubDataARB(ctx, a0, a1, a2, a3)
+}
+
+/// OpenGL 1.5's name.
+// Wine: include/wine/wgl.h glGetBufferPointervARB
+#[win32_derive::dllexport]
+pub fn glGetBufferPointerv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    glGetBufferPointervARB(ctx, a0, a1, a2)
 }
 
 /// Mesa: main/bufferobj.c _mesa_MapBuffer (OpenGL 1.5).
@@ -1183,6 +1202,14 @@ pub fn glMultiDrawElementsEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: 
     glMultiDrawElements(ctx, a0, a1, a2, a3, a4)
 }
 
+#[cfg(test)]
+mod tests_buffer_pointer;
+#[cfg(test)]
+mod tests_buffer_pointer_freed;
+#[cfg(test)]
+mod tests_buffer_pointer_replaced;
+#[cfg(all(test, feature = "x64"))]
+mod tests_buffer_pointer_x64;
 #[cfg(test)]
 mod tests_gl12_15_aliases;
 #[cfg(test)]

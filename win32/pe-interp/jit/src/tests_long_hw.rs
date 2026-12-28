@@ -427,10 +427,11 @@ fn runtime_syms() -> HashMap<String, usize> {
         )*};
     }
     entries! { tcir_long: tcir_long_string tcir_long_cpuid tcir_long_divide_error tcir_long_trap
-    tcir_long_builtin_at tcir_long_xchg tcir_long_fld80 tcir_long_fst80_low
+    tcir_long_builtin_at tcir_long_xchg tcir_long_locked tcir_long_fld80 tcir_long_fst80_low
     tcir_long_fst80_high }
-    entries! { tcir: tcir_dispatch tcir_rcpss tcir_rsqrtss tcir_ldmxcsr tcir_stmxcsr tcir_xchg tcir_cmpxchg
-    tcir_cmpxchg8b tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fprem tcir_fprem_cc }
+    entries! { tcir: tcir_dispatch tcir_rcpss tcir_rsqrtss tcir_ldmxcsr tcir_stmxcsr tcir_locked
+    tcir_xchg tcir_cmpxchg tcir_cmpxchg8b tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fprem
+    tcir_fprem_cc }
     m
 }
 
@@ -463,6 +464,10 @@ fn sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'static str>)> {
         (
             "tcir_long_xchg",
             of(tcir_long::tcir_long_xchg as unsafe extern "C-unwind" fn(_, _, _) -> _),
+        ),
+        (
+            "tcir_long_locked",
+            of(tcir_long::tcir_long_locked as unsafe extern "C-unwind" fn(_, _, _, _) -> _),
         ),
         (
             "tcir_long_fld80",

@@ -31,7 +31,7 @@ use crate::ir_long::{self, Callee};
 use crate::{Block, IP, llvm_long, write_if_changed};
 
 /// The convention this file's text is written for (runtime tcir_long.rs `ABI`).
-const ABI: u32 = 1;
+const ABI: u32 = 2;
 
 /// f_X for a lowered function: Rust mode's depth check (func.rs gen_wrapper), then the
 /// compiled code. A chunk of a split function passes the whole function's entry (`whole`):

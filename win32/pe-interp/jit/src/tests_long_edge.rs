@@ -681,11 +681,11 @@ fn what_the_front_end_refuses() {
     type F = fn(&mut CodeAssembler) -> Result<(), IcedError>;
     let mut list: Vec<(&str, Mnemonic, F)> = Vec::new();
     let mut r = |why, m, f: F| list.push((why, m, f));
-    r("lock prefix", Mnemonic::Add, |a| {
-        a.lock().add(qword_ptr(rsi), rax)
+    r("lock prefix", Mnemonic::Adc, |a| {
+        a.lock().adc(qword_ptr(rsi), rax)
     });
-    r("lock prefix", Mnemonic::Inc, |a| {
-        a.lock().inc(dword_ptr(rsi))
+    r("lock prefix", Mnemonic::Sbb, |a| {
+        a.lock().sbb(dword_ptr(rsi), eax)
     });
     r("fs segment", Mnemonic::Mov, |a| {
         a.mov(rax, qword_ptr(0x30).fs())

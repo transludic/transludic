@@ -543,6 +543,9 @@ impl SelfLoop {
         );
         lx.label(resume);
         lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+        if self.next != 0 {
+            lx.fn_rec.hand(self.next as u32);
+        }
         let _ = writeln!(
             lx.body,
             "  store i32 {me}depth, ptr %depth_ptr, align 4, !tbaa !9
@@ -673,12 +676,15 @@ impl SelfLoop {
         let initial = self.initial();
         lx.label("next_chunk".into());
         lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+        let chunk_callee = format!("t_{pc:x}");
+        let chunk_args = format!("ptr %st, ptr %mem, i32 {pc}");
+        lx.fn_rec.call_from_args(&chunk_callee, &chunk_args);
         let _ = writeln!(
             lx.body,
             "  %chunk_size = load i32, ptr %active, align 4
   %chunk_depth = add nuw i32 {offset}, %chunk_size
   store i32 %chunk_depth, ptr %depth_ptr, align 4, !tbaa !9
-  %chunk_res = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 {pc})
+  %chunk_res = call i64 @{chunk_callee}({chunk_args})
   %chunk_ret = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %chunk_res)
   store i32 %outer, ptr %depth_ptr, align 4, !tbaa !9"
         );
