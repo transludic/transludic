@@ -50,6 +50,11 @@ fn shell32_pidl_malloc_and_extract_icon_ex() {
             // SHGetMalloc rejects NULL with E_INVALIDARG.
             assert_eq!(SHGetMalloc(&mut ctx, 0), E_INVALIDARG);
 
+            // SHGetDesktopFolder is refused with a NULL folder.
+            ctx.memory.write::<u32>(ppidl, 0x1234);
+            assert_eq!(SHGetDesktopFolder(&mut ctx, ppidl), 0x8000_4001);
+            assert_eq!(ctx.memory.read::<u32>(ppidl), 0);
+
             // ExtractIconExW: count query (-1), extraction (0), missing file (u32::MAX: Wine run
             // extracticon.c). One stand-in icon, counted once for both arrays, is our choice
             // (that run: 2 for one icon with both arrays).

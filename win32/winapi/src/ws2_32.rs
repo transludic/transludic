@@ -427,7 +427,16 @@ pub fn gethostbyname(_ctx: &mut Context, name: u32) -> u32 {
     crate::kernel32::set_last_error(WSANOTINITIALISED);
     0
 }
-/// getaddrinfo before a successful WSAStartup (always, here): *ppResult NULL, then
+/// What a lookup that isn't done answers: WSANOTINITIALISED before WSAStartup, and on a host
+/// network, where WSAStartup succeeded, WSANO_RECOVERY: a failure asking again doesn't mend.
+fn no_lookup_error() -> u32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return 11003; // WSANO_RECOVERY
+    }
+    WSANOTINITIALISED
+}
+/// getaddrinfo before a successful WSAStartup (always, without a host network): *ppResult NULL, then
 /// WSANOTINITIALISED, returned and as the last error, as Microsoft documents it. Wine starts
 /// with `*info = NULL` too and fails no-name-no-service with WSAHOST_NOT_FOUND, but resolves
 /// names without WSAStartup (refused through faked!). Issue 1104: *ppResult was left unset.
@@ -448,15 +457,21 @@ pub fn getaddrinfo(
     // checks startup first). Wine fails no name and no service with WSAHOST_NOT_FOUND before
     // anything else, and resolves names without WSAStartup.
     if pNodeName == 0 && pServiceName == 0 {
-        crate::kernel32::set_last_error(WSANOTINITIALISED);
-        return WSANOTINITIALISED as i32;
+        const WSAHOST_NOT_FOUND: u32 = 11001;
+        let error = match no_lookup_error() {
+            WSANOTINITIALISED => WSANOTINITIALISED,
+            _ => WSAHOST_NOT_FOUND, // started: neither name (Microsoft's EAI_NONAME)
+        };
+        crate::kernel32::set_last_error(error);
+        return error as i32;
     }
+    let error = no_lookup_error();
     crate::faked::faked!(
         "ws2_32",
-        "getaddrinfo: WSANOTINITIALISED, no name is resolved (Wine resolves without WSAStartup)"
+        "getaddrinfo: no name is resolved (WSANOTINITIALISED, or WSANO_RECOVERY on a host network)"
     );
-    crate::kernel32::set_last_error(WSANOTINITIALISED);
-    WSANOTINITIALISED as i32
+    crate::kernel32::set_last_error(error);
+    error as i32
 }
 /// freeaddrinfo: getaddrinfo never hands out a list here, so there is nothing to free.
 // Wine: dlls/ws2_32/protocol.c freeaddrinfo (walks and frees the list; NULL is nothing)
@@ -467,7 +482,7 @@ pub fn freeaddrinfo(_ctx: &mut Context, pAddrInfo: u32) {
     }
 }
 /// getnameinfo before WSAStartup: WSANOTINITIALISED (Microsoft's documented error), set as the
-/// last error too; no lookup is made (Wine's goes to the host: refused through faked!).
+/// last error too (`no_lookup_error`); no lookup is made (Wine's goes to the host: refused through faked!).
 // Wine: dlls/ws2_32/protocol.c getnameinfo
 #[win32_derive::dllexport]
 pub fn getnameinfo(
@@ -480,12 +495,13 @@ pub fn getnameinfo(
     ServiceBufferSize: u32,
     Flags: i32,
 ) -> i32 {
+    let error = no_lookup_error();
     crate::faked::faked!(
         "ws2_32",
-        "getnameinfo: WSANOTINITIALISED, no lookup (Wine looks up without WSAStartup)"
+        "getnameinfo: no lookup (WSANOTINITIALISED, or WSANO_RECOVERY on a host network)"
     );
-    crate::kernel32::set_last_error(WSANOTINITIALISED);
-    WSANOTINITIALISED as i32
+    crate::kernel32::set_last_error(error);
+    error as i32
 }
 
 // The WSAAsync* calls (wsock32 exports them too). Wine answers each request by posting the

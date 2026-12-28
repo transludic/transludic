@@ -13,8 +13,8 @@ pub use misc::{
     avifil32, avrt, bcrypt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep,
     gdiplus, imagehlp, iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32,
     netapi32, oleacc, oleaut32, pdh, powrprof, rpcrt4, setupapi, shcore, shfolder, shlwapi,
-    shlwapi_stream, tapi32, urlmon, uxtheme, version, wininet, winspool, wintrust, wmvcore,
-    wnaspi32, wtsapi32, x3daudio1_1, xinput1_3, xinput1_4,
+    shlwapi_stream, tapi32, urlmon, uxtheme, version, winhttp, wininet, winspool, wintrust,
+    wmvcore, wnaspi32, wtsapi32, x3daudio1_1, xinput1_3, xinput1_4,
 };
 pub use winapi_core::*;
 
