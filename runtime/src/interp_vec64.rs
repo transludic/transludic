@@ -9,7 +9,7 @@
 use iced_x86::MemorySize;
 
 use super::*;
-use crate::fpu::{FPU, ldmxcsr};
+use crate::fpu::{FPU, MXCSR_MASK_LONG as MXCSR_MASK, ldmxcsr, ldmxcsr_at};
 use crate::sse::*;
 
 /// What the shared bodies answer; `Fault` as `gp_fault` made it.
@@ -97,13 +97,14 @@ fn picked(ctx: &Context, d: &Dec) -> Res<()> {
 pub fn is_wide_form(m: Mnemonic, ops: &[Opnd], sizes: &[u8]) -> bool {
     use Mnemonic::*;
     let wide = |n: usize| sizes[n] == 8;
-    matches!(m, Maskmovq | Maskmovdqu)
+    matches!(m, Maskmovq | Maskmovdqu | Ldmxcsr | Fxrstor | Fxrstor64)
         || matches!(m, Cvtsi2ss | Cvtsi2sd) && wide(1)
         || (0..ops.len()).any(|n| wide(n) && matches!(ops[n], Opnd::Gpr { .. }))
 }
 
-/// The forms with a 64-bit general register, or a 64-bit integer to convert; and maskmov's
-/// check. False if the shared bodies are to run `d`.
+/// The forms with a 64-bit general register, or a 64-bit integer to convert; maskmov's check;
+/// and the report of what the arithmetic won't follow in an mxcsr that is loaded. False if the
+/// shared bodies are to run `d`.
 fn wide(ctx: &mut Context, d: &Dec) -> Res<bool> {
     use Mnemonic::*;
     let m = d.mnemonic;
@@ -148,6 +149,15 @@ fn wide(ctx: &mut Context, d: &Dec) -> Res<bool> {
         }
         Maskmovq | Maskmovdqu => {
             picked(ctx, d)?;
+            return Ok(false);
+        }
+        Ldmxcsr | Fxrstor | Fxrstor64 => {
+            let at = if m == Ldmxcsr { 0 } else { 24 };
+            let v = ctx.memory.read::<u32>(ea(ctx, d).wrapping_add(at));
+            // (With reserved bits it isn't loaded.)
+            if v & !MXCSR_MASK == 0 {
+                ldmxcsr_at(v, d.ip32());
+            }
             return Ok(false);
         }
         _ => return Ok(false),

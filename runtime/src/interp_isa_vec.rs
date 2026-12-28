@@ -367,7 +367,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         Fxrstor | Fxrstor64 => {
             let a = ea(ctx, i);
             let mxcsr = ctx.memory.read::<u32>(a.wrapping_add(24));
-            if mxcsr & !crate::fpu::MXCSR_MASK != 0
+            if mxcsr & !MXCSR_MASK != 0
                 && let Some(to) = gp_fault(ctx, i, 0, &format!("unsupported MXCSR bits {mxcsr:#x}"))
             {
                 return Some(Flow::Fault(to));
@@ -1134,12 +1134,12 @@ fn sse(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         }
         Ldmxcsr => {
             let v = get(ctx, i, 0);
-            if v & !crate::fpu::MXCSR_MASK != 0
+            if v & !MXCSR_MASK != 0
                 && let Some(to) = gp_fault(ctx, i, 0, &format!("unsupported MXCSR bits {v:#x}"))
             {
                 return Some(Flow::Fault(to));
             }
-            ctx.cpu.mxcsr = v & crate::fpu::MXCSR_MASK;
+            ctx.cpu.mxcsr = v & MXCSR_MASK;
             ldmxcsr(v);
         }
         _ => return None,

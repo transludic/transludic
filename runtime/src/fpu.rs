@@ -691,6 +691,21 @@ pub fn set_faked(f: FakedFn) {
 /// denormals-are-zero), matching Intel SDM vol. 2A FXSAVE/LDMXCSR.
 pub const MXCSR_MASK: u32 = 0xffbf;
 
+/// The bits 64-bit code can set: DAZ too, which every such processor has. It is kept, though the
+/// arithmetic doesn't follow it.
+#[cfg(feature = "x64")]
+pub const MXCSR_MASK_LONG: u32 = 0xffff;
+
+/// The mxcsr bits the running code can set.
+fn mxcsr_mask(cpu: &crate::CPU) -> u32 {
+    #[cfg(feature = "x64")]
+    if cpu.long_mode() {
+        return MXCSR_MASK_LONG;
+    }
+    let _ = cpu;
+    MXCSR_MASK
+}
+
 /// MXCSR fields a program set that aren't modelled, each reported once (bit set: reported).
 static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -701,20 +716,28 @@ static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// non-default field is reported once through the faked registry (kind "flag", area "sse").
 #[inline]
 pub fn ldmxcsr(v: u32) {
-    ldmxcsr_once(v, &MXCSR_IGNORED);
+    ldmxcsr_once(v, None, &MXCSR_IGNORED);
+}
+
+/// `ldmxcsr` for 64-bit code: the report names `at`, the instruction that loads `v`. A function
+/// of ours that loads one for the program gives the address it returns to.
+#[cfg(feature = "x64")]
+#[inline]
+pub fn ldmxcsr_at(v: u32, at: u32) {
+    ldmxcsr_once(v, Some(at), &MXCSR_IGNORED);
 }
 
 /// `ldmxcsr`, with the fields already reported in `reported` (a test has its own).
 #[inline]
-fn ldmxcsr_once(v: u32, reported: &std::sync::atomic::AtomicU32) {
+fn ldmxcsr_once(v: u32, at: Option<u32>, reported: &std::sync::atomic::AtomicU32) {
     if v & 0xffc0 != 0x1f80 {
-        mxcsr_ignored(v, reported);
+        mxcsr_ignored(v, at, reported);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn mxcsr_ignored(v: u32, reported: &std::sync::atomic::AtomicU32) {
+fn mxcsr_ignored(v: u32, at: Option<u32>, reported: &std::sync::atomic::AtomicU32) {
     use std::sync::atomic::Ordering::Relaxed;
     const FIELDS: [(u32, u32, &str); 4] = [
         (
@@ -728,6 +751,19 @@ fn mxcsr_ignored(v: u32, reported: &std::sync::atomic::AtomicU32) {
     ];
     for (mask, normal, what) in FIELDS {
         if v & mask == normal || reported.fetch_or(mask, Relaxed) & mask != 0 {
+            continue;
+        }
+        if let Some(at) = at {
+            // (They round by it, in the 64-bit interpreter.)
+            let by = match mask {
+                0x6000 => " by arithmetic, not by conversions to integers",
+                _ => "",
+            };
+            let what = format!("{what}{by} (MXCSR {v:#06x} loaded at {at:#x})");
+            match FAKED.get() {
+                Some(f) => f("flag", "sse", &what),
+                None => log::warn!("{what}"),
+            }
             continue;
         }
         log::warn!("{what} (MXCSR {v:#06x})");
@@ -885,7 +921,7 @@ mod tests {
         }
         set_faked(record);
         let reported = AtomicU32::new(0);
-        let ldmxcsr = |v| ldmxcsr_once(v, &reported);
+        let ldmxcsr = |v| ldmxcsr_once(v, None, &reported);
         ldmxcsr(0x1f80);
         ldmxcsr(0x1fbf); // exception flags only
         assert!(HITS.take().is_empty());
@@ -1270,7 +1306,7 @@ impl crate::Context {
 
     /// fxsave: the 512-byte image of the x87, MMX and SSE state. Bytes 0..288 (0..416 in 64-bit
     /// code, with XMM8-15); the processor leaves the rest alone, and so do we. Stores
-    /// `self.cpu.mxcsr` at offset 24, and `MXCSR_MASK` 0xffbf at offset 28 (no DAZ).
+    /// `self.cpu.mxcsr` at offset 24, and the bits it can have at offset 28.
     pub fn fxsave(&mut self, addr: u32) {
         let fpu = &self.cpu.fpu;
         let mut b = [0u8; 416];
@@ -1279,7 +1315,7 @@ impl crate::Context {
         b[4] = fpu.abridged_tags();
         // FOP, FIP, FCS, FDP, FDS: 0.
         b[24..28].copy_from_slice(&self.cpu.mxcsr.to_le_bytes());
-        b[28..32].copy_from_slice(&MXCSR_MASK.to_le_bytes());
+        b[28..32].copy_from_slice(&mxcsr_mask(&self.cpu).to_le_bytes());
         for k in 0..8 {
             b[32 + 16 * k..][..10].copy_from_slice(&fpu.image_reg(&self.cpu.mmx, k));
         }
@@ -1305,7 +1341,7 @@ impl crate::Context {
         cpu.fpu
             .load_stack(top, |j| tags >> j & 1 != 0, Some((&regs, &mut cpu.mmx)));
         let mxcsr = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
-        cpu.mxcsr = mxcsr & MXCSR_MASK;
+        cpu.mxcsr = mxcsr & mxcsr_mask(cpu);
         ldmxcsr(mxcsr);
         let n = self.fx_xmm_count();
         #[cfg(feature = "x64")]

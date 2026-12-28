@@ -154,7 +154,8 @@ fn diff(host: &(State, Mem), ours: &(State, Mem), b: &Built) -> Vec<String> {
             out.push(format!("xmm{n}: host {h:#x}, ours {o:#x}"));
         }
     }
-    // (The processor's x87 writes the registers these are in.)
+    // Not after x87 code: the processor's mm registers are the low 64 bits of its st registers,
+    // and ours aren't, so an st register written shows in the host's alone.
     for (n, (h, o)) in host.0.mm.iter().zip(&ours.0.mm).enumerate() {
         if h != o && !b.x87 {
             out.push(format!("mm{n}: host {h:#x}, ours {o:#x}"));
@@ -2189,16 +2190,15 @@ fn translated_code_is_entered() {
     }
 }
 
-/// Whether this is the process in which `name`, a test of this file, runs alone: what it sets is
+/// Whether this is the process in which the test `name` runs alone: what it sets is
 /// the whole process's. Otherwise it has passed in one.
-fn alone(name: &str) -> bool {
+pub(crate) fn alone(name: &str) -> bool {
     const CHILD: &str = "INTERP64_ALONE";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let name = format!("tests_interp64::{name}");
     let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", &name, "--test-threads=1"])
+        .args(["--exact", name, "--test-threads=1"])
         .env(CHILD, "1")
         .output()
         .expect("child test");
@@ -2229,7 +2229,7 @@ fn enter_translated(ctx: &mut Context, entry: u32, body: fn(&mut Context)) -> u3
 /// And the depth bound and the host stack's floor themselves.
 #[test]
 fn an_interrupt_is_served_where_nothing_is_lost() {
-    if !alone("an_interrupt_is_served_where_nothing_is_lost") {
+    if !alone("tests_interp64::an_interrupt_is_served_where_nothing_is_lost") {
         return;
     }
     use runtime::interrupt;

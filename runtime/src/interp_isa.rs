@@ -16,9 +16,9 @@ use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Registe
 
 use super::steppable::{has_xmm, sse_without_xmm};
 use crate::fault::{divide_truncated, set_quotient};
-use crate::fpu::FPU;
 #[cfg(feature = "x64")]
 use crate::fpu::ldmxcsr;
+use crate::fpu::{FPU, MXCSR_MASK};
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;

@@ -6,10 +6,10 @@
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
-use crate::tests_interp64::{GS, Guest, REGION, all_stop, compare, run_one, same};
+use crate::tests_interp64::{GS, Guest, REGION, all_stop, alone, compare, run_one, same};
 use crate::tests_long_hw::{Case, Lay, case, lay};
-use iced_x86::IcedError;
 use iced_x86::code_asm::*;
+use iced_x86::{IcedError, Mnemonic};
 
 type A = CodeAssembler;
 type R = Result<(), IcedError>;
@@ -52,6 +52,31 @@ fn sse_cases() -> Vec<Case> {
             a.ret()
         }));
     }
+    // Every bit up to 15 is the program's, denormals-are-zero among them.
+    for v in [0x1fc0, 0x9f80, 0x9fc0, 0x1fbf, 0xffff] {
+        out.push(case(format!("mxcsr {v:#x}"), move |a, l| {
+            set_mxcsr(a, l, v)?;
+            a.stmxcsr(dword_ptr(l.data + CW + 4))?;
+            set_mxcsr(a, l, MXCSR)?;
+            a.ret()
+        }));
+    }
+    out.push(case("mxcsr 0x9fc0 by fxrstor", |a, l| {
+        set_mxcsr(a, l, MXCSR)?;
+        a.mov(rdi, l.data + 0x400)?;
+        a.db(&[0x0f, 0xae, 0x07])?;
+        a.mov(ebx, dword_ptr(rdi + 28))?;
+        a.mov(dword_ptr(rdi + 24), 0x9fc0)?;
+        a.db(&[0x0f, 0xae, 0x0f])?;
+        a.stmxcsr(dword_ptr(l.data + CW + 4))?;
+        // The rest of the image isn't this case's.
+        a.lea(rsi, qword_ptr(rdi))?;
+        a.xor(eax, eax)?;
+        a.mov(ecx, 64)?;
+        a.db(&[0xf3, 0x48, 0xab])?; // rep stosq
+        set_mxcsr(a, l, MXCSR)?;
+        a.ret()
+    }));
     out.push(case("maskmovdqu", |a, l| {
         a.mov(rdi, l.data + OUT + 3)?;
         a.maskmovdqu(xmm0, xmm1)?;
@@ -292,6 +317,33 @@ fn x87_cases() -> Vec<Case> {
             codes(a)
         }));
     }
+    // Arithmetic and narrower stores under each rounding, results a double can hold.
+    for (x, y) in [(1.0, 10.0), (-1.0, 3.0), (2.0, 0.1), (-0.7, 1e17)] {
+        for rc in 0..4u32 {
+            out.push(with(
+                format!("rounded {x} {y}, {rc}"),
+                &[y, x],
+                move |a, l| {
+                    a.mov(word_ptr(l.data + CW), 0x27f | rc << 10)?;
+                    a.fldcw(word_ptr(l.data + CW))?;
+                    // fadd, fmul, fsub, fsubr, fdiv, fdivr with an m64.
+                    for (k, reg) in [0u8, 1, 4, 5, 6, 7].into_iter().enumerate() {
+                        a.fld(st0)?;
+                        a.db(&[0xdc, reg << 3 | 0x06])?;
+                        a.fstp(qword_ptr(rdi + 8 * k as u64))?;
+                    }
+                    a.fld(st1)?;
+                    a.fsqrt()?;
+                    a.fstp(qword_ptr(rdi + 0x30))?;
+                    a.fld(st0)?;
+                    a.fstp(dword_ptr(rdi + 0x38))?;
+                    a.fld(st1)?;
+                    a.fdivrp(st1, st0)?;
+                    a.fstp(qword_ptr(rdi + 0x40))
+                },
+            ));
+        }
+    }
     for x in ROUND {
         for rc in 0..4u32 {
             out.push(with(format!("to integers {x}, {rc}"), &[x], move |a, l| {
@@ -380,14 +432,14 @@ fn x87_cases() -> Vec<Case> {
             "fx",
             &[0x0f, 0xae, 0x07],
             &[0x0f, 0xae, 0x0f],
-            &[8, 12, 16, 20, 28],
+            &[8, 12, 16, 20],
             6,
         ),
         (
             "fx64",
             &[0x48, 0x0f, 0xae, 0x07],
             &[0x48, 0x0f, 0xae, 0x0f],
-            &[8, 12, 16, 20, 28],
+            &[8, 12, 16, 20],
             6,
         ),
     ];
@@ -437,6 +489,55 @@ fn x87_cases() -> Vec<Case> {
             }));
         }
     }
+    // Whether a conversion from an integer pair in memory empties the x87 stack for mm
+    // registers: cvtpi2ps, cvtpi2pd.
+    for (name, code) in [
+        ("cvtpi2ps m64", &[0x0f, 0x2a, 0x06][..]),
+        ("cvtpi2pd m64", &[0x66, 0x0f, 0x2a, 0x06]),
+    ] {
+        out.push(with(name, &[], move |a, _| {
+            a.fninit()?;
+            a.db(code)?;
+            a.db(&[0xd9, 0x37])?; // fnstenv [rdi]
+            for k in [12, 16, 20, 24] {
+                a.mov(dword_ptr(rdi + k), 0)?;
+            }
+            a.emms()
+        }));
+    }
+    // What isn't a number, and the bits of it: `y` is in memory, `x` in st0.
+    let [quiet, negative, signaling] = [
+        0x7ff8_0000_0000_1234,
+        0xfff8_0000_0000_5678,
+        0x7ff0_0000_0000_9abc,
+    ]
+    .map(f64::from_bits);
+    for (name, x, y, reg) in [
+        ("inf - inf", f64::INFINITY, f64::INFINITY, 4u8),
+        ("0 / 0", 0.0, 0.0, 6),
+        ("0 * inf", 0.0, f64::INFINITY, 1),
+        ("quiet + quiet", quiet, negative, 0),
+        ("quiet + quiet, swapped", negative, quiet, 0),
+        ("quiet + signaling", quiet, signaling, 0),
+        ("1 + signaling", 1.0, signaling, 0),
+    ] {
+        out.push(with(name, &[y, x], move |a, _| {
+            a.db(&[0xdc, reg << 3 | 0x06])?;
+            store(a, 0, 2)
+        }));
+    }
+    out.push(with("sqrt(-1)", &[-1.0], |a, _| {
+        a.fsqrt()?;
+        store(a, 0, 1)
+    }));
+    for (name, code) in [("fsin", 0xfe), ("fcos", 0xff), ("fptan", 0xf2)] {
+        out.push(with(format!("{name} 2^63"), &[ROUND[17]], move |a, _| {
+            a.db(&[0xd9, code])?;
+            a.fnstsw(ax)?;
+            a.and(ax, 0x400)?;
+            store(a, 0, 1)
+        }));
+    }
     // Which registers are empty, in the tags of an image.
     out.push(with("fincstp, fdecstp, ffree", &[1.0, 2.0, 3.0], |a, _| {
         a.ffree(st1)?;
@@ -474,12 +575,12 @@ fn x87_cases() -> Vec<Case> {
 
 #[test]
 fn sse_own_cases() {
-    same(sse_cases, 12);
+    same(sse_cases, 18);
 }
 
 #[test]
 fn x87_own_cases() {
-    same(x87_cases, 187);
+    same(x87_cases, 216);
 }
 
 pub(crate) fn all() -> Vec<Case> {
@@ -604,4 +705,62 @@ fn bad_operands_stop_the_run() {
         a.ret()
     });
     assert_eq!(run_one(&mut guest, low).1, None);
+}
+
+/// What the arithmetic won't follow in an mxcsr is told of once, with the instruction's address,
+/// whichever instruction loads it.
+#[test]
+fn ignored_mxcsr_modes_are_reported() {
+    if !alone("tests_interp64_vec::ignored_mxcsr_modes_are_reported") {
+        return;
+    }
+    thread_local!(static TOLD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+    runtime::set_faked(|kind, area, what| {
+        TOLD.with_borrow_mut(|t| t.push(format!("{kind} {area} {what}")));
+    });
+    let l = lay();
+    let mut guest = Guest::new(&l, &[]);
+    let mut told = |name: &str, want: &[(&str, u32)], build: fn(&mut A, &Lay) -> R| {
+        let (b, end) = run_one(
+            &mut guest,
+            case(name, move |a, l| {
+                build(a, l)?;
+                a.ret()
+            }),
+        );
+        assert_eq!(end, None, "{name}");
+        let load = b
+            .instrs
+            .iter()
+            .find(|i| [Mnemonic::Ldmxcsr, Mnemonic::Fxrstor].contains(&i.mnemonic()));
+        let at = load.unwrap().ip();
+        let want: Vec<String> = want
+            .iter()
+            .map(|(what, v)| format!("flag sse ldmxcsr {what} (MXCSR {v:#06x} loaded at {at:#x})"))
+            .collect();
+        assert_eq!(TOLD.take(), want, "{name}");
+    };
+    let rounding = "rounding control other than nearest ignored by arithmetic, not by conversions \
+                    to integers";
+    told("the default", &[], |a, l| set_mxcsr(a, l, MXCSR));
+    told("up, then down", &[(rounding, 0x5f80)], |a, l| {
+        set_mxcsr(a, l, 0x5f80)?;
+        set_mxcsr(a, l, 0x3f80)
+    });
+    told("down again", &[], |a, l| set_mxcsr(a, l, 0x3f80));
+    told(
+        "fxrstor",
+        &[("FTZ (flush to zero) ignored", 0x9f80)],
+        |a, l| {
+            a.mov(rdi, l.data + 0x400)?;
+            a.db(&[0x0f, 0xae, 0x07])?;
+            a.mov(dword_ptr(rdi + 24), 0x9f80u32)?;
+            a.db(&[0x0f, 0xae, 0x0f])
+        },
+    );
+    told(
+        "ldmxcsr",
+        &[("DAZ (denormals are zero) ignored", 0x1fc0)],
+        |a, l| set_mxcsr(a, l, 0x1fc0),
+    );
 }
