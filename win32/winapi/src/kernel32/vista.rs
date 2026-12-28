@@ -2598,14 +2598,13 @@ fn map_view(
     made
 }
 
-/// The bytes a view of the mapping `section` may reach: an image's SizeOfImage, else the
-/// mapping's size. None if the handle isn't a mapping.
+/// The bytes a view of the mapping `section` may ask for: the mapping's size, or any number for
+/// an image, whose view is the whole image however many are asked for
+/// (testdata/sizes_order.wine.txt "image view of SizeOfImage + 0x1000: not 0"). None if the
+/// handle isn't a mapping.
 fn section_length(section: HANDLE) -> Option<u64> {
     match lock().objects.get(section) {
-        Some(Object::FileMapping(m)) => Some(match &m.pe_info {
-            Some(pe) if m.image => u64::from(pe.size_of_image),
-            _ => m.size,
-        }),
+        Some(Object::FileMapping(m)) => Some(if m.image { u64::MAX } else { m.size }),
         _ => None,
     }
 }
@@ -2617,14 +2616,15 @@ fn view_too_long(length: u64, offset: u64, size: u32) -> bool {
     size != 0 && offset.saturating_add(u64::from(size)) > pages
 }
 
-/// Why MapViewOfFile and MapViewOfFileEx refuse a view, handle and offset before the length
-/// (testdata/sizes_more.w64.wine.txt "MapViewOfFile of a bad handle huge: 0, last error 6",
-/// "at offset 0x100 huge: 1132"; sizes_plain.wine.txt "MapViewOfFile of 0x10000: 0, last
+/// Why MapViewOfFile and MapViewOfFileEx refuse a view: the offset's alignment before the
+/// handle, the handle before the length (testdata/sizes_order.wine.txt "a bad handle, offset
+/// 0x100, 0x1000 bytes: 0, last error 1132"; sizes_more.w64.wine.txt "MapViewOfFile of a bad
+/// handle huge: 0, last error 6"; sizes_plain.wine.txt "MapViewOfFile of 0x10000: 0, last
 /// error 5"; huge_sizes.w64.wine.txt "MapViewOfFile huge: 0, last error 5").
 fn view_refused(section: HANDLE, offset: u64, size: u32) -> bool {
     let error = match section_length(section) {
-        None => 6,                                                // ERROR_INVALID_HANDLE
-        Some(_) if offset & 0xffff != 0 => 1132,                  // ERROR_MAPPED_ALIGNMENT
+        _ if offset & 0xffff != 0 => 1132, // ERROR_MAPPED_ALIGNMENT
+        None => 6,                         // ERROR_INVALID_HANDLE
         Some(length) if view_too_long(length, offset, size) => 5, // ERROR_ACCESS_DENIED
         Some(_) => return false,
     };
@@ -3345,7 +3345,8 @@ pub(crate) fn nt_map_view_of_section(
     const STATUS_NO_MEMORY: u32 = 0xc000_0017;
     const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
     const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
-    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_00b8;
+    // testdata/sizes_order.wine.txt "NtMapViewOfSection at 0x1231000: 0xc0000220".
+    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_0220;
     const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
     const AT_ROUND_TO_PAGE: u32 = 0x4000_0000;
     const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
