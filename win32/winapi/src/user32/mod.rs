@@ -22,6 +22,7 @@ mod cursor_file;
 mod cursor_file_tests;
 pub(crate) mod dce;
 mod default_item;
+mod draw_state;
 mod lower_caret;
 #[cfg(test)]
 mod tests_dce;
@@ -31,6 +32,8 @@ mod tests_dce_layout;
 mod tests_dce_review;
 #[cfg(test)]
 mod tests_default_item;
+#[cfg(test)]
+mod tests_draw_state;
 #[cfg(test)]
 mod tests_file_cursor_use;
 #[cfg(test)]
@@ -376,6 +379,7 @@ pub use dde::*;
 pub use default_item::*;
 pub use dialog::*;
 pub use display::*;
+pub use draw_state::*;
 pub use extra::*;
 pub use lower_caret::*;
 // Explicit, so these names are exported in place of the glob-imported ones.
