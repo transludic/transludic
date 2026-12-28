@@ -3402,6 +3402,11 @@ pub(crate) fn nt_map_view_of_section(
     } else {
         0
     };
+    // Before the protection (testdata/sizes_last.wine.txt "NtMapViewOfSection at offset 0x100,
+    // protection 0x77: c0000220").
+    if offset & u64::from(align_mask) != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
     let desired_access = match protect & 0xff {
         0x01 => 0,    // PAGE_NOACCESS
         0x02 => 0x04, // PAGE_READONLY -> FILE_MAP_READ
@@ -3414,9 +3419,6 @@ pub(crate) fn nt_map_view_of_section(
         _ => return STATUS_INVALID_PAGE_PROTECTION,
     };
 
-    if offset & u64::from(align_mask) != 0 {
-        return STATUS_MAPPED_ALIGNMENT;
-    }
     // testdata/sizes_plain.wine.txt "NtMapViewOfSection of 0x10000: 0xc000001f".
     if section_length(section).is_some_and(|length| view_too_long(length, offset, req_size)) {
         return 0xc000_001f; // STATUS_INVALID_VIEW_SIZE

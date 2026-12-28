@@ -531,6 +531,8 @@ mod tests_w64_sizes_r2;
 mod tests_w64_sizes_r3;
 #[cfg(test)]
 mod tests_w64_sizes_r4;
+#[cfg(test)]
+mod tests_w64_sizes_r5;
 #[cfg(all(test, feature = "x64"))]
 mod tests_w64_structs2;
 #[cfg(test)]

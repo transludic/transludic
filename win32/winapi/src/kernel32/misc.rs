@@ -338,12 +338,22 @@ fn alloc_protection(addr: u32, ty: u32, prot: u32) -> (bool, bool) {
     (valid, commit_in_view)
 }
 
-/// The error of an allocation of 4 GB or more: a bad protection and a taken address answer for
-/// themselves (testdata/sizes_order.w64.wine.txt "VirtualAlloc big, protection 0: 0, last error
-/// 87", "big, commit in a reservation: 0, last error 487"), else the size does.
+/// The error of an allocation of 4 GB or more: a bad protection and a type that neither reserves
+/// nor commits are ERROR_INVALID_PARAMETER (testdata/sizes_order.w64.wine.txt "VirtualAlloc big,
+/// protection 0: 0, last error 87"; sizes_last.w64.wine.txt "VirtualAlloc of 0x100000010, type
+/// 0x0: 0, last error 57"), and so is a range past the user address space, before a taken address
+/// ("0x7ffffffe0000, commit in a reservation: 0, last error 57", "0x100000010": 1e7); else the
+/// size answers.
 pub(super) fn refused_alloc_error(addr: u32, ty: u32, prot: u32, size: u64) -> u32 {
-    if !alloc_protection(addr, ty, prot).0 {
+    /// MEM_COMMIT, MEM_RESERVE, MEM_RESET, MEM_RESET_UNDO.
+    const TYPES: u32 = 0x1000 | 0x2000 | 0x8_0000 | 0x100_0000;
+    /// The end of a 64-bit program's addresses (GetSystemInfo's last one is 0x7ffffffeffff).
+    const USER_END: u64 = 0x7fff_ffff_0000;
+    if !alloc_protection(addr, ty, prot).0 || ty & TYPES == 0 {
         return 87; // ERROR_INVALID_PARAMETER
+    }
+    if addr != 0 && u64::from(addr).saturating_add(size) > USER_END {
+        return 87;
     }
     let taken = addr != 0 && kernel32::mappings().find(addr).is_some();
     if taken {
