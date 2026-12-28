@@ -243,7 +243,7 @@ def stage_check(r, work):
         comps = tool_version(["rustup", "+nightly", "component", "list", "--installed"]) or ""
         if "rust-src" not in comps:
             problems.append("rust-src for nightly: rustup component add rust-src --toolchain nightly")
-        if "llvm-tools" not in comps:
+        if "llvm-tools" not in comps and not os.environ.get("TCIR_LLVM_BIN"):
             problems.append("llvm-tools for nightly: rustup component add llvm-tools --toolchain nightly")
         targets = tool_version(["rustup", "+nightly", "target", "list", "--installed"]) or ""
         if "wasm32-unknown-unknown" not in targets:
@@ -518,6 +518,16 @@ def fresh_out(repo, rid):
     return out
 
 
+def recipe_tc_env(r):
+    """The environment tc runs in: ours, but tc's own settings (TC_*) are the recipe's and no others.
+    One left over in a shell would change the translation, and gate_inputs wouldn't know."""
+    left = sorted(k for k in os.environ if k.startswith("TC_"))
+    if left:
+        print(f"not used, tc's settings come from the recipe (translate.env): {' '.join(left)}")
+    env = {k: v for k, v in os.environ.items() if k not in left}
+    return env | {k: str(v) for k, v in r["translate"].get("env", {}).items() if k in TC_ENV}
+
+
 def stage_translate(r, work):
     tc = tc_binary()
     # Never translate without a passing gate for these inputs (running it here if needed).
@@ -529,7 +539,7 @@ def stage_translate(r, work):
     prefix = prog[: -len("_prog")]
     t = r["translate"]
     # translate.env: tc's settings for this game (e.g. TC_HOOK, an entry hook at a guest address).
-    tc_env = dict(os.environ, **{k: str(v) for k, v in t.get("env", {}).items() if k in TC_ENV})
+    tc_env = recipe_tc_env(r)
     root = tree_root(r, work)
     if r["platform"] == "dos":
         exe = safe_join(root, t["exe"])
@@ -553,6 +563,8 @@ def stage_translate(r, work):
         for line in open(log):
             if re.search(r"LE:|functions:|coverage:", line):
                 print("  " + re.sub(r"^INFO\s+\S+\s+", "", line.rstrip()))
+        # (translate_program.sh does this for a Windows program)
+        run([sys.executable, "-I", os.path.join(CONVERT, "verify_ir.py"), os.path.join(out, "exe")])
         rt_dep = 'runtime = { workspace = true, features = ["x64"] }' if "--sse" in flags else "runtime = { workspace = true }"
         write(os.path.join(out, "exe", "Cargo.toml"),
               f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\ncrate-type = ["rlib"]\n\n'
@@ -726,7 +738,7 @@ def stage_gate(r, work):
     # one's staleness; wasm checks the new one against the stamp. IMPORT_GATE=accept (rewriting the
     # accepted list) is never taken from the environment here: accepting keys is a reviewed edit
     # of the recipe's imports.accepted.
-    env = {k: v for k, v in os.environ.items() if k != "IMPORT_GATE"}
+    env = {k: v for k, v in recipe_tc_env(r).items() if k != "IMPORT_GATE"}
     env.update(TC=tc_binary(), GATE_OUT=work, GATE_FRESH="1")
     run(["bash", os.path.join(CONVERT, "import_gate.sh"), REPO, layout, accepted] + r["translate"].get("flags", []), env=env)
     write(stamp, gate_inputs(r, work) + "\n")

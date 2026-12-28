@@ -132,6 +132,10 @@ for k in "${!stems[@]}"; do
   fi
 done
 
+# Every function has to be IR code, and every IR file good, before any of it compiles.
+python3 -I "$C/verify_ir.py" "${stems[@]/#/$T/out/$D/}" ||
+  { echo "translate_program.sh: the IR check failed (above): nothing to build"; exit 1; }
+
 # Lifted replacements of translated functions (runtime hooks.rs), if out/<dir>/lift exists: a
 # crate <prefix>_lift (depending on runtime) whose install() calls runtime::register_lifted.
 # The functions need an entry hook: translate with TC_HOOK=<their addresses>.
