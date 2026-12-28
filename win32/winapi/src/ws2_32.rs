@@ -1181,6 +1181,8 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
     __WSAFDIsSet(ctx, s, set)
 }
 
+// (Which network a launched program gets.)
+pub(crate) mod choice;
 // gethostbyaddr, getservbyname, getservbyport: ws2_32/resolve.rs.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) mod net;

@@ -16,6 +16,9 @@ struct Vars<'a> {
     /// SDL3's name for it.
     video_driver3: Option<&'a str>,
     display: Option<&'a str>,
+    wayland: Option<&'a str>,
+    /// The host shows windows only through one of these two (Linux; not macOS).
+    needs_display: bool,
     vclock: bool,
     replay: bool,
     deterministic: bool,
@@ -55,9 +58,15 @@ fn nobody(v: &Vars) -> Option<String> {
             return Some(format!("{name} {driver}"));
         }
     }
-    v.display
+    if let Some(d) = v
+        .display
         .filter(|d| display_number(d).is_some_and(|n| n >= FIRST_UNWATCHED_DISPLAY))
-        .map(|d| format!("DISPLAY {d}"))
+    {
+        return Some(format!("DISPLAY {d}"));
+    }
+    // A service or a job without a screen.
+    let set = |name: Option<&str>| name.is_some_and(|n| !n.is_empty());
+    (v.needs_display && !set(v.display) && !set(v.wayland)).then(|| "no display".into())
 }
 
 /// The network for a launched program, and why.
@@ -99,6 +108,7 @@ pub fn launcher_asks_for_network() {
             video_driver,
             video_driver3,
             display,
+            wayland,
         ] = [
             var("THESEUS_NET"),
             var("THESEUS_HEADLESS"),
@@ -106,6 +116,7 @@ pub fn launcher_asks_for_network() {
             var("SDL_VIDEODRIVER"),
             var("SDL_VIDEO_DRIVER"),
             var("DISPLAY"),
+            var("WAYLAND_DISPLAY"),
         ];
         choose(&Vars {
             net: net.as_deref(),
@@ -114,6 +125,12 @@ pub fn launcher_asks_for_network() {
             video_driver: video_driver.as_deref(),
             video_driver3: video_driver3.as_deref(),
             display: display.as_deref(),
+            wayland: wayland.as_deref(),
+            needs_display: cfg!(all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_family = "wasm")
+            )),
             vclock: var("THESEUS_VCLOCK").is_some(),
             replay: var("THESEUS_REPLAY").is_some() || var("THESEUS_REPLAY_CAPTURE").is_some(),
             deterministic: crate::gil::deterministic_asked(),

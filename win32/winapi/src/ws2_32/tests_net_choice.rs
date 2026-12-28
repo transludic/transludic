@@ -8,6 +8,12 @@ fn the_choice() {
         display: Some(d),
         ..none()
     };
+    let linux = |display, wayland| Vars {
+        display,
+        wayland,
+        needs_display: true,
+        ..none()
+    };
     let asked = |net, display| Vars {
         net: Some(net),
         display: Some(display),
@@ -74,6 +80,14 @@ fn the_choice() {
         ),
         null(display("unix:97"), "unattended: DISPLAY unix:97"),
         host(display("")),
+        null(linux(None, None), "unattended: no display"),
+        null(linux(Some(""), Some("")), "unattended: no display"),
+        host(linux(Some(":0"), None)),
+        host(linux(None, Some("wayland-0"))),
+        null(
+            linux(Some(":183"), Some("wayland-0")),
+            "unattended: DISPLAY :183",
+        ),
         host(display("99")),
         host(display(":none")),
         null(

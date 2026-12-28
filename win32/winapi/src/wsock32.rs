@@ -8,7 +8,7 @@
 //! refused, overlapped receives stay pending until closesocket). The host is "localhost" at 127.0.0.1. Nothing touches the host's network.
 //! It does less than Wine (no traffic at all) and is registered as faked when it starts.
 //! `THESEUS_NET` picks how it starts (a person's launcher asks for `host` when it is unset and
-//! somebody is at the run: net_choice.rs):
+//! somebody is at the run: ws2_32/choice.rs):
 //! - unset (the default, issue 2116: Crysis's CryNetwork exits when WSAStartup is refused, and an
 //!   offline game must start without a hidden variable): the null network runs from a successful
 //!   WSAStartup to the WSACleanup that matches the last one (Wine's num_startup count). Outside
@@ -25,7 +25,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::{net_choice, ws2_32};
+use crate::ws2_32::{self, choice};
 use runtime::Context;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Once, OnceLock};
@@ -73,11 +73,11 @@ impl Net {
 /// Why NET is what it is, for the log.
 static WHY: OnceLock<String> = OnceLock::new();
 
-/// A launcher's choice (net_choice.rs); else unset, `null`, `loopback` and `host` give a
+/// A launcher's choice (ws2_32/choice.rs); else unset, `null`, `loopback` and `host` give a
 /// network, and `off` and any other value (warned about, once: LazyLock) refuse, as before the
 /// default changed.
 static NET: LazyLock<Net> = LazyLock::new(|| {
-    let (net, why) = net_choice::asked().unwrap_or_else(|| {
+    let (net, why) = choice::asked().unwrap_or_else(|| {
         match host::env_var("THESEUS_NET").as_deref() {
             None => (Net::Counted, "no launcher".into()),
             Some(value) => {

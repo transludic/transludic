@@ -96,8 +96,6 @@ pub mod memstat;
 pub mod modules;
 pub mod msimg32;
 pub mod msvcrt;
-mod net_choice;
-pub use net_choice::launcher_asks_for_network;
 pub mod ntdll;
 pub mod ole32;
 /// The compound file format (structured storage's container), from [MS-CFB].
@@ -145,6 +143,7 @@ pub mod webgpu;
 pub mod wing32;
 pub mod winmm;
 pub mod ws2_32;
+pub use ws2_32::choice::launcher_asks_for_network;
 pub mod wsock32;
 
 /// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
