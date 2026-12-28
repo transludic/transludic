@@ -102,6 +102,7 @@ pub(crate) fn show_window_state_messages(
     rect: [i32; 4],
     flags: u32,
 ) -> Option<bool> {
+    let rect = super::vulkan::state_rect(ctx, hwnd, rect);
     window_pos_with_messages(ctx, hwnd, 0, rect, flags, false, true)
 }
 

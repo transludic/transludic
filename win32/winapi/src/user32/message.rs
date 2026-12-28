@@ -517,7 +517,8 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
 }
 
 /// The host's focus changes waiting in the main thread's queue (host::Message::Activate and
-/// Deactivate, as activate::WM_HOST_FOCUS markers), delivered now: Windows delivers another
+/// Deactivate, as activate::WM_HOST_FOCUS markers; the host window's sizes, WM_HOST_SIZE, come the
+/// same way), delivered now: Windows delivers another
 /// thread's sent messages inside PeekMessage/GetMessage before any posted message is taken
 /// (Wine: dlls/win32u/message.c peek_message, process_sent_messages). Issue 1626.
 pub(crate) fn deliver_host_focus(ctx: &mut Context) {
@@ -527,21 +528,21 @@ pub(crate) fn deliver_host_focus(ctx: &mut Context) {
     // One at a time: a window procedure's PeekMessage/GetMessage inside one change's messages
     // takes the next, nested, as Windows delivers sent messages there (activate::host_focus).
     loop {
-        let active = {
+        let change = {
             let mut st = lock();
             let queue = &mut st.message_queue;
             // (Only the markers set QS_SENDMESSAGE: a GetMessage wait that took one leaves it.)
             queue.changed &= !QS_SENDMESSAGE;
-            let marker = |q: &Queued| q.msg.message == super::activate::WM_HOST_FOCUS;
+            let marker = |q: &Queued| super::activate::is_host_change(q.msg.message);
             let Some(at) = queue.messages.iter().position(marker) else {
                 return;
             };
             let Some(q) = queue.messages.remove(at) else {
                 return;
             };
-            q.msg.wParam != 0
+            q.msg
         };
-        super::activate::host_focus(ctx, active);
+        super::activate::host_change(ctx, &change);
     }
 }
 
@@ -654,6 +655,30 @@ impl MessageQueue {
             bits,
             key: Default::default(),
         });
+    }
+
+    /// The host window's size or state (vulkan.rs) waits as a focus change does; as one change with
+    /// the one that waits already, if that is the last: the newest state, with the size it has when
+    /// the program is told.
+    #[cfg(not(target_family = "wasm"))]
+    fn push_host_size(&mut self, what: u32) {
+        let mut waiting = self.messages.iter_mut().rev().map(|q| &mut q.msg);
+        let last = waiting.find(|m| super::activate::is_host_change(m.message));
+        if let Some(m) = last.filter(|m| m.message == super::activate::WM_HOST_SIZE) {
+            if what != super::vulkan::SIZED {
+                m.wParam = what;
+            }
+            return;
+        }
+        let msg = MSG {
+            hwnd: HWND::null(),
+            message: super::activate::WM_HOST_SIZE,
+            wParam: what,
+            lParam: 0,
+            time: 0,
+            pt: POINT::default(),
+        };
+        self.push(msg, QS_SENDMESSAGE);
     }
 
     /// Queue `queued` after what waits of its rank (rank()) and of the ranks before it.
@@ -940,6 +965,12 @@ impl State {
                     QS_SENDMESSAGE,
                 );
                 return;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            host::Message::Resized | host::Message::Minimized | host::Message::Restored { .. } => {
+                return self
+                    .message_queue
+                    .push_host_size(super::vulkan::size_change(&msg));
             }
             host::Message::ViewScroll(dx, dy) => {
                 let mut v = VIEW_SCROLL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1326,7 +1357,7 @@ impl State {
             KeyDown(key) => key_msg_in(self, hwnd, &key, true),
             KeyUp(key) => key_msg_in(self, hwnd, &key, false),
             #[cfg(not(target_family = "wasm"))]
-            Paint => unreachable!(),
+            Paint | Resized | Minimized | Restored { .. } => unreachable!(),
             #[cfg(not(target_family = "wasm"))]
             Quit => {
                 MSG {
@@ -1663,7 +1694,7 @@ fn queue_due_timers(queue: &mut MessageQueue) {
     let none_posted = queue
         .messages
         .iter()
-        .all(|q| q.msg.message == super::activate::WM_HOST_FOCUS);
+        .all(|q| super::activate::is_host_change(q.msg.message));
     if none_posted {
         queue_due_timers_matching(queue, |_| true);
     }
@@ -2030,10 +2061,10 @@ pub fn GetMessageW(
             continue;
         }
         // A host focus change that ended the wait: delivered, and the wait goes on.
-        if msg.message != super::activate::WM_HOST_FOCUS {
+        if !super::activate::is_host_change(msg.message) {
             break msg;
         }
-        super::activate::host_focus(ctx, msg.wParam != 0);
+        super::activate::host_change(ctx, &msg);
     };
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
