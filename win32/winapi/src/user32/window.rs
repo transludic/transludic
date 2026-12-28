@@ -699,6 +699,8 @@ struct CreateWindowArgs {
 
 const CW_USEDEFAULT: u32 = 0x8000_0000;
 
+const WM_QUERYOPEN: u32 = 0x0013;
+
 pub struct CW(u32);
 impl CW {
     fn value(&self) -> Option<u32> {
@@ -936,6 +938,14 @@ pub fn ShowWindow(
         super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
         old_style = super::wnd::with_window(hWnd, |w| w.style);
     }
+    // A restore asks first (WM_QUERYOPEN), and FALSE leaves the window minimized.
+    let was_minimized = old_style.is_some_and(|s| s & WS_MINIMIZE != 0);
+    if was_minimized
+        && matches!(_nCmdShow, 1 | 3 | 4 | 9 | 10)
+        && super::wnd::send_to_window(_ctx, hWnd.to_raw(), WM_QUERYOPEN, 0, 0) == 0
+    {
+        return before.is_some_and(|b| b.0);
+    }
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
@@ -953,7 +963,10 @@ pub fn ShowWindow(
     if let (Some((visible, _, _)), Some(old), Some(new)) = (before, old_style, after)
         && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
     {
-        state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
+        state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible, was_minimized);
+        if was_minimized && new & WS_MINIMIZE == 0 {
+            super::paint::invalidate_all(hWnd.to_raw());
+        }
     }
     // Wine: dlls/win32u/window.c show_window. SW_HIDE: once hidden, the active window has
     // another activated (activate_other_window) and the focus goes back to the parent.
@@ -1021,7 +1034,9 @@ fn state_change_window_pos(
     hwnd: HWND,
     cmd: u32,
     was_visible: bool,
+    was_minimized: bool,
 ) -> Option<bool> {
+    const SWP_NOCOPYBITS: u32 = 0x100;
     const SWP_NOZORDER: u32 = 0x4;
     const SWP_NOACTIVATE: u32 = 0x10;
     const SWP_FRAMECHANGED: u32 = 0x20;
@@ -1029,7 +1044,7 @@ fn state_change_window_pos(
     const SWP_STATECHANGED: u32 = 0x8000;
     crate::faked::faked!(
         "user32",
-        "ShowWindow(minimize/maximize/restore): the window keeps its rect (no iconic, maximized or saved normal placement; a maximize asks WM_GETMINMAXINFO but doesn't take its rect); no HCBT_MINMAX hook or WM_QUERYOPEN"
+        "ShowWindow(maximize): the window keeps its rect (a maximize asks WM_GETMINMAXINFO but doesn't take its rect; a minimized window maximized goes to its normal rect); no HCBT_MINMAX hook"
     );
     if cmd == 3 {
         // SW_SHOWMAXIMIZED (SW_MAXIMIZE): Wine's window_min_maximize asks before the move.
@@ -1050,12 +1065,22 @@ fn state_change_window_pos(
         resize_host_to_client(ctx, hwnd);
         return None;
     };
-    let rect = [
+    let mut rect = [
         r.left,
         r.top,
         r.right.wrapping_sub(r.left),
         r.bottom.wrapping_sub(r.top),
     ];
+    let minimized = super::IsIconic(ctx, hwnd);
+    let other = match (was_minimized, minimized) {
+        (false, true) => super::iconic::minimized_rect(hwnd.to_raw()),
+        (true, false) => super::iconic::normal_rect(hwnd.to_raw()),
+        _ => None,
+    };
+    if let Some(other) = other {
+        rect = other;
+        flags |= SWP_NOCOPYBITS;
+    }
     super::fullscreen::show_window_state_messages(ctx, hwnd.to_raw(), rect, flags)
 }
 
@@ -1509,6 +1534,7 @@ pub(super) fn def_window_proc_w_inner(
         Err(0xea) => {
             return super::mfc::scroll_bar_get_info(_ctx, _hWnd, _lParam).unwrap_or(0);
         }
+        Err(WM_QUERYOPEN) => return 1,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;
@@ -2141,6 +2167,16 @@ pub(super) fn set_window_pos(
     // Every known window keeps its rect (GetWindowRect), the host window's or not.
     let known = super::get_rect(hWnd);
     let old_client = super::wnd::client_size(hWnd.to_raw());
+    // A minimized window stays at its iconic place whatever position and size are asked for
+    // (recorded: "top minimized setwindowpos"); only a state change (SWP_STATECHANGED) moves
+    // it.
+    const SWP_STATECHANGED: u32 = 0x8000;
+    let minimized = is_minimized_window(hWnd);
+    let uFlags = if minimized && uFlags & SWP_STATECHANGED == 0 {
+        uFlags | SWP_NOMOVE | SWP_NOSIZE
+    } else {
+        uFlags
+    };
     if let Some(old) = known {
         let (x, y) = if uFlags & SWP_NOMOVE != 0 {
             (old.left, old.top)
@@ -2177,6 +2213,11 @@ pub(super) fn set_window_pos(
     let Some(window) = window.as_mut().filter(|w| w.hwnd == hWnd) else {
         return true;
     };
+    // Minimizing changes what the program sees, not our host window: it stays as it is.
+    if minimized {
+        window.guest_size = Some((0, 0));
+        return true;
+    }
     // A table window's rect was set above (its size kept by SWP_NOSIZE: the window's, frame
     // included, not the canvas's, which is its client area; review r1 (1)). The legacy host
     // (no table entry, no frame) takes its size from the canvas.
@@ -2219,6 +2260,7 @@ pub(super) fn set_window_pos(
 
 /// SWP_FRAMECHANGED without a move or size: the host canvas follows the new client area.
 fn resize_host_to_client(ctx: &mut Context, hwnd: HWND) {
+    let minimized = is_minimized_window(hwnd);
     let mut st = lock();
     let State {
         window, windows, ..
@@ -2229,11 +2271,19 @@ fn resize_host_to_client(ctx: &mut Context, hwnd: HWND) {
     let Some(window) = window.as_mut().filter(|w| w.hwnd == hwnd) else {
         return;
     };
+    if minimized {
+        window.guest_size = Some((0, 0));
+        return;
+    }
     let (w, h) = (
         r.right.wrapping_sub(r.left).max(0) as u32,
         r.bottom.wrapping_sub(r.top).max(0) as u32,
     );
     host_size_in(ctx, window, windows, w, h);
+}
+
+fn is_minimized_window(hwnd: HWND) -> bool {
+    super::wnd::with_window(hwnd, |w| w.style & 0x2000_0000 != 0) == Some(true)
 }
 
 /// Wine: dlls/win32u/window.c SetWindowPos's checks (NtUserMoveWindow goes there too): the

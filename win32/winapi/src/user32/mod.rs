@@ -91,6 +91,7 @@ pub(crate) mod guestmem;
 pub(crate) mod hooks;
 #[cfg(test)]
 mod hooks_tests;
+pub(crate) mod iconic;
 mod input;
 #[cfg(test)]
 mod input_first_motion_tests;
@@ -330,6 +331,8 @@ mod tests_vulkan_window;
 mod tests_vulkan_window_review;
 #[cfg(test)]
 mod tests_wait_message;
+#[cfg(test)]
+mod tests_window_iconic;
 #[cfg(test)]
 mod tests_window_long_index;
 #[cfg(test)]

@@ -580,9 +580,10 @@ fn unchanged_mode_size_still_pins_the_canvas() {
 }
 
 /// Review r1 (4): ShowWindow's minimize and restore recompute the client area (Wine:
-/// dlls/win32u/window.c NtUserMinMaximize -> set_window_pos with SWP_FRAMECHANGED): a window
-/// sized while minimized has its client area back, the new size less its frame, once
-/// restored, and the canvas with it.
+/// dlls/win32u/window.c NtUserMinMaximize -> set_window_pos with SWP_FRAMECHANGED): a restored
+/// window has its client area back, and the canvas with it. A size asked for while minimized
+/// is not the restored one (recorded: "top minimized setwindowpos" and the restore after it,
+/// testdata/user32_64_windows.wine.txt).
 #[test]
 fn restore_recomputes_the_client_area() {
     in_own_process(
@@ -606,8 +607,8 @@ fn restore_recomputes_the_client_area() {
             let flags = SWP_NOMOVE | SWP_NOZORDER;
             assert!(SetWindowPos(ctx, hwnd, 0, 0, 0, 808, 627, flags));
             ShowWindow(ctx, hwnd, 9); // SW_RESTORE
-            assert_eq!(client_rect(ctx, h), [0, 0, 800, 600]);
-            assert_eq!(crate::user32::host_window_size(), Some((800, 600)));
+            assert_eq!(client_rect(ctx, h), [0, 0, 640, 480]);
+            assert_eq!(crate::user32::host_window_size(), Some((640, 480)));
         },
     );
 }

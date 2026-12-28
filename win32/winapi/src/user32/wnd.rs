@@ -82,6 +82,8 @@ pub struct WndInfo {
 
 #[derive(Default)]
 pub struct Windows {
+    /// The windows that have been minimized (iconic.rs).
+    pub(crate) iconic: BTreeMap<u32, super::iconic::Iconic>,
     /// The registered classes in lookup order: local classes first, newest first, then global
     /// and system classes (Wine: dlls/win32u/class.c NtUserRegisterClassExWOW's list_add_head
     /// for a local class, list_add_tail otherwise).
@@ -1428,6 +1430,7 @@ pub(crate) fn create_window_ex_plain(
             st.windows.windows.remove(&hwnd);
             crate::kernel32::xproc::window_destroyed(hwnd);
             st.windows.client.remove(&hwnd);
+            st.windows.iconic.remove(&hwnd);
         }
         run_destroy_hooks(hwnd);
         super::activate::forget(hwnd);
@@ -1440,25 +1443,29 @@ pub(crate) fn create_window_ex_plain(
         host_window_gone(ctx, hwnd);
         return Some(HWND::null());
     }
-    // WM_SIZE: the client area's size (Wine: dlls/win32u/window.c create_window).
-    let (cw, ch) = client_size(hwnd).unwrap_or((rw, rh));
-    send_message(
-        ctx,
-        hwnd,
-        WM_SIZE,
-        0,
-        (ch as u32) << 16 | (cw as u32 & 0xffff),
-    );
-    // WM_MOVE: the client area's origin in the parent's coordinates (create_window's
-    // get_client_rect_rel(COORDS_PARENT); issue 1664: the window's origin was sent).
-    let (mx, my) = client_rect_in_parent(hwnd).map_or((x, y), |c| (c.left, c.top));
-    send_message(
-        ctx,
-        hwnd,
-        WM_MOVE,
-        0,
-        (my as u32 & 0xffff) << 16 | (mx as u32 & 0xffff),
-    );
+    // A window created minimized gets neither of these here: the move to its iconic place
+    // (maximize_created) sends them. Recorded: "top created minimized".
+    if style & 0x2000_0000 == 0 {
+        // WM_SIZE: the client area's size (Wine: dlls/win32u/window.c create_window).
+        let (cw, ch) = client_size(hwnd).unwrap_or((rw, rh));
+        send_message(
+            ctx,
+            hwnd,
+            WM_SIZE,
+            0,
+            (ch as u32) << 16 | (cw as u32 & 0xffff),
+        );
+        // WM_MOVE: the client area's origin in the parent's coordinates (create_window's
+        // get_client_rect_rel(COORDS_PARENT); issue 1664: the window's origin was sent).
+        let (mx, my) = client_rect_in_parent(hwnd).map_or((x, y), |c| (c.left, c.top));
+        send_message(
+            ctx,
+            hwnd,
+            WM_MOVE,
+            0,
+            (my as u32 & 0xffff) << 16 | (mx as u32 & 0xffff),
+        );
+    }
     maximize_created(ctx, hwnd, style);
     // The parent's WM_PARENTNOTIFY(WM_CREATE) (Wine: create_window's send_parent_notify): an MDI
     // client's only, which tracks its children by it.
@@ -1492,9 +1499,20 @@ fn maximize_created(ctx: &mut Context, hwnd: u32, style: u32) {
     }
     crate::faked::faked!(
         "user32",
-        "CreateWindowEx(WS_MINIMIZE/WS_MAXIMIZE): no HCBT_MINMAX hook call; a minimized one keeps its rect"
+        "CreateWindowEx(WS_MINIMIZE/WS_MAXIMIZE): no HCBT_MINMAX hook call"
     );
     if style & WS_MINIMIZE != 0 {
+        if let Some(rect) = super::iconic::minimized_rect(hwnd) {
+            const SWP_NOCOPYBITS: u32 = 0x100;
+            super::fullscreen::set_window_pos_messages(
+                ctx,
+                hwnd,
+                0,
+                rect,
+                SWP_FRAMECHANGED | SWP_STATECHANGED | SWP_NOCOPYBITS | SWP_NOACTIVATE,
+                false,
+            );
+        }
         return;
     }
     let [.., max_w, max_h, max_x, max_y, _, _, _, _] = min_max_info(ctx, hwnd);
@@ -1704,6 +1722,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
         ws.windows.remove(&hwnd);
         crate::kernel32::xproc::window_destroyed(hwnd);
         ws.client.remove(&hwnd);
+        ws.iconic.remove(&hwnd);
         ws.canvas_differs.remove(&hwnd);
         ws.props.retain(|(h, _), _| *h != hwnd);
         // A destroyed window loses the capture and the focus (Wine: dlls/win32u/window.c
@@ -2490,20 +2509,33 @@ pub fn GetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
     };
     // (Wine's get_window_placement stores through the pointer: NULL or one past the guest
     // memory faults on Windows; FALSE with ERROR_NOACCESS here, issue 1022.)
-    // WINDOWPLACEMENT: length 44, flags 0, showCmd SW_SHOWNORMAL, ptMinPosition and
-    // ptMaxPosition 0, rcNormalPosition the rect.
+    // WINDOWPLACEMENT: length 44, flags 0, showCmd, ptMinPosition, ptMaxPosition,
+    // rcNormalPosition. A window never minimized: SW_SHOWNORMAL, points 0, its rect. One that
+    // has been keeps its minimized place (max -1,-1), and while minimized is
+    // SW_SHOWMINIMIZED with the rect it will restore to.
+    let kept = lock().windows.iconic.get(&hWnd.to_raw()).copied();
+    let minimized = with_window(hWnd, |w| w.style & 0x2000_0000 != 0) == Some(true);
+    let (show, (min_x, min_y), max, normal) = match kept {
+        Some(k) => (
+            if minimized { 2 } else { 1 },
+            k.min_pos,
+            -1,
+            if minimized { k.normal } else { rect },
+        ),
+        None => (1, (0, 0), 0, rect),
+    };
     let words: [i32; 11] = [
         44,
         0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        rect.left,
-        rect.top,
-        rect.right,
-        rect.bottom,
+        show,
+        min_x,
+        min_y,
+        max,
+        max,
+        normal.left,
+        normal.top,
+        normal.right,
+        normal.bottom,
     ];
     let wp: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
     if !crate::guest::write_user(&mut ctx.memory, lpwndpl, &wp) {
