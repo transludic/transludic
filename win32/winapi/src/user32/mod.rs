@@ -21,6 +21,7 @@ mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
 pub(crate) mod dce;
+mod default_item;
 mod lower_caret;
 #[cfg(test)]
 mod tests_dce;
@@ -28,6 +29,8 @@ mod tests_dce;
 mod tests_dce_layout;
 #[cfg(test)]
 mod tests_dce_review;
+#[cfg(test)]
+mod tests_default_item;
 #[cfg(test)]
 mod tests_file_cursor_use;
 #[cfg(test)]
@@ -370,6 +373,7 @@ pub use controls::{
 pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;
+pub use default_item::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
