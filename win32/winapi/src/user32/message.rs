@@ -1714,7 +1714,10 @@ const AWAKE: u32 = 0;
 const IN_HOST_WAIT: u32 = 1;
 /// In a timed wait in gil: gil::signal() ends it.
 const NAPPING: u32 = 2;
-/// How many other threads are in a wait that a post to them must signal (Waiting::Other).
+/// The other threads in a wait that a post to them must signal (Waiting::Other), one entry a
+/// wait. A thread that ends inside its wait never drops it: thread_exited takes its entries.
+static NAPPERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// NAPPERS' length, the one load a post makes.
 static THREADS_NAPPING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A wait for messages that is about to look at its queue: made before that look, it notes
@@ -1726,12 +1729,13 @@ static THREADS_NAPPING: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// had the lock before the look is found by it. One that had it after reads the state stored
 /// before the look (the lock orders the two) or a later one: AWAKE by the main thread itself,
 /// which looks again before it sleeps again, or by another post, which then wakes it. A wake
-/// before the sleep isn't lost either: SDL keeps the event queued (nothing between the look and
-/// host().wait() reads the queue), and gil::wait_until reads the signal count before it asks
+/// before the sleep isn't lost either: host().wake() sets a flag that host().wait() looks at
+/// before each sleep, and pushes its event again until then (SDL can queue an event that the
+/// sleep about to begin doesn't see); gil::wait_until reads the signal count before it asks
 /// `ended`. Another thread is the same with THREAD_MESSAGES' lock and THREAD_MSG_SEQ.
 pub(super) enum Waiting {
     Main,
-    Other { seq: u32 },
+    Other { tid: u32, seq: u32 },
 }
 
 impl Waiting {
@@ -1742,15 +1746,22 @@ impl Waiting {
             MAIN_WAIT.store(NAPPING, Relaxed);
             Waiting::Main
         } else {
-            THREADS_NAPPING.fetch_add(1, Relaxed);
+            nappers(|list| {
+                // (Ended by TerminateThread and not stopped yet: nothing would take it back.
+                // Asked under NAPPERS' lock, which the end's thread_exited takes after.)
+                if !crate::kernel32::has_ended(thread_id) {
+                    list.push(thread_id);
+                }
+            });
             Waiting::Other {
+                tid: thread_id,
                 seq: THREAD_MSG_SEQ.load(Acquire),
             }
         }
     }
 
     /// The main thread is about to look, then wait in the host.
-    fn in_host() -> Self {
+    pub(super) fn in_host() -> Self {
         MAIN_WAIT.store(IN_HOST_WAIT, std::sync::atomic::Ordering::Relaxed);
         Waiting::Main
     }
@@ -1760,7 +1771,7 @@ impl Waiting {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         match *self {
             Waiting::Main => MAIN_WAIT.load(Relaxed) != NAPPING,
-            Waiting::Other { seq } => THREAD_MSG_SEQ.load(Acquire) != seq,
+            Waiting::Other { seq, .. } => THREAD_MSG_SEQ.load(Acquire) != seq,
         }
     }
 }
@@ -1770,11 +1781,61 @@ impl Drop for Waiting {
         use std::sync::atomic::Ordering::Relaxed;
         match self {
             Waiting::Main => MAIN_WAIT.store(AWAKE, Relaxed),
-            Waiting::Other { .. } => {
-                THREADS_NAPPING.fetch_sub(1, Relaxed);
-            }
+            Waiting::Other { tid, .. } => nappers(|list| {
+                if let Some(i) = list.iter().position(|t| t == tid) {
+                    list.swap_remove(i);
+                }
+            }),
         }
     }
+}
+
+/// Change NAPPERS, and THREADS_NAPPING with it.
+fn nappers(change: impl FnOnce(&mut Vec<u32>)) {
+    let mut list = NAPPERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    change(&mut list);
+    THREADS_NAPPING.store(list.len() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn threads_napping() -> u32 {
+    THREADS_NAPPING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tests: how many wakes and signals posts have made.
+#[cfg(test)]
+pub(super) static WAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Tests: run once, after a wait's next look at its queue and before it sleeps.
+#[cfg(test)]
+pub(super) static AFTER_LOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+/// Tests: run at each wake or signal a post makes.
+#[cfg(test)]
+pub(super) static AT_WAKE: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn after_look() {
+    let hook = AFTER_LOOK.lock().unwrap().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn at_wake() {
+    WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let hook = *AT_WAKE.lock().unwrap();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Tests: take and give back both queues' locks.
+#[cfg(test)]
+pub(super) fn lock_queues() {
+    drop(lock());
+    drop(thread_messages());
 }
 
 /// A post entered the main thread's queue, and user32's lock is released: end its wait, if it
@@ -1784,8 +1845,20 @@ fn wake_main() {
     if MAIN_WAIT.load(Relaxed) == AWAKE {
         return;
     }
-    match MAIN_WAIT.swap(AWAKE, Relaxed) {
-        IN_HOST_WAIT => host::host().wake(),
+    let state = MAIN_WAIT.swap(AWAKE, Relaxed);
+    #[cfg(test)]
+    if state != AWAKE {
+        at_wake();
+    }
+    match state {
+        IN_HOST_WAIT => {
+            host::host().wake();
+            #[cfg(target_family = "wasm")]
+            crate::faked::faked!(
+                "user32",
+                "a message posted by another thread doesn't end the page's wait for input"
+            );
+        }
         NAPPING => crate::gil::signal(),
         _ => {}
     }
@@ -1837,6 +1910,8 @@ fn get_main_message() -> MSG {
                         return msg;
                     }
                 }
+                #[cfg(test)]
+                after_look();
                 let message = host::host().wait();
                 drop(waiting);
                 // None: woken for a post, which the next look takes.
@@ -1864,6 +1939,8 @@ fn get_main_message() -> MSG {
         // Input is looked for again at least every 10 ms meanwhile; other threads run. A
         // message posted, or sent by another thread, ends the nap at once.
         let ms = next.unwrap_or(nap_ms()).clamp(1, nap_ms());
+        #[cfg(test)]
+        after_look();
         nap(MAIN_THREAD_ID, ms, &waiting);
     }
 }
@@ -2190,6 +2267,8 @@ fn push_thread_message(owner: u32, msg: MSG) -> usize {
     // GetMessage waits on the condvar; MsgWaitForMultipleObjects naps in gil.
     THREAD_MESSAGE_POSTED.notify_all();
     if napping {
+        #[cfg(test)]
+        at_wake();
         crate::gil::signal();
     }
     depth
@@ -2282,6 +2361,7 @@ pub(super) fn take_injected_input() {
 /// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go, and
 /// its key state.
 pub fn thread_exited(thread_id: u32) {
+    nappers(|list| list.retain(|&t| t != thread_id));
     lock().input.thread_exited(thread_id);
     // What was sent to it fails, its senders going on with 0 (sent.rs).
     super::sent::receiver_gone(thread_id);

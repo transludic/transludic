@@ -2660,6 +2660,8 @@ pub(super) fn msg_wait(
         // Before the look at the queue: a post from here on ends the nap below.
         let waiting = super::message::Waiting::napping(ctx.thread_id);
         let (wake, changed) = super::message::queue_bits(ctx);
+        #[cfg(test)]
+        super::message::after_look();
         let input = wake & wake_mask != 0 || changed & mask != 0;
         if wait_all {
             // Wine: the queue is the last handle of a wait for all of them: it ends when every

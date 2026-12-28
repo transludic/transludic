@@ -113,7 +113,7 @@ static ENDED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Whether thread `id` has ended (without kernel32's lock: callers may hold it).
-pub(super) fn has_ended(id: u32) -> bool {
+pub(crate) fn has_ended(id: u32) -> bool {
     ENDED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
