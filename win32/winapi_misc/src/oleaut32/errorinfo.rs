@@ -123,7 +123,7 @@ fn get_bstr_field(
             b
         }
     };
-    if !crate::guest::write_user(&mut ctx.memory, out_ptr, &bstr.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, out_ptr, bstr.into()) {
         super::ordinal6(ctx, bstr);
         return E_INVALIDARG;
     }
@@ -134,7 +134,7 @@ fn qi_common(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     if ppv == 0 {
         return E_POINTER;
     }
-    crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes());
+    crate::guest::write_ptr(ctx, ppv, 0);
     let Some(iid) =
         crate::guest::user_bytes(&ctx.memory, riid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok())
     else {
@@ -157,7 +157,7 @@ fn qi_common(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     });
     match target {
         Some(ptr) => {
-            crate::guest::write_user(&mut ctx.memory, ppv, &ptr.to_le_bytes());
+            crate::guest::write_ptr(ctx, ppv, ptr.into());
             S_OK
         }
         None => E_NOINTERFACE,
@@ -226,7 +226,7 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
     let err_ptr = match com::try_new_object(ctx, "oleaut32", &mut err_vt, IErrorInfo::EXPORTS) {
         Ok(p) => p,
         Err(hr) => {
-            crate::guest::write_user(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes());
+            crate::guest::write_ptr(ctx, pperrinfo, 0);
             return hr;
         }
     };
@@ -237,7 +237,7 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
                 crate::kernel32::lock()
                     .process_heap
                     .free(&mut ctx.memory, err_ptr);
-                crate::guest::write_user(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes());
+                crate::guest::write_ptr(ctx, pperrinfo, 0);
                 return hr;
             }
         };
@@ -249,11 +249,11 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
                 k.process_heap.free(&mut ctx.memory, err_ptr);
                 k.process_heap.free(&mut ctx.memory, create_ptr);
                 drop(k);
-                crate::guest::write_user(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes());
+                crate::guest::write_ptr(ctx, pperrinfo, 0);
                 return hr;
             }
         };
-    if !crate::guest::write_user(&mut ctx.memory, pperrinfo, &create_ptr.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pperrinfo, create_ptr.into()) {
         let k = crate::kernel32::lock();
         k.process_heap.free(&mut ctx.memory, err_ptr);
         k.process_heap.free(&mut ctx.memory, create_ptr);
@@ -364,7 +364,7 @@ pub fn GetErrorInfo(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
         return E_INVALIDARG;
     }
     let cur = state(|s| s.thread_slots.remove(&ctx.thread_id)).unwrap_or(0);
-    if !crate::guest::write_user(&mut ctx.memory, pperrinfo, &cur.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pperrinfo, cur.into()) {
         if cur != 0 {
             state(|s| {
                 s.thread_slots.insert(ctx.thread_id, cur);

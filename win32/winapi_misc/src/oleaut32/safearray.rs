@@ -77,6 +77,37 @@ const OFF_BOUNDS: u32 = 16;
 const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const IID_IDISPATCH: [u8; 16] = [0, 4, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 
+// A 64-bit program's SAFEARRAY has an 8-byte pvData at +16: the descriptor with one bound is 32
+// bytes and the bounds are at +24 (winapi's gdi32/testdata/layouts3.w64.wine.txt, "SAFEARRAY").
+
+/// Where pvData is.
+fn off_data(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode() { 16 } else { OFF_DATA }
+}
+
+/// Where rgsabound is.
+fn off_bounds(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode() { 24 } else { OFF_BOUNDS }
+}
+
+/// sizeof(SAFEARRAY) with its first bound.
+fn header(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode() { 32 } else { HEADER }
+}
+
+/// vt_size for the running program: in a 64-bit one the pointers (BSTR, interfaces, INT_PTR,
+/// UINT_PTR) are 8 bytes and a VARIANT 24.
+pub(super) fn vt_size_in(ctx: &Context, vt: u16) -> u32 {
+    if !ctx.cpu.long_mode() {
+        return vt_size(vt);
+    }
+    match vt {
+        VT_BSTR | VT_DISPATCH | VT_UNKNOWN | 37 | 38 => 8,
+        VT_VARIANT => 24,
+        _ => vt_size(vt),
+    }
+}
+
 /// An element's size for a VARTYPE, 0 for one a SAFEARRAY can't hold (32-bit sizes).
 // Wine: dlls/oleaut32/safearray.c SAFEARRAY_GetVTSize (VT_RECORD: 32, a non-zero placeholder)
 pub(super) fn vt_size(vt: u16) -> u32 {
@@ -114,6 +145,17 @@ fn wr32(ctx: &mut Context, at: u32, v: u32) -> bool {
     crate::guest::write_user(&mut ctx.memory, at, &v.to_le_bytes())
 }
 
+/// Writes a program's pointer (BSTR*, SAFEARRAY**, void**): 8 bytes in a 64-bit one.
+fn wr_ptr(ctx: &mut Context, at: u32, v: u32) -> bool {
+    crate::guest::write_ptr(ctx, at, u64::from(v))
+}
+
+/// psa->pvData = `data`.
+fn set_data(ctx: &mut Context, psa: u32, data: u32) {
+    let at = psa.wrapping_add(off_data(ctx));
+    wr_ptr(ctx, at, data);
+}
+
 /// A descriptor's fixed fields, read from the guest.
 #[derive(Clone, Copy)]
 pub(super) struct Desc {
@@ -126,8 +168,7 @@ pub(super) struct Desc {
 
 /// The descriptor at `psa`; None (logged as a bad pointer) when it isn't readable.
 pub(super) fn desc(ctx: &Context, call: &str, psa: u32) -> Option<Desc> {
-    let b = crate::guest::user_bytes(&ctx.memory, psa, OFF_BOUNDS as usize);
-    let Some(b) = b.and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
+    let Some(b) = crate::guest::user_bytes(&ctx.memory, psa, off_bounds(ctx) as usize) else {
         crate::guest::bad_pointer(call, psa);
         return None;
     };
@@ -141,14 +182,19 @@ pub(super) fn desc(ctx: &Context, call: &str, psa: u32) -> Option<Desc> {
         features: (w(0) >> 16) as u16,
         cb: w(4),
         locks: w(8),
-        data: w(12),
+        data: if ctx.cpu.long_mode() {
+            // An address above 4 GB is none of ours: no data.
+            if w(20) == 0 { w(16) } else { 0 }
+        } else {
+            w(12)
+        },
     })
 }
 
 /// Bound `i` as stored (0 is the last dimension): (cElements, lLbound).
 fn bound(ctx: &Context, psa: u32, i: u32) -> Option<(u32, i32)> {
     let at = psa
-        .checked_add(OFF_BOUNDS)?
+        .checked_add(off_bounds(ctx))?
         .checked_add(i.checked_mul(BOUND)?)?;
     Some((rd32(ctx, at)?, rd32(ctx, at.checked_add(4)?)? as i32))
 }
@@ -339,7 +385,7 @@ fn destroy_data(ctx: &mut Context, call: &str, psa: u32, d: Desc) -> u32 {
         crate::guest::fill(&mut ctx.memory, d.data, n as usize, 0);
     } else if d.features & FADF_CREATEVECTOR == 0 {
         free(ctx, d.data);
-        wr32(ctx, psa.wrapping_add(OFF_DATA), 0);
+        set_data(ctx, psa, 0);
     } else {
         // Windows (Wine's tests/safearray.c test_SafeArrayDestroyData, todo_wine there): the
         // vector's data, inside the descriptor's block, isn't freed; FADF_CREATEVECTOR goes
@@ -349,7 +395,7 @@ fn destroy_data(ctx: &mut Context, call: &str, psa: u32, d: Desc) -> u32 {
             psa.wrapping_add(OFF_FEATURES),
             d.features & !FADF_CREATEVECTOR,
         );
-        wr32(ctx, psa.wrapping_add(OFF_DATA), 0);
+        set_data(ctx, psa, 0);
     }
     S_OK
 }
@@ -449,7 +495,7 @@ fn create(ctx: &mut Context, vt: u16, dims: u32, rgsabound: u32, size: u32) -> u
             return 0;
         };
         let to = psa
-            .wrapping_add(OFF_BOUNDS)
+            .wrapping_add(off_bounds(ctx))
             .wrapping_add(dims.wrapping_sub(1).wrapping_sub(i).wrapping_mul(BOUND));
         wr32(ctx, to, count);
         wr32(ctx, to.wrapping_add(4), lbound);
@@ -483,9 +529,16 @@ fn create_vector(ctx: &mut Context, vt: u16, lLbound: i32, count: u32, size: u32
     if size == 0 && vt != VT_RECORD {
         return 0;
     }
+    // The type's own size is the running program's; a record's is what the caller measured.
+    let size = if vt != VT_RECORD && size == vt_size(vt) {
+        vt_size_in(ctx, vt)
+    } else {
+        size
+    };
+    let size_of_header = header(ctx);
     let Some(psa) = size
         .checked_mul(count)
-        .and_then(|b| b.checked_add(HEADER))
+        .and_then(|b| b.checked_add(size_of_header))
         .and_then(|bytes| alloc_block(ctx, bytes))
     else {
         return 0;
@@ -499,9 +552,10 @@ fn create_vector(ctx: &mut Context, vt: u16, lLbound: i32, count: u32, size: u32
         features | FADF_CREATEVECTOR | elem_feature(vt),
     );
     wr32(ctx, psa.wrapping_add(4), size);
-    wr32(ctx, psa.wrapping_add(OFF_DATA), psa.wrapping_add(HEADER));
-    wr32(ctx, psa.wrapping_add(OFF_BOUNDS), count);
-    wr32(ctx, psa.wrapping_add(OFF_BOUNDS + 4), lLbound as u32);
+    set_data(ctx, psa, psa.wrapping_add(size_of_header));
+    let bounds = psa.wrapping_add(off_bounds(ctx));
+    wr32(ctx, bounds, count);
+    wr32(ctx, bounds.wrapping_add(4), lLbound as u32);
     psa
 }
 
@@ -650,7 +704,7 @@ pub fn SafeArrayAccessData(ctx: &mut Context, psa: u32, ppvData: u32) -> u32 {
     } else {
         0
     };
-    if !wr32(ctx, ppvData, data) {
+    if !wr_ptr(ctx, ppvData, data) {
         // Wine faults writing *ppvData; we fail instead. With the lock taken it's undone (so the
         // array isn't left locked with no pointer handed out) and E_INVALIDARG returned; a
         // failed lock's own error is returned as Wine would.
@@ -706,7 +760,7 @@ fn put(ctx: &mut Context, psa: u32, d: Desc, dest: u32, pvData: u32) -> u32 {
         if let Some(old) = rd32(ctx, dest) {
             super::ordinal6(ctx, old);
         }
-        wr32(ctx, dest, copy);
+        wr_ptr(ctx, dest, copy);
         if copy == 0 { E_OUTOFMEMORY } else { S_OK }
     } else if d.features & (FADF_UNKNOWN | FADF_DISPATCH) != 0 {
         if pvData != 0 {
@@ -715,7 +769,7 @@ fn put(ctx: &mut Context, psa: u32, d: Desc, dest: u32, pvData: u32) -> u32 {
         if let Some(old) = rd32(ctx, dest).filter(|&o| o != 0) {
             crate::ole32::guest_method(ctx, old, 2, &[]);
         }
-        wr32(ctx, dest, pvData);
+        wr_ptr(ctx, dest, pvData);
         S_OK
     } else if d.features & FADF_RECORD != 0 {
         let rec = record_info(ctx, psa);
@@ -764,7 +818,13 @@ pub fn SafeArrayGetElement(ctx: &mut Context, psa: u32, rgIndices: u32, pvData: 
         None => E_INVALIDARG,
         Some(d) => match element_at(ctx, psa, d, rgIndices, false) {
             Err(hr) => hr,
-            Ok(src) => get(ctx, psa, d, src, pvData),
+            Ok(src) => {
+                let hr = get(ctx, psa, d, src, pvData);
+                if hr == S_OK && ctx.cpu.long_mode() {
+                    upper_half_of_element(ctx, d, src, pvData);
+                }
+                hr
+            }
         },
     };
     SafeArrayUnlock(ctx, psa);
@@ -833,6 +893,19 @@ fn get(ctx: &mut Context, psa: u32, d: Desc, src: u32, pvData: u32) -> u32 {
     } else {
         E_INVALIDARG
     }
+}
+
+/// After `get` in a 64-bit program: the upper half of the pointer it gave, a new BSTR's (ours,
+/// below 4 GB) or the element's interface's.
+fn upper_half_of_element(ctx: &mut Context, d: Desc, src: u32, out: u32) {
+    let upper = if d.features & FADF_BSTR != 0 {
+        0
+    } else if d.features & (FADF_UNKNOWN | FADF_DISPATCH) != 0 {
+        rd32(ctx, src.wrapping_add(4)).unwrap_or(0)
+    } else {
+        return;
+    };
+    wr32(ctx, out.wrapping_add(4), upper);
 }
 
 /// `len` bytes from `src` to `dst`; false when either range isn't guest memory, logged as a bad
@@ -957,7 +1030,7 @@ fn alloc_descriptor(ctx: &mut Context, dims: u32) -> Result<u32, u32> {
     let size = dims
         .wrapping_sub(1)
         .checked_mul(BOUND)
-        .and_then(|b| b.checked_add(HEADER))
+        .and_then(|b| b.checked_add(header(ctx)))
         .ok_or(E_OUTOFMEMORY)?;
     let psa = alloc_block(ctx, size).ok_or(E_OUTOFMEMORY)?;
     wr16(ctx, psa, dims as u16);
@@ -968,7 +1041,7 @@ fn alloc_descriptor(ctx: &mut Context, dims: u32) -> Result<u32, u32> {
 /// type a SAFEARRAY can't hold, logged as Wine warns). No element feature (FADF_BSTR etc.).
 // Wine: dlls/oleaut32/safearray.c SafeArrayAllocDescriptorEx
 fn alloc_descriptor_ex(ctx: &mut Context, vt: u16, dims: u32) -> Result<u32, u32> {
-    let cb = vt_size(vt);
+    let cb = vt_size_in(ctx, vt);
     if cb == 0 {
         log::warn!("SafeArrayAllocDescriptorEx: a descriptor with an invalid VARTYPE {vt}");
     }
@@ -983,7 +1056,7 @@ fn hand_out(ctx: &mut Context, call: &str, out: u32, made: Result<u32, u32>) -> 
     match made {
         Err(hr) => hr,
         Ok(psa) => {
-            if wr32(ctx, out, psa) {
+            if wr_ptr(ctx, out, psa) {
                 return S_OK;
             }
             crate::guest::bad_pointer(call, out);
@@ -1041,7 +1114,7 @@ pub fn SafeArrayAllocData(ctx: &mut Context, psa: u32) -> u32 {
     let Some(data) = data else {
         return E_OUTOFMEMORY;
     };
-    wr32(ctx, psa.wrapping_add(OFF_DATA), data);
+    set_data(ctx, psa, data);
     S_OK
 }
 
@@ -1096,7 +1169,7 @@ pub fn SafeArrayPtrOfIndex(ctx: &mut Context, psa: u32, rgIndices: u32, ppvData:
     match element_at(ctx, psa, d, rgIndices, true) {
         Err(hr) => hr,
         Ok(p) => {
-            if !wr32(ctx, ppvData, p) {
+            if !wr_ptr(ctx, ppvData, p) {
                 crate::guest::bad_pointer("SafeArrayPtrOfIndex", ppvData);
                 return E_INVALIDARG;
             }
@@ -1164,11 +1237,12 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
     let features = (dd.features & FADF_CREATEVECTOR) | (sd.features & !IGNORED_COPY_FEATURES);
     wr16(ctx, dst.wrapping_add(OFF_FEATURES), features);
     let step = |i: u32, size: u32| i.wrapping_mul(size);
+    let (variant, pointer) = (vt_size_in(ctx, VT_VARIANT), crate::guest::ptr_size(ctx));
     if sd.features & FADF_VARIANT != 0 {
         for i in 0..cells {
             let (s, t) = (
-                sd.data.wrapping_add(step(i, 16)),
-                dd.data.wrapping_add(step(i, 16)),
+                sd.data.wrapping_add(step(i, variant)),
+                dd.data.wrapping_add(step(i, variant)),
             );
             let hr = super::ordinal10(ctx, t, s);
             if hr & 0x8000_0000 != 0 {
@@ -1178,8 +1252,8 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
     } else if sd.features & FADF_BSTR != 0 {
         for i in 0..cells {
             let (s, t) = (
-                sd.data.wrapping_add(step(i, 4)),
-                dd.data.wrapping_add(step(i, 4)),
+                sd.data.wrapping_add(step(i, pointer)),
+                dd.data.wrapping_add(step(i, pointer)),
             );
             let b = rd32(ctx, s).unwrap_or(0);
             // Wine frees the old string first; copying first keeps a copy onto itself sound.
@@ -1192,7 +1266,7 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
             if let Some(old) = rd32(ctx, t) {
                 super::ordinal6(ctx, old);
             }
-            wr32(ctx, t, copy);
+            wr_ptr(ctx, t, copy);
             if b != 0 && copy == 0 {
                 return E_OUTOFMEMORY;
             }
@@ -1200,10 +1274,12 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
     } else if sd.features & (FADF_UNKNOWN | FADF_DISPATCH) != 0 {
         for i in 0..cells {
             let (s, t) = (
-                sd.data.wrapping_add(step(i, 4)),
-                dd.data.wrapping_add(step(i, 4)),
+                sd.data.wrapping_add(step(i, pointer)),
+                dd.data.wrapping_add(step(i, pointer)),
             );
-            let obj = rd32(ctx, s).unwrap_or(0);
+            // The whole pointer is copied; one above 4 GB is no object of ours to AddRef.
+            let whole = crate::guest::read_ptr(ctx, s).unwrap_or(0);
+            let obj = u32::try_from(whole).unwrap_or(0);
             // AddRef before the Release, so a copy onto itself doesn't free the object.
             if obj != 0 {
                 crate::ole32::guest_method(ctx, obj, 1, &[]);
@@ -1211,7 +1287,7 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
             if let Some(old) = rd32(ctx, t).filter(|&o| o != 0) {
                 crate::ole32::guest_method(ctx, old, 2, &[]);
             }
-            wr32(ctx, t, obj);
+            crate::guest::write_ptr(ctx, t, whole);
         }
     } else {
         let Some(bytes) = cells.checked_mul(sd.cb) else {
@@ -1283,7 +1359,7 @@ pub fn SafeArrayCopy(ctx: &mut Context, psa: u32, ppsaOut: u32) -> u32 {
     if ppsaOut == 0 {
         return E_INVALIDARG;
     }
-    if !wr32(ctx, ppsaOut, 0) {
+    if !wr_ptr(ctx, ppsaOut, 0) {
         crate::guest::bad_pointer("SafeArrayCopy", ppsaOut);
         return E_INVALIDARG;
     }
@@ -1336,7 +1412,8 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
         Err(hr) => return hr,
     };
     let bounds = dims.checked_mul(BOUND).unwrap_or(0);
-    let src_bounds = psa.wrapping_add(OFF_BOUNDS);
+    let at_bounds = off_bounds(ctx);
+    let src_bounds = psa.wrapping_add(at_bounds);
     let fail = |ctx: &mut Context, hr: u32| {
         free(ctx, new.wrapping_sub(HIDDEN));
         hr
@@ -1344,7 +1421,7 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
     if !copy_named(
         ctx,
         "SafeArrayCopy",
-        new.wrapping_add(OFF_BOUNDS),
+        new.wrapping_add(at_bounds),
         src_bounds,
         bounds,
     ) {
@@ -1356,7 +1433,7 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
     let Some(data) = data else {
         return fail(ctx, E_OUTOFMEMORY);
     };
-    wr32(ctx, new.wrapping_add(OFF_DATA), data);
+    set_data(ctx, new, data);
     let Some(dd) = desc(ctx, "SafeArrayCopy", new) else {
         free(ctx, data);
         return fail(ctx, E_INVALIDARG);
@@ -1376,7 +1453,7 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
         free(ctx, data);
         return fail(ctx, hr);
     }
-    wr32(ctx, ppsaOut, new);
+    wr_ptr(ctx, ppsaOut, new);
     hr
 }
 
@@ -1436,7 +1513,7 @@ pub fn SafeArrayRedim(ctx: &mut Context, psa: u32, psabound: u32) -> u32 {
 }
 
 fn redim(ctx: &mut Context, psa: u32, d: Desc, old: u32, count: u32, lbound: u32) -> u32 {
-    let at = psa.wrapping_add(OFF_BOUNDS);
+    let at = psa.wrapping_add(off_bounds(ctx));
     wr32(ctx, at.wrapping_add(4), lbound);
     if count == old {
         return S_OK;
@@ -1471,7 +1548,7 @@ fn redim(ctx: &mut Context, psa: u32, d: Desc, old: u32, count: u32, lbound: u32
         if d.data != 0 {
             free(ctx, d.data);
         }
-        wr32(ctx, psa.wrapping_add(OFF_DATA), data);
+        set_data(ctx, psa, data);
     }
     wr32(ctx, at, count);
     S_OK
@@ -1562,7 +1639,7 @@ pub fn SafeArrayGetRecordInfo(ctx: &mut Context, psa: u32, pRinfo: u32) -> u32 {
         return E_INVALIDARG;
     }
     let rec = record_info(ctx, psa);
-    if !wr32(ctx, pRinfo, rec) {
+    if !wr_ptr(ctx, pRinfo, rec) {
         crate::guest::bad_pointer("SafeArrayGetRecordInfo", pRinfo);
         return E_INVALIDARG;
     }

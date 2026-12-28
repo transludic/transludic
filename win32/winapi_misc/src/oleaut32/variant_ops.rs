@@ -310,7 +310,7 @@ pub fn VarBstrFromBool(
     if bstr == 0 {
         return E_OUTOFMEMORY;
     }
-    if !crate::guest::write_user(&mut ctx.memory, pbstrOut, &bstr.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, pbstrOut, bstr.into()) {
         ordinal6(ctx, bstr);
         crate::guest::bad_pointer("VarBstrFromBool", pbstrOut);
         return E_INVALIDARG;
