@@ -11,14 +11,14 @@ use crate::test_util::{CALLBACK_4, ON_CALLBACK, in_own_process};
 use crate::user32::*;
 use crate::{FromABIParam, Ptr, RECT};
 
-const NAME: u32 = 0x1_0000;
-const WCX: u32 = 0x1_0100;
-const PT: u32 = 0x1_0200;
-const SZ: u32 = 0x1_0210;
-const P0: u32 = 0x1_0220;
-const BF: u32 = 0x1_0230;
-const Z: u32 = 0x1_0240;
-const RC: u32 = 0x1_0250;
+const NAME: u32 = 0x3f_0400;
+const WCX: u32 = 0x3f_0500;
+const PT: u32 = 0x3f_0600;
+const SZ: u32 = 0x3f_0610;
+const P0: u32 = 0x3f_0620;
+const BF: u32 = 0x3f_0630;
+const Z: u32 = 0x3f_0640;
+const RC: u32 = 0x3f_0650;
 const WM_NCCREATE: u32 = 0x81;
 const WS_POPUP_VISIBLE: u32 = 0x9000_0000;
 

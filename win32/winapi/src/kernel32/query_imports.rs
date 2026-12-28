@@ -6,7 +6,7 @@
 use runtime::Context;
 
 use crate::Uptr;
-use crate::guest::{ptr_size, write_bytes, write_ptr};
+use crate::guest::{ptr_size, write_bytes, write_ptr, write_user};
 use crate::kernel32::{self, Object, lock, set_last_error};
 
 const ERROR_INVALID_FUNCTION: u32 = 1;
@@ -59,8 +59,8 @@ pub fn K32EnumProcesses(ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded
         .flat_map(u32::to_le_bytes)
         .collect();
     let written = u32::try_from(bytes.len()).unwrap_or(0);
-    if (!bytes.is_empty() && !write_bytes(&mut ctx.memory, lpidProcess, &bytes))
-        || !write_bytes(&mut ctx.memory, lpcbNeeded, &written.to_le_bytes())
+    if (!bytes.is_empty() && !write_user(&mut ctx.memory, lpidProcess, &bytes))
+        || !write_user(&mut ctx.memory, lpcbNeeded, &written.to_le_bytes())
     {
         crate::guest::bad_pointer("K32EnumProcesses", lpidProcess);
         set_last_error(ERROR_NOACCESS);

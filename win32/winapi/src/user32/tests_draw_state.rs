@@ -262,6 +262,7 @@ fn draw_state_text_as_recorded() {
         concat!(module_path!(), "::draw_state_text_as_recorded"),
         || {
             let ctx = &mut process();
+            crate::gdi32::font::use_wine_fonts();
             let c = Canvas::new(ctx);
             assert!(crate::guest::write_bytes(&mut ctx.memory, TEXT, b"ab\0\0"));
             let none = HANDLE::null();
