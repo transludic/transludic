@@ -19,7 +19,8 @@ pub enum State64 {
 /// function with a pointer-sized argument, result or field that three 64-bit programs import).
 /// The `Right` ones: deusex-web's x64/tests (crt64, paths64) and x64/tests/run64 (k32, callbacks,
 /// structs, formats, exec, crypt), against Wine.
-/// `Right` doesn't cover sizes above 4 GB yet: the allocators and MapViewOfFile cut them (3571).
+/// `Right` doesn't cover sizes above 4 GB yet: the allocators, the Virtual functions and
+/// MapViewOfFile cut them (3655).
 /// The two exception-handler functions are right as far as they register and return handlers;
 /// a 64-bit exception stops the run before any handler is called.
 pub const STATES64: &[(&str, State64)] = &[
