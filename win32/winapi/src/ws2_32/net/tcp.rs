@@ -429,10 +429,11 @@ pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         // Nothing is there. An out-of-band byte can't come any more once the other end has
-        // finished sending: a blocked call ends as on a closed connection (Microsoft, recv:
-        // zero; for MSG_OOB not recorded).
+        // finished sending (or both directions are over, after which the socket isn't polled):
+        // a blocked call ends with 0, as a receive after the peer closed does (sock_tcp:
+        // "WSARecv peer closed: ret 0 err 0"; for MSG_OOB not recorded).
         let nothing = |s: &State| -> Result<Step<u32>, u32> {
-            Ok(if oob && s.peer_closed && !s.nonblocking {
+            Ok(if oob && (s.peer_closed || s.hung_up) && !s.nonblocking {
                 Step::Done(0)
             } else {
                 Step::Wait(more)

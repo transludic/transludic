@@ -141,8 +141,9 @@ fn in_use(s: &State) -> u32 {
 /// SO_REUSEADDR (sys.rs), so Linux refuses only a second listener.
 ///
 /// A socket holds its port while it listens, or once it is bound otherwise than by accept
-/// (Microsoft, "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE": an accepted connection keeps only
-/// an SO_EXCLUSIVEADDRUSE socket from binding again). Two share it only if both asked to and
+/// (Microsoft, "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE",
+/// learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse:
+/// an accepted connection keeps only an SO_EXCLUSIVEADDRUSE socket from binding again). Two share it only if both asked to and
 /// neither listens (sock_opt).
 ///
 /// The wildcard address and a specific one on the same port are refused, as sock_opt records

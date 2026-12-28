@@ -102,7 +102,7 @@ fn lookup(reach: Reach, name: &str) -> Result<(Vec<u8>, Vec<Ipv4Addr>), u32> {
         return Err(WSAHOST_NOT_FOUND);
     }
     let text = CString::new(name).map_err(|_| WSAHOST_NOT_FOUND)?;
-    // Microsoft: a resolver that can't answer for now is WSATRY_AGAIN.
+    // A resolver that can't answer for now: WSATRY_AGAIN, so a program may ask again.
     let found = crate::gil::blocking(|| sys::resolve_v4(&text)).map_err(|code| {
         if code == libc::EAI_AGAIN {
             WSATRY_AGAIN

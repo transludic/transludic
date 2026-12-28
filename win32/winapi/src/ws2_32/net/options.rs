@@ -341,9 +341,10 @@ fn set(
         }
         Opt::DontLinger => s.linger_on = u16::from(!on),
         Opt::SndBuf => {
-            // The host's smallest buffer refuses a large datagram, and Microsoft documents no
-            // such limit: a datagram socket's host buffer doesn't go below the default, nor
-            // does anyone's for 0. getsockopt gives the program's number back.
+            // The host's smallest buffer refuses a large datagram, and Microsoft's setsockopt
+            // and SOL_SOCKET pages name no such limit: a datagram socket's host buffer doesn't
+            // go below the default, nor does anyone's for 0. getsockopt gives the program's
+            // number back.
             let room = if sock.stream && v != 0 {
                 v
             } else {
