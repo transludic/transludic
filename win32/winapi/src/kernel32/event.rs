@@ -2329,22 +2329,25 @@ pub fn OpenWaitableTimerW(
 }
 
 /// DuplicateHandle of the object `src` names (`same`: DUPLICATE_SAME_ACCESS, else with
-/// `desired`): a new handle for it. None if `src` names nothing that can be duplicated (a
-/// FindFirstFile handle isn't a kernel object on Windows).
+/// `desired`): a new handle for it, or the error: ERROR_INVALID_HANDLE if `src` names nothing that
+/// can be duplicated (a FindFirstFile handle isn't a kernel object on Windows),
+/// ERROR_ACCESS_DENIED for a file's access its source hasn't.
 ///
 /// Mutexes, semaphores, timers and mappings carry their access on the handle: `desired` with
 /// generic rights mapped through the type's mapping (issue 1654). A file's is in file.rs's table,
 /// by handle value. Other objects' duplicates keep the source's access.
 // Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject (server/handle.c
 // duplicate_handle: the access is map_access(access, type mapping) unless DUPLICATE_SAME_ACCESS)
-pub(super) fn duplicate(src: HANDLE, desired: u32, same: bool) -> Option<HANDLE> {
+pub(super) fn duplicate(src: HANDLE, desired: u32, same: bool) -> Result<HANDLE, u32> {
     let mut k = lock();
     let key = k.objects.resolve(src);
     let source = k
         .objects
         .alias_access(src)
         .unwrap_or(crate::handle::FULL_ACCESS);
-    let obj = k.objects.get(src)?;
+    let Some(obj) = k.objects.get(src) else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
     let map: Option<&GenericMapping> = if is_mutex(obj) {
         Some(&MUTANT_MAPPING)
     } else if is_semaphore(obj) {
@@ -2357,9 +2360,12 @@ pub(super) fn duplicate(src: HANDLE, desired: u32, same: bool) -> Option<HANDLE>
         None
     };
     if matches!(obj, Object::FindHandle(_)) {
-        return None;
+        return Err(ERROR_INVALID_HANDLE);
     }
     let is_file = matches!(obj, Object::File(_));
+    if is_file && !same && !super::file::may_copy_access(src.to_raw(), desired) {
+        return Err(5); // ERROR_ACCESS_DENIED
+    }
     let access = match map {
         Some(map) if !same => {
             let granted = granted_access(desired, map);
@@ -2378,14 +2384,16 @@ pub(super) fn duplicate(src: HANDLE, desired: u32, same: bool) -> Option<HANDLE>
             "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a file, mutex, semaphore, timer or mapping keeps the source's access, not dwDesiredAccess"
         );
     }
-    let dup = k.objects.open(key, access)?;
+    let Some(dup) = k.objects.open(key, access) else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
     if let Some(refs) = k.objects.object_mut(key).and_then(Object::refs) {
         *refs = refs.wrapping_add(1);
     }
     if is_file {
         super::file::copy_access(src.to_raw(), dup.to_raw(), (!same).then_some(desired));
     }
-    Some(dup)
+    Ok(dup)
 }
 
 /// DuplicateHandle of GetCurrentThread(): a new handle for the thread kept under `key`.
@@ -2493,9 +2501,20 @@ pub fn CreateEventW(
 /// Change an event's state; false if `h` isn't one. If `wake`, prepare a per-object `WakePlan`
 /// while holding `kernel32::lock()` and return it to fire after the lock drops.
 fn set_event_wake(h: HANDLE, wake: bool, f: impl FnOnce(&mut Event, &[u32])) -> (bool, WakePlan) {
-    let mut k = lock();
+    let k = lock();
+    let key = k.objects.resolve(h);
+    wake_event(k, key, wake, f)
+}
+
+/// set_event_wake of the event kept under `key`, under the lock `k`.
+fn wake_event(
+    mut k: super::state::Lock,
+    key: HANDLE,
+    wake: bool,
+    f: impl FnOnce(&mut Event, &[u32]),
+) -> (bool, WakePlan) {
     let suspended = suspended_threads(&k);
-    let (ok, plan) = match k.objects.get_mut(h) {
+    let (ok, plan) = match k.objects.object_mut(key) {
         Some(Object::Event(e)) => {
             f(e, &suspended);
             let plan = if wake {
@@ -2526,6 +2545,26 @@ fn set_event_wake(h: HANDLE, wake: bool, f: impl FnOnce(&mut Event, &[u32])) -> 
 /// event.
 pub(crate) fn signal_event(h: HANDLE) -> bool {
     let (ok, plan) = set_event_wake(h, true, Event::set);
+    if ok {
+        plan.fire();
+        maybe_gil_signal();
+    }
+    ok
+}
+
+/// What a pending request keeps of its event `h` (0: none): the number of the event's object, for
+/// `signal_event_object`. The event is then set also when `h` itself was closed and a duplicate
+/// is left, as Windows' requests hold the object.
+pub(super) fn event_object(h: u32) -> u32 {
+    if h == 0 {
+        return 0;
+    }
+    lock().objects.resolve(HANDLE::from_raw(h)).to_raw()
+}
+
+/// signal_event of the event object `key` (`event_object`), if any handle of it is still open.
+pub(super) fn signal_event_object(key: u32) -> bool {
+    let (ok, plan) = wake_event(lock(), HANDLE::from_raw(key), true, Event::set);
     if ok {
         plan.fire();
         maybe_gil_signal();

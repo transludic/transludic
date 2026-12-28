@@ -132,6 +132,8 @@ pub fn ReadFileEx(
     // at end"); another fails the call, and no completion routine runs.
     if total == 0 && nNumberOfBytesToRead != 0 && error == 0 {
         if !super::iocb::is_overlapped(hFile.to_raw()) {
+            // (testdata/dup_review.wine.txt, "ReadFileEx at the end, synchronous handle")
+            Overlapped::new(ctx, lpOverlapped).set_result(ctx, 0xc000_0011, 0);
             set_last_error(38); // ERROR_HANDLE_EOF
             return false;
         }

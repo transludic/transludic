@@ -361,3 +361,34 @@ fn a_wait_outlives_the_handle_it_was_given() {
         },
     );
 }
+
+/// Microsoft's DuplicateHandle page: a file handle made with GENERIC_READ can't be duplicated to
+/// have both GENERIC_READ and GENERIC_WRITE. Less than the source has is granted.
+#[test]
+fn a_file_duplicate_gets_no_access_its_source_has_not() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_file_duplicate_gets_no_access_its_source_has_not"
+        ),
+        || {
+            let (mut ctx, _) = start("more");
+            let ctx = &mut ctx;
+            let f = open(ctx, CreationDisposition::CREATE_ALWAYS, 0);
+            let r = dup_with(ctx, f, GENERIC_READ, false, 0);
+            for (access, ok) in [
+                (GENERIC_READ | GENERIC_WRITE, false),
+                (GENERIC_WRITE, false),
+                (GENERIC_READ, true),
+            ] {
+                ctx.memory.write::<u32>(OUT, 0);
+                set_last_error(0);
+                let r = r.to_raw();
+                let made = DuplicateHandle(ctx, ME, r, ME, OUT, access, false, 0);
+                assert_eq!(made, ok, "{access:#x}");
+                assert_eq!(last_error(), if ok { 0 } else { ERROR_ACCESS_DENIED });
+                assert_eq!(ctx.memory.read::<u32>(OUT) != 0, ok, "{access:#x}");
+            }
+        },
+    );
+}

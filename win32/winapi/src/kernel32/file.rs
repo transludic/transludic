@@ -1974,7 +1974,7 @@ pub(super) fn read_host(
                 Ok(n) => total += n,
                 Err(err) if host::fs::would_wait(&err) => {
                     let fetch = file.get().fetch_for(want);
-                    let waiting = IoWaiting::start(handle.to_raw());
+                    let waiting = IoWaiting::start(crate::handle::key_of(handle.to_raw()));
                     drop(kernel32);
                     crate::gil::blocking_io(|| host::fs::fetch(&fetch));
                     kernel32 = lock();
@@ -2601,8 +2601,8 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    for ov in pending_locks {
-        finish_lock(ctx, key.to_raw(), ov, 0xc000_0120); // STATUS_CANCELLED
+    for request in pending_locks {
+        finish_lock(ctx, key.to_raw(), request, 0xc000_0120); // STATUS_CANCELLED
     }
     super::handleinfo::forget_flags(raw);
     if let Some(m) = FILE_ACCESS
@@ -2710,6 +2710,21 @@ pub(super) fn flush_delete_on_close() {
     for (real, path) in entries {
         run_delete_on_close(&real, &path);
     }
+}
+
+/// Whether DuplicateHandle may give a duplicate of the file handle `src` the access `desired`:
+/// not to read or write where the source can't.
+// Microsoft: "DuplicateHandle function (handleapi.h)": a file handle made with GENERIC_READ can't
+// be duplicated to have both GENERIC_READ and GENERIC_WRITE. (Wine 12 gives such a duplicate:
+// testdata/dup_review.wine.txt.)
+pub(super) fn may_copy_access(src: u32, desired: u32) -> bool {
+    let Some(source) = file_handle_access(src) else {
+        return true;
+    };
+    desired & MAXIMUM_ALLOWED != 0
+        || [false, true]
+            .iter()
+            .all(|&write| access_grants(source, write) || !access_grants(desired, write))
 }
 
 /// DuplicateHandle's handle `dup` of the file handle `src`: its access is `desired`, or the
@@ -3502,6 +3517,8 @@ struct WaitingLock {
     end: u64,
     /// The request's OVERLAPPED.
     ov: u32,
+    /// Its event (event.rs `event_object`), 0 for none.
+    event: u32,
 }
 
 static FILE_LOCKS: std::sync::Mutex<FileLocks> = std::sync::Mutex::new(FileLocks {
@@ -3526,13 +3543,13 @@ pub(crate) fn drop_file_locks(handle: u32) {
     locks.waiting.retain(|w| w.handle != handle);
 }
 
-/// Take the pending requests of a handle that is closing: their OVERLAPPED addresses.
-fn take_waiting(handle: u32) -> Vec<u32> {
+/// Take the pending requests of a handle that is closing: each one's OVERLAPPED and event.
+fn take_waiting(handle: u32) -> Vec<(u32, u32)> {
     let mut locks = file_locks();
     let mine = locks.waiting.iter().filter(|w| w.handle == handle);
-    let ovs: Vec<u32> = mine.map(|w| w.ov).collect();
+    let ovs: Vec<(u32, u32)> = mine.map(|w| (w.ov, w.event)).collect();
     ovs.iter()
-        .for_each(|&ov| super::dirchanges::result_comes(ov));
+        .for_each(|&(ov, _)| super::dirchanges::result_comes(ov));
     locks.waiting.retain(|w| w.handle != handle);
     ovs
 }
@@ -3558,19 +3575,26 @@ fn grant_waiting(ctx: &mut Context, handle: u32) {
                 let w = waiting.remove(i);
                 held.push((w.handle, w.start, w.end));
                 super::dirchanges::result_comes(w.ov);
-                w.ov
+                (w.ov, w.event)
             })
         };
-        let Some(ov) = granted else {
+        let Some(request) = granted else {
             return;
         };
-        finish_lock(ctx, handle, ov, 0);
+        finish_lock(ctx, handle, request, 0);
     }
 }
 
-/// Complete the pending lock with OVERLAPPED `ov`, which left `waiting` with a `result_comes`.
-fn finish_lock(ctx: &mut Context, handle: u32, ov: u32, status: u32) {
-    overlapped_done(ctx, handle, ov, status, 0);
+/// Complete the pending lock with OVERLAPPED `ov` and event `event`, which left `waiting` with a
+/// `result_comes`.
+fn finish_lock(ctx: &mut Context, handle: u32, (ov, event): (u32, u32), status: u32) {
+    Overlapped::new(ctx, ov).set_result(ctx, status, 0);
+    if event != 0 {
+        super::event::signal_event_object(event);
+    }
+    if status == 0 {
+        super::iocb::completed(ctx, handle, ov, status, 0);
+    }
     super::dirchanges::result_written(ov);
 }
 
@@ -3820,12 +3844,14 @@ fn pend_lock(ctx: &mut Context, handle: u32, (start, end): (u64, u64), ov: u32) 
     if event != 0 {
         super::ResetEvent(ctx, crate::HANDLE::from_raw(event));
     }
+    let event = super::event::event_object(event);
     let key = crate::handle::key_of(handle);
     let request = WaitingLock {
         handle: key,
         start,
         end,
         ov,
+        event,
     };
     if let Err(error) = while_open(handle, |locks| locks.waiting.push(request)) {
         super::set_last_error(error);

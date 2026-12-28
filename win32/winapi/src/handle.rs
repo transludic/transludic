@@ -180,7 +180,10 @@ impl<V> Handles<V> {
         loop {
             let handle = self.next;
             self.next = HANDLE::from_raw(self.next.to_raw().wrapping_add(self.step));
-            if self.never.is_empty() || !self.never.contains(&handle) {
+            // (A kernel table's aliases have values from ALIASES_FROM on, which are passed over
+            // here while they are open.)
+            let taken = handle.0 >= ALIASES_FROM && self.knows(handle);
+            if !taken && (self.never.is_empty() || !self.never.contains(&handle)) {
                 return handle;
             }
         }
