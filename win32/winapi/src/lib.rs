@@ -631,7 +631,8 @@ pub fn run(exe: &EXEData) {
 /// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
 /// only code is a return address (`RET`) for the wrappers to jump to.
 // Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
-/// The recorded runs of ticket 3625 (Wine 12, 32- and 64-bit: the probes doom30.c and undec.c),
+/// The recorded runs of ticket 3625 (Wine 12, 32- and 64-bit: the probes doom30.c, undec.c and
+/// more.c),
 /// for the tests of winapi and of the split-out crates.
 #[cfg(any(test, feature = "test-util"))]
 pub mod recorded3625 {
@@ -639,6 +640,8 @@ pub mod recorded3625 {
     pub const DOOM64: &str = include_str!("user32/testdata/doom30.w64.wine.txt");
     pub const UNDEC: &str = include_str!("user32/testdata/undec.wine.txt");
     pub const UNDEC64: &str = include_str!("user32/testdata/undec.w64.wine.txt");
+    pub const MORE: &str = include_str!("user32/testdata/more.wine.txt");
+    pub const MORE64: &str = include_str!("user32/testdata/more.w64.wine.txt");
 
     /// What follows "`label`: " on the `nth` line (from 0) that starts with it.
     #[track_caller]

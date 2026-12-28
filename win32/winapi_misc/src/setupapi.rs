@@ -23,6 +23,9 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_INVALID_USER_BUFFER: u32 = 1784;
 
+mod device_queries;
+pub use device_queries::*;
+
 fn get_class_devs(ctx: &Context, api: &'static str, class_guid: u32, flags: u32) -> u32 {
     if class_guid == 0 && (flags & DIGCF_ALLCLASSES) == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -258,3 +261,6 @@ pub fn SetupDiGetDeviceRegistryPropertyA(
 #[cfg(test)]
 #[path = "setupapi_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "setupapi/tests_device_queries.rs"]
+mod tests_device_queries;
