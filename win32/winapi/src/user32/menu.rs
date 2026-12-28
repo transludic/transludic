@@ -630,7 +630,6 @@ fn insert_menu(ctx: &mut Context, h: u32, pos: u32, flags: u32, id: u32, s: u32,
 }
 
 /// Wine: dlls/user32/menu.c InsertMenuA (MENU_mnu2mnuii, NtUserInsertMenuItem).
-#[win32_derive::dllexport(nolock)]
 pub fn InsertMenuA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -643,7 +642,6 @@ pub fn InsertMenuA(
 }
 
 /// Wine: dlls/user32/menu.c InsertMenuW.
-#[win32_derive::dllexport(nolock)]
 pub fn InsertMenuW(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -656,7 +654,6 @@ pub fn InsertMenuW(
 }
 
 /// Wine: dlls/user32/menu.c AppendMenuA: InsertMenu(-1, flags | MF_BYPOSITION).
-#[win32_derive::dllexport(nolock)]
 pub fn AppendMenuA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -676,7 +673,6 @@ pub fn AppendMenuA(
 }
 
 /// Wine: dlls/user32/menu.c AppendMenuW.
-#[win32_derive::dllexport(nolock)]
 pub fn AppendMenuW(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -697,7 +693,6 @@ pub fn AppendMenuW(
 
 /// Wine: dlls/user32/menu.c ModifyMenuA (MENU_mnu2mnuii, NtUserThunkedMenuItemInfo's
 /// set_menu_item_info on the item found): FALSE for no such item.
-#[win32_derive::dllexport(nolock)]
 pub fn ModifyMenuA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -710,7 +705,6 @@ pub fn ModifyMenuA(
 }
 
 /// Wine: dlls/user32/menu.c ModifyMenuW.
-#[win32_derive::dllexport(nolock)]
 pub fn ModifyMenuW(
     ctx: &mut Context,
     hMenu: HMENU,

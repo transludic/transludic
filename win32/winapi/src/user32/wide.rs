@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    HINSTANCE, HWND, MSG, WM,
+    HINSTANCE, HMENU, HWND, MSG, WM,
     message::{
         char_wide, char_wparam_a_to_w, log_edit_text, notify_a_wparam, post_thread_message,
         post_window_message, send_notify_message,
@@ -692,4 +692,99 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: u32) -> HDC {
     } else {
         super::window::BeginPaint(ctx, hWnd, Ptr::new(lpPaint))
     }
+}
+
+/// lpNewItem of AppendMenu, InsertMenu and ModifyMenu, of which the menu keeps 32 bits; with
+/// MF_OWNERDRAW it is the item's data, a pointer-sized value of the program's.
+fn menu_new_item(ctx: &Context, flags: u32, item: Uptr) -> u32 {
+    const MF_OWNERDRAW: u32 = 0x100;
+    if flags & MF_OWNERDRAW != 0 && ctx.cpu.long_mode() && item.0 > u64::from(u32::MAX) {
+        crate::faked::faked!(
+            "user32",
+            "menu item data is the low 32 bits of a 64-bit program's value"
+        );
+    }
+    item.low()
+}
+
+// Wine: dlls/user32/menu.c InsertMenuA
+#[win32_derive::dllexport(nolock)]
+pub fn InsertMenuA(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: Uptr,
+) -> bool {
+    let item = menu_new_item(ctx, uFlags, lpNewItem);
+    super::menu::InsertMenuA(ctx, hMenu, uPosition, uFlags, uIDNewItem, item)
+}
+
+// Wine: dlls/user32/menu.c ModifyMenuA
+#[win32_derive::dllexport(nolock)]
+pub fn ModifyMenuA(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: Uptr,
+) -> bool {
+    let item = menu_new_item(ctx, uFlags, lpNewItem);
+    super::menu::ModifyMenuA(ctx, hMenu, uPosition, uFlags, uIDNewItem, item)
+}
+
+// Wine: dlls/user32/menu.c AppendMenuA
+#[win32_derive::dllexport(nolock)]
+pub fn AppendMenuA(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: Uptr,
+) -> bool {
+    let item = menu_new_item(ctx, uFlags, lpNewItem);
+    super::menu::AppendMenuA(ctx, hMenu, uFlags, uIDNewItem, item)
+}
+
+// Wine: dlls/user32/menu.c InsertMenuW
+#[win32_derive::dllexport(nolock)]
+pub fn InsertMenuW(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: Uptr,
+) -> bool {
+    let item = menu_new_item(ctx, uFlags, lpNewItem);
+    super::menu::InsertMenuW(ctx, hMenu, uPosition, uFlags, uIDNewItem, item)
+}
+
+// Wine: dlls/user32/menu.c ModifyMenuW
+#[win32_derive::dllexport(nolock)]
+pub fn ModifyMenuW(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: Uptr,
+) -> bool {
+    let item = menu_new_item(ctx, uFlags, lpNewItem);
+    super::menu::ModifyMenuW(ctx, hMenu, uPosition, uFlags, uIDNewItem, item)
+}
+
+// Wine: dlls/user32/menu.c AppendMenuW
+#[win32_derive::dllexport(nolock)]
+pub fn AppendMenuW(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: Uptr,
+) -> bool {
+    let item = menu_new_item(ctx, uFlags, lpNewItem);
+    super::menu::AppendMenuW(ctx, hMenu, uFlags, uIDNewItem, item)
 }
