@@ -177,7 +177,7 @@ fn gp_unaligned(ctx: &mut Context, i: &Instruction, addr: u32) -> Option<u32> {
 /// Whether `i` has a memory operand requiring 16-byte alignment (Intel SDM Vol. 2A/2B: `#GP(0)`
 /// on misaligned 128-bit SSE/SSE2/SSE3 memory operands and `FXSAVE`/`FXRSTOR`; excludes
 /// unaligned `MOVUPS`, `MOVUPD`, `MOVDQU`, `LDDQU`, and `MASKMOVDQU`).
-fn needs_align16(i: &Instruction) -> bool {
+pub(super) fn needs_align16(i: &Instruction) -> bool {
     use Mnemonic::*;
     match i.mnemonic() {
         Fxsave | Fxsave64 | Fxrstor | Fxrstor64 => true,
@@ -2403,6 +2403,45 @@ fn binop_flags(ctx: &mut Context, i: &Dec, is_sub: bool) {
     } else {
         and(x as T, y as T, f)
     });
+}
+
+/// maskmovq and maskmovdqu's destination: edi, or di under a 16-bit address size, in ds or the
+/// prefix's segment (Intel SDM vol. 2B MASKMOVQ); its linear address, as `ea_any`'s.
+fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
+    let edi = ctx.cpu.regs.edi;
+    let at = match i.op0_kind() {
+        OpKind::MemorySegDI => edi & 0xffff,
+        _ => edi,
+    };
+    let seg = i.memory_segment();
+    if ctx.cpu.real_mode {
+        return crate::segofs::segofs(reg_get(ctx, seg) as u16, 0).wrapping_add(at);
+    }
+    at.wrapping_add(segment_base(ctx, seg))
+}
+
+/// Execute `maskmovq` / `maskmovdqu`, wrapping `DI` at 16 bits (`0xFFFF -> 0x0000`) when using
+/// 16-bit addressing (`OpKind::MemorySegDI`, E8.4).
+fn do_maskmov(ctx: &mut Context, i: &Dec, v: u128, mask: u128, n: u32) {
+    if i.op0_kind() == OpKind::MemorySegDI {
+        let di = ctx.cpu.regs.edi as u16;
+        let seg = i.memory_segment();
+        let base = if ctx.cpu.real_mode {
+            crate::segofs::segofs(reg_get(ctx, seg) as u16, 0)
+        } else {
+            segment_base(ctx, seg)
+        };
+        for k in 0..n {
+            if mask >> (8 * k + 7) & 1 != 0 {
+                let off = di.wrapping_add(k as u16) as u32;
+                ctx.memory
+                    .write::<u8>(base.wrapping_add(off), (v >> (8 * k)) as u8);
+            }
+        }
+    } else {
+        let at = maskmov_at(ctx, i);
+        ctx.maskmov(at, v, mask, n);
+    }
 }
 
 include!("interp_isa_vec.rs");

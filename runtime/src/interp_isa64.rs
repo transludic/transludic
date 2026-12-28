@@ -17,6 +17,9 @@ use crate::ops::*;
 use crate::registers::Regs64;
 use crate::{Context, Flags, Memory};
 
+#[path = "interp_vec64.rs"]
+mod vec64;
+
 /// What an instruction does to control flow. Targets are 64-bit: the loop checks them.
 pub enum Flow {
     Next,
@@ -79,6 +82,16 @@ impl Trap {
         })
     }
 
+    /// `#GP(0)`: a 16-byte operand at `at`. (Windows tells a handler of a read of -1.)
+    #[cold]
+    fn unaligned(at: u64) -> Box<Trap> {
+        Box::new(Trap {
+            code: status::ACCESS_VIOLATION,
+            access: Some((at, Access::Read)),
+            why: "an unaligned 16-byte operand at",
+        })
+    }
+
     fn text(&self) -> String {
         match self.access {
             Some((at, _)) => format!("access violation: {} {at:#x}", self.why),
@@ -130,10 +143,13 @@ pub fn end(ctx: &Context, i: &Instruction, kind: &'static str, what: &str) -> ! 
 #[cold]
 #[inline(never)]
 pub fn raise(ctx: &mut Context, i: &Instruction, t: &Trap) -> u32 {
-    // Windows gives a breakpoint the byte before the next instruction, which is the second one
-    // of `int 3`'s long form.
-    let at = match t.code {
-        status::BREAKPOINT => i.next_ip32() - 1,
+    // Where Windows says it was: a breakpoint is told of by the byte before the next instruction,
+    // `int 4` and `int 2d` as they are past, the latter with the byte the kernel skips after it.
+    let next = i.next_ip32();
+    let at = match (t.code, i.mnemonic()) {
+        (_, Mnemonic::Int) if i.immediate8() == 0x2d => next.wrapping_add(1),
+        (status::INTEGER_OVERFLOW, Mnemonic::Int) => next,
+        (status::BREAKPOINT, _) => next - 1,
         _ => i.ip32(),
     };
     if t.access.is_none()
@@ -300,8 +316,11 @@ enum Class {
     Plain,
     /// An atomic read and write of memory: a lock prefix, or xchg with memory.
     Locked,
-    /// Vector registers, or mxcsr.
+    /// xmm registers, or mxcsr.
     Sse,
+    /// mm registers, without xmm ones.
+    Mmx,
+    X87,
     /// An invalid opcode, and why.
     Ud(&'static str),
     /// Of an extension that cpuid64 doesn't report: the run ends with its name, rather than
@@ -321,6 +340,11 @@ pub struct Dec {
     /// A 67 prefix: addresses, and the registers of strings, loop and jecxz, are 32-bit.
     a32: bool,
     class: Class,
+    // Of the vector and x87 classes:
+    has_mem: bool,
+    align16: bool,
+    /// vec64.rs's `wide` sees it before the shared bodies do.
+    wide: bool,
 }
 
 impl std::ops::Deref for Dec {
@@ -384,7 +408,11 @@ impl Dec {
             }
             _ => false,
         });
+        let class = class(&i);
         Dec {
+            has_mem: ops.contains(&Opnd::Mem),
+            align16: super::isa::needs_align16(&i),
+            wide: vec64::is_wide_form(i.mnemonic(), &ops, &sizes),
             mnemonic: i.mnemonic(),
             ops,
             sizes,
@@ -404,7 +432,7 @@ impl Dec {
                 },
             },
             a32,
-            class: class(&i),
+            class,
             instr: i,
         }
     }
@@ -451,7 +479,19 @@ fn class(i: &Instruction) -> Class {
     if super::steppable::has_xmm(i) || super::steppable::sse_without_xmm(i) {
         return Class::Sse;
     }
+    let mm = |n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_mm();
+    if i.mnemonic() == Emms || (0..i.op_count()).any(mm) {
+        return Class::Mmx;
+    }
+    if i.cpuid_features().iter().any(|&f| is_x87(f)) {
+        return Class::X87;
+    }
     Class::Plain
+}
+
+fn is_x87(f: CpuidFeature) -> bool {
+    use CpuidFeature::*;
+    matches!(f, FPU | FPU287 | FPU387 | FXSR)
 }
 
 /// The extensions `cpuid64` reports, those from before cpuid, and those that `integer` stops the
@@ -1023,7 +1063,7 @@ pub fn step(ctx: &mut Context, d: &Dec) -> Res<Flow> {
     match d.class {
         Class::Plain => integer(ctx, d),
         Class::Locked => locked(ctx, d).map(|()| Flow::Next),
-        Class::Sse => unimplemented(ctx, d, "SSE"),
+        Class::Sse | Class::Mmx | Class::X87 => vec64::vector(ctx, d).map(|()| Flow::Next),
         Class::Newer => unimplemented(ctx, d, "cpuid doesn't report its extension"),
         Class::Ud(_) if d.is_invalid() && is_avx(ctx, d) => unimplemented(ctx, d, "AVX"),
         Class::Ud(why) => Err(Trap::new(status::ILLEGAL_INSTRUCTION, why)),
@@ -1040,7 +1080,7 @@ fn is_avx(ctx: &Context, d: &Dec) -> bool {
     matches!(first, Some(0xc4 | 0xc5 | 0x62))
 }
 
-/// Everything that isn't vector, x87 or MMX code.
+/// Everything that isn't vector or x87 code.
 fn integer(ctx: &mut Context, d: &Dec) -> Res<Flow> {
     use Mnemonic::*;
     let m = d.mnemonic;
@@ -1410,6 +1450,9 @@ fn integer(ctx: &mut Context, d: &Dec) -> Res<Flow> {
             end(ctx, d, "interp64-fastfail", &what)
         }
         Int if d.immediate8() == 3 => return Err(Trap::new(status::BREAKPOINT, "int 3")),
+        Int if d.immediate8() == 4 => return Err(Trap::new(status::INTEGER_OVERFLOW, "int 4")),
+        // The kernel's debug service.
+        Int if d.immediate8() == 0x2d => return Err(Trap::new(status::BREAKPOINT, "int 2d")),
         // __int2c, a failed NT_ASSERT.
         Int if d.immediate8() == 0x2c => {
             return Err(Trap::new(status::ASSERTION_FAILURE, "int 2c"));

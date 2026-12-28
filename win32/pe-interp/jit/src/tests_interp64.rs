@@ -13,7 +13,7 @@ use crate::tests_long_hw::{
 };
 use crate::{
     tests_long_edge as edge, tests_long_flow as flow, tests_long_gen as generated,
-    tests_long_lock as lock,
+    tests_long_lock as lock, tests_long_x87 as x87,
 };
 use iced_x86::code_asm::*;
 use iced_x86::{Code, CpuidFeature, EncodingKind, Instruction, Mnemonic, OpKind};
@@ -28,18 +28,18 @@ type R = Result<(), IcedError>;
 /// Below the stack's top, how much of it `Mem` holds.
 const STACK_BELOW: u64 = 0x1000;
 /// Guest memory's size after the layout's base (tests_long_hw.rs REGION).
-const REGION: u64 = 1 << 20;
+pub(crate) const REGION: u64 = 1 << 20;
 /// `Regs64::gs_base`, from the data (as tests_long_hw.rs has it).
-const GS: u64 = 0x800;
+pub(crate) const GS: u64 = 0x800;
 
-struct Guest {
+pub(crate) struct Guest {
     ctx: Context,
     lay: Lay,
 }
 
 impl Guest {
     /// `funcs`: what is translated.
-    fn new(lay: &Lay, funcs: &[(u32, FuncFn)]) -> Guest {
+    pub(crate) fn new(lay: &Lay, funcs: &[(u32, FuncFn)]) -> Guest {
         let cpu = CPU {
             long_mode: true,
             ..CPU::default()
@@ -68,7 +68,11 @@ impl Guest {
         }
         ctx.cpu64.xmm = state.xmm;
         ctx.cpu.flags = Flags::from_bits_retain(state.flags as u32);
-        ctx.cpu.fpu.control = 0x37f;
+        ctx.cpu.fpu.init();
+        ctx.cpu.mxcsr = 0x1f80;
+        for (to, v) in mms(ctx).into_iter().zip(state.mm) {
+            *to = runtime::m64(v);
+        }
         (ctx.unwinding, ctx.depth, ctx.redirect) = (false, 0, 0);
     }
 
@@ -84,7 +88,7 @@ impl Guest {
             gpr: gprs(ctx).map(|r| *r),
             flags: ctx.cpu.flags.bits() as u64 & SIX,
             xmm: ctx.cpu64.xmm,
-            mm: [0; 8],
+            mm: mms(ctx).map(|m| runtime::m64_to_u64(*m)),
         };
         (state, mem)
     }
@@ -106,6 +110,14 @@ fn gprs(ctx: &mut Context) -> [&mut u64; 16] {
         &mut r.rax, &mut r.rcx, &mut r.rdx, &mut r.rbx, &mut r.rsp, &mut r.rbp, &mut r.rsi,
         &mut r.rdi, &mut r.r8, &mut r.r9, &mut r.r10, &mut r.r11, &mut r.r12, &mut r.r13,
         &mut r.r14, &mut r.r15,
+    ]
+}
+
+fn mms(ctx: &mut Context) -> [&mut runtime::M64; 8] {
+    let m = &mut ctx.cpu.mmx;
+    [
+        &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+        &mut m.mm7,
     ]
 }
 
@@ -142,6 +154,12 @@ fn diff(host: &(State, Mem), ours: &(State, Mem), b: &Built) -> Vec<String> {
             out.push(format!("xmm{n}: host {h:#x}, ours {o:#x}"));
         }
     }
+    // (The processor's x87 writes the registers these are in.)
+    for (n, (h, o)) in host.0.mm.iter().zip(&ours.0.mm).enumerate() {
+        if h != o && !b.x87 {
+            out.push(format!("mm{n}: host {h:#x}, ours {o:#x}"));
+        }
+    }
     let mems = [
         ("data", &host.1.data, &ours.1.data),
         ("stack", &host.1.stack, &ours.1.stack),
@@ -159,22 +177,9 @@ fn diff(host: &(State, Mem), ours: &(State, Mem), b: &Built) -> Vec<String> {
     out
 }
 
-/// Whether an instruction is of the steps still to do: vector registers, x87 and MMX.
-fn later(i: &Instruction) -> bool {
-    let m = format!("{:?}", i.mnemonic());
-    let vector = |n| {
-        let r = i.op_register(n);
-        i.op_kind(n) == OpKind::Register && (r.is_xmm() || r.is_mm())
-    };
-    m.starts_with('F')
-        || (0..i.op_count()).any(vector)
-        || ["Ldmxcsr", "Stmxcsr", "Emms"].contains(&m.as_str())
-        || m.starts_with("Cvt")
-}
-
 /// Run each pair's first case on the host and its second in the interpreter, from every input.
-/// The number compared; the cases of later steps are left out.
-fn compare(pairs: Vec<(Case, Case)>) -> usize {
+/// The number compared.
+pub(crate) fn compare(pairs: Vec<(Case, Case)>) -> usize {
     let l = lay();
     let (host, ours): (Vec<Case>, Vec<Case>) = pairs.into_iter().unzip();
     let inputs = flagged(&l);
@@ -183,15 +188,6 @@ fn compare(pairs: Vec<(Case, Case)>) -> usize {
     // (Two hundred at a time: the layout has room for 512 KB of code.)
     for (host, ours) in host.chunks(200).zip(ours.chunks(200)) {
         let (host, ours) = (assemble(host, &l), assemble(ours, &l));
-        let keep: Vec<bool> = ours.iter().map(|b| !b.instrs.iter().any(later)).collect();
-        let mut keep_it = keep.iter();
-        let mut host = host;
-        host.retain(|_| *keep_it.next().unwrap());
-        let ours: Vec<Built> = ours
-            .into_iter()
-            .zip(&keep)
-            .filter_map(|(b, k)| k.then_some(b))
-            .collect();
         count += ours.len();
         let results = host_runs(&host, &inputs);
         for (b, results) in ours.iter().zip(&results) {
@@ -218,8 +214,8 @@ fn compare(pairs: Vec<(Case, Case)>) -> usize {
     count
 }
 
-/// `cases` run the same on both sides; `n` of them belong to this step.
-fn same(cases: impl Fn() -> Vec<Case>, n: usize) {
+/// `cases`, `n` of them, run the same on both sides.
+pub(crate) fn same(cases: impl Fn() -> Vec<Case>, n: usize) {
     let count = compare(cases().into_iter().zip(cases()).collect());
     assert_eq!(count, n, "cases run");
 }
@@ -228,7 +224,7 @@ fn same(cases: impl Fn() -> Vec<Case>, n: usize) {
 
 #[test]
 fn flow_cases() {
-    same(flow::all, 260);
+    same(flow::all, 266);
 }
 
 fn locked() -> Vec<Case> {
@@ -301,15 +297,18 @@ fn by_hand(m: Mnemonic) -> bool {
             // Another instruction where cpuid reports it, as the host's does.
             | Tzcnt
             | Lzcnt
+            // Not any bits, and with its sticky flags.
+            | Ldmxcsr
+            | Stmxcsr
             // Undefined with a count over the operand's width.
             | Shld
             | Shrd
     )
 }
 
-/// Every form of the integer instructions of the processor cpuid64 shows, as tests_long_gen.rs
-/// makes them, whether front_long lowers them or not.
-fn every_form() -> Vec<Case> {
+/// Every form of the instructions of one kind of the processor cpuid64 shows, as
+/// tests_long_gen.rs makes them, whether front_long lowers them or not.
+fn every_form(which: Kind) -> Vec<Case> {
     let l = lay();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -320,7 +319,7 @@ fn every_form() -> Vec<Case> {
             || !info.mode64()
             || info.encoding() != EncodingKind::Legacy
             || by_hand(m)
-            || !integer(code)
+            || kind(code) != Some(which)
         {
             continue;
         }
@@ -344,16 +343,27 @@ fn every_form() -> Vec<Case> {
     out
 }
 
-/// Whether `code` is an instruction of ring 3, from before SSE3, that `later` doesn't name.
-fn integer(code: Code) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Integer,
+    /// SSE and MMX.
+    Vector,
+    X87,
+}
+
+/// The kind of `code`, if it is an instruction of ring 3 from before SSE3.
+fn kind(code: Code) -> Option<Kind> {
     use CpuidFeature::*;
     let mut i = Instruction::default();
     i.set_code(code);
     let info = code.op_code();
-    let vector = (0..info.op_count()).any(|n| {
-        let k = format!("{:?}", info.op_kind(n));
-        k.contains("mm_") || k.contains("sreg") || k.contains("cr_") || k.contains("dr_")
-    });
+    let operand = |names: &[&str]| {
+        (0..info.op_count()).any(|n| {
+            let k = format!("{:?}", info.op_kind(n));
+            names.iter().any(|s| k.contains(s))
+        })
+    };
+    let name = format!("{:?}", code.mnemonic());
     // (sldt, str, sgdt...: the kernel's emulation of them says nothing of the processor.)
     let system = matches!(
         code.mnemonic(),
@@ -378,9 +388,8 @@ fn integer(code: Code) -> bool {
             | Mnemonic::In
             | Mnemonic::Out
     );
-    !vector
+    let known = !operand(&["cr_", "dr_"])
         && !system
-        && !later(&i)
         && !info.must_be_cpl0()
         && i.cpuid_features().iter().all(|f| {
             matches!(
@@ -396,13 +405,47 @@ fn integer(code: Code) -> bool {
                     | SSE2
                     | PAUSE
                     | MULTIBYTENOP
+                    | MMX
+                    | FXSR
+                    | FPU
+                    | FPU287
+                    | FPU387
             )
-        })
+        });
+    known.then(|| {
+        if name.starts_with('F') {
+            Kind::X87
+        } else if operand(&["mm_"])
+            || name.starts_with("Cvt")
+            || ["Ldmxcsr", "Stmxcsr", "Emms"].contains(&name.as_str())
+        {
+            Kind::Vector
+        } else {
+            Kind::Integer
+        }
+    })
 }
 
 #[test]
 fn every_integer_form() {
-    same(every_form, 5062);
+    same(|| every_form(Kind::Integer), 5062);
+}
+
+#[test]
+fn every_vector_form() {
+    same(|| every_form(Kind::Vector), 2903);
+}
+
+/// (Without the ones that use fisttp, which is SSE3's: tests_interp64_vec.rs has them again.)
+fn x87_shared() -> Vec<Case> {
+    let mut all = x87::all();
+    all.retain(|c| !c.name.starts_with("round "));
+    all
+}
+
+#[test]
+fn x87_cases() {
+    same(x87_shared, 92);
 }
 
 // ---- Cases of our own: what front_long doesn't lower, and prefixes.
@@ -1199,13 +1242,22 @@ const NO_CASE: [&str; 36] = [
     "Popq_GS",
 ];
 
-/// Every form of the integer instructions is in a case above, but for `NO_CASE`: with a register
+/// Every form of an instruction is in a case above, but for `NO_CASE`: with a register
 /// and with a memory operand if it takes either.
 #[test]
 fn each_form_has_a_case() {
     let l = lay();
     let mut run = BTreeSet::new();
-    for cases in [flow::all(), locked(), every_form(), ours()] {
+    let all = [
+        flow::all(),
+        locked(),
+        every_form(Kind::Integer),
+        every_form(Kind::Vector),
+        x87_shared(),
+        ours(),
+        crate::tests_interp64_vec::all(),
+    ];
+    for cases in all {
         for cases in cases.chunks(200) {
             for i in assemble(cases, &l).iter().flat_map(|b| &b.instrs) {
                 let memory = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
@@ -1220,7 +1272,9 @@ fn each_form_has_a_case() {
             && info.mode64()
             && info.intel_decoder64()
             && info.encoding() == EncodingKind::Legacy
-            && integer(code))
+            // (An fwait and another instruction, by one name.)
+            && !info.fwait()
+            && kind(code).is_some())
         {
             continue;
         }
@@ -1399,7 +1453,7 @@ fn message(e: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// `case` in the interpreter, from the first input: how its run ended, if not by its return.
-fn run_one(guest: &mut Guest, case: Case) -> (Built, Option<String>) {
+pub(crate) fn run_one(guest: &mut Guest, case: Case) -> (Built, Option<String>) {
     let l = guest.lay;
     let (state, mem) = inputs(&l).swap_remove(0);
     let b = assemble(&[case], &l).swap_remove(0);
@@ -1411,7 +1465,7 @@ fn run_one(guest: &mut Guest, case: Case) -> (Built, Option<String>) {
 }
 
 /// Each case ends the run with a message that has the text.
-fn all_stop(cases: Vec<(Case, &str)>) {
+pub(crate) fn all_stop(cases: Vec<(Case, &str)>) {
     let l = lay();
     let mut guest = Guest::new(&l, &[]);
     let mut wrong = Vec::new();
@@ -1440,6 +1494,9 @@ fn what_is_missing_stops_the_run_by_name() {
         bytes(&[0xf3, 0x48, 0x0f, 0xb8, 0xc1], "Popcnt"),
         bytes(&[0x0f, 0x38, 0xf0, 0x06], "Movbe"),
         bytes(&[0xf2, 0x0f, 0xf0, 0x06], "Lddqu"),
+        bytes(&[0xf2, 0x0f, 0x7c, 0xc1], "Haddps"),
+        bytes(&[0xdb, 0x0e], "Fisttp"),
+        bytes(&[0x0f, 0x0e], "Femms"),
         bytes(&[0x0f, 0x01, 0xf9], "Rdtscp"),
         bytes(&[0x0f, 0x01, 0xd0], "Xgetbv"),
         bytes(&[0x48, 0x0f, 0xc7, 0x0e], "Cmpxchg16b"),
@@ -1767,7 +1824,9 @@ fn traps_go_to_the_hook() {
     for (code, m, status) in [
         (&[0xcc][..], Int3, 0x8000_0003),
         (&[0xf1], Int1, 0x8000_0004),
-        (&[0xcd, 0x03], Int, 0x8000_0003), // at its second byte
+        (&[0xcd, 0x03], Int, 0x8000_0003),
+        (&[0xcd, 0x04], Int, 0xc000_0095),
+        (&[0xcd, 0x2d], Int, 0x8000_0003),
         (&[0xcd, 0x2c], Int, 0xc000_0420), // STATUS_ASSERTION_FAILURE
         (&[0x0f, 0x0b], Ud2, 0xc000_001d),
         (&[0x0f, 0xb9, 0xc1], Ud1, 0xc000_001d),
@@ -1801,9 +1860,14 @@ fn traps_go_to_the_hook() {
             b.bytes[0] = 0xf0;
             (ip, name) = (b.start, format!("{INVALID:?}"));
         }
-        // Windows gives a breakpoint the address before the next instruction (Wine 12's
-        // vectored handler shows the same).
-        let given = ip + (b.bytes[..2] == [0xcd, 0x03]) as u32;
+        // The address a vectored handler is given, as Wine 12 shows it.
+        let given = ip
+            + match b.bytes[..2] {
+                [0xcd, 0x03] => 1,
+                [0xcd, 0x04] => 2,
+                [0xcd, 0x2d] => 3,
+                _ => 0,
+            };
         SEEN.set(None);
         edge::TRAP_HANDLER.set(Some(hook));
         let (end, after) = guest.run(&b, &state, &mem);

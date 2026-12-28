@@ -1,6 +1,6 @@
 // The x87, MMX and SSE bodies, compiled once per instruction width: `include!`d by interp_isa.rs
 // and interp_isa64.rs, which supply `Dec`, `ea`, `get`, `set`, `get_int`, `get_mem64`, `size_of`,
-// `cond`, `gp_fault`, `unimplemented` and maskmov's address at their own width.
+// `cond`, `gp_fault`, `unimplemented` and `do_maskmov` at their own width.
 
 // ---- x87 (tc fpu.rs without a static stack plan: ctx.cpu.fpu).
 
@@ -287,7 +287,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         }
         // P6 FCMOVcc: ST(0) = ST(i) if the condition on the integer flags holds; no stack effect.
         Fcmovb | Fcmovnb | Fcmove | Fcmovne | Fcmovbe | Fcmovnbe | Fcmovu | Fcmovnu => {
-            use ConditionCode::*;
+            use iced_x86::ConditionCode::*;
             let cc = match m {
                 Fcmovb => b,
                 Fcmovnb => ae,
@@ -544,44 +544,6 @@ macro_rules! vector_unpackl {
     }};
 }
 
-/// maskmovq and maskmovdqu's destination: edi, or di under a 16-bit address size, in ds or the
-/// prefix's segment (Intel SDM vol. 2B MASKMOVQ); its linear address, as `ea_any`'s.
-fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
-    let edi = ctx.cpu.regs.edi;
-    let at = match i.op0_kind() {
-        OpKind::MemorySegDI => edi & 0xffff,
-        _ => edi,
-    };
-    let seg = i.memory_segment();
-    if ctx.cpu.real_mode {
-        return crate::segofs::segofs(reg_get(ctx, seg) as u16, 0).wrapping_add(at);
-    }
-    at.wrapping_add(segment_base(ctx, seg))
-}
-
-/// Execute `maskmovq` / `maskmovdqu`, wrapping `DI` at 16 bits (`0xFFFF -> 0x0000`) when using
-/// 16-bit addressing (`OpKind::MemorySegDI`, E8.4).
-fn do_maskmov(ctx: &mut Context, i: &Dec, v: u128, mask: u128, n: u32) {
-    if i.op0_kind() == OpKind::MemorySegDI {
-        let di = ctx.cpu.regs.edi as u16;
-        let seg = i.memory_segment();
-        let base = if ctx.cpu.real_mode {
-            crate::segofs::segofs(reg_get(ctx, seg) as u16, 0)
-        } else {
-            segment_base(ctx, seg)
-        };
-        for k in 0..n {
-            if mask >> (8 * k + 7) & 1 != 0 {
-                let off = di.wrapping_add(k as u16) as u32;
-                ctx.memory
-                    .write::<u8>(base.wrapping_add(off), (v >> (8 * k)) as u8);
-            }
-        }
-    } else {
-        let at = maskmov_at(ctx, i);
-        ctx.maskmov(at, v, mask, n);
-    }
-}
 /// The MMX forms; the XMM forms are `xmm_int`'s.
 fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
