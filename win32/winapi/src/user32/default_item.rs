@@ -53,8 +53,9 @@ pub fn GetMenuDefaultItem(_ctx: &mut Context, hMenu: u32, fByPos: u32, gmdiFlags
     with_menus(|m| default_of(m, hMenu, fByPos != 0, gmdiFlags, 0))
 }
 
-/// Makes the item of this menu (not of its popups) the default one, or none with uItem -1. The
-/// previous default is cleared even when there is no such item.
+/// Makes the item of this menu (not of its popups) the default one, or none with uItem -1; by
+/// id, every item that has the id. The previous default is cleared even when there is no such
+/// item.
 ///
 /// Wine: the recorded rows "SetMenuDefaultItem ...".
 #[win32_derive::dllexport]
@@ -69,13 +70,19 @@ pub fn SetMenuDefaultItem(_ctx: &mut Context, hMenu: u32, uItem: u32, fByPos: u3
         if uItem == NONE {
             return true;
         }
-        let found = if fByPos != 0 {
-            usize::try_from(uItem)
-                .ok()
-                .and_then(|i| menu.items.get_mut(i))
-        } else {
-            menu.items.iter_mut().find(|item| item.id == uItem)
-        };
-        found.map(|item| item.f_state |= MFS_DEFAULT).is_some()
+        let position = usize::try_from(uItem).ok();
+        let mut found = false;
+        for (i, item) in menu.items.iter_mut().enumerate() {
+            let named = if fByPos != 0 {
+                position == Some(i)
+            } else {
+                item.id == uItem
+            };
+            if named {
+                item.f_state |= MFS_DEFAULT;
+                found = true;
+            }
+        }
+        found
     })
 }

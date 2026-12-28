@@ -34,6 +34,8 @@ mod tests_dce_review;
 #[cfg(test)]
 mod tests_default_item;
 #[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
 mod tests_draw_state;
 #[cfg(test)]
 mod tests_file_cursor_use;

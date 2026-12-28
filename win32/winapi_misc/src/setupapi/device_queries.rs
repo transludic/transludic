@@ -11,7 +11,6 @@ use crate::guest::{ptr_size, user_bytes};
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INVALID_USER_BUFFER: u32 = 1784;
 
 fn fail(error: u32) -> u32 {
     crate::kernel32::set_last_error(error);
@@ -58,12 +57,11 @@ pub fn SetupDiGetDeviceInstanceIdW(
 }
 
 /// A device interface's path. No interface is ever enumerated here, so a well-formed
-/// SP_DEVICE_INTERFACE_DATA is one that names none (ERROR_INVALID_PARAMETER); the detail
-/// buffer is checked first: its cbSize is 6 for a 32-bit and 8 for a 64-bit caller, and a NULL
-/// buffer has size 0.
+/// SP_DEVICE_INTERFACE_DATA is one that names none: ERROR_INVALID_PARAMETER, whatever the
+/// detail buffer and its size are.
 ///
-/// Wine: the recorded rows "detail, ..." of more.c. The order of the buffer's check and the
-/// interface's isn't recorded.
+/// Wine: the recorded rows "detail, ..." of more.c and "... never enumerated, ..." of
+/// doom_rev_plain.wine.txt.
 #[win32_derive::dllexport]
 pub fn SetupDiGetDeviceInterfaceDetailW(
     ctx: &mut Context,
@@ -75,20 +73,12 @@ pub fn SetupDiGetDeviceInterfaceDetailW(
     DeviceInfoData: u32,
 ) -> u32 {
     let _ = (RequiredSize, DeviceInfoData);
+    let _ = (DeviceInterfaceDetailData, DeviceInterfaceDetailDataSize);
     if DeviceInfoSet != super::DUMMY_DEVINFO_SET {
         return fail(ERROR_INVALID_HANDLE);
     }
     if !has_data_size(ctx, DeviceInterfaceData) {
         return fail(ERROR_INVALID_PARAMETER);
-    }
-    let buffer_fits = if DeviceInterfaceDetailData == 0 {
-        DeviceInterfaceDetailDataSize == 0
-    } else {
-        let size = if ptr_size(ctx) == 8 { 8 } else { 6 };
-        dword(ctx, DeviceInterfaceDetailData) == Some(size)
-    };
-    if !buffer_fits {
-        return fail(ERROR_INVALID_USER_BUFFER);
     }
     crate::faked::faked!(
         kind: "differs",

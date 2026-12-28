@@ -6,7 +6,7 @@
 use runtime::Context;
 
 use crate::Uptr;
-use crate::guest::{ptr_size, write_bytes, write_ptr};
+use crate::guest::{ptr_size, write_bytes, write_ptr, write_user};
 use crate::kernel32::{self, Object, lock, set_last_error};
 
 const ERROR_INVALID_FUNCTION: u32 = 1;
@@ -59,10 +59,15 @@ pub fn K32EnumProcesses(ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded
         .flat_map(u32::to_le_bytes)
         .collect();
     let written = u32::try_from(bytes.len()).unwrap_or(0);
-    if (!bytes.is_empty() && !write_bytes(&mut ctx.memory, lpidProcess, &bytes))
-        || !write_bytes(&mut ctx.memory, lpcbNeeded, &written.to_le_bytes())
-    {
-        crate::guest::bad_pointer("K32EnumProcesses", lpidProcess);
+    let bad = if !bytes.is_empty() && !write_user(&mut ctx.memory, lpidProcess, &bytes) {
+        Some(lpidProcess)
+    } else if !write_user(&mut ctx.memory, lpcbNeeded, &written.to_le_bytes()) {
+        Some(lpcbNeeded)
+    } else {
+        None
+    };
+    if let Some(pointer) = bad {
+        crate::guest::bad_pointer("K32EnumProcesses", pointer);
         set_last_error(ERROR_NOACCESS);
         return false;
     }
@@ -77,12 +82,34 @@ const FILE_IN_ASSEMBLY: u32 = 4;
 const RUNLEVEL: u32 = 5;
 const COMPATIBILITY: u32 = 6;
 
+const ERROR_MOD_NOT_FOUND: u32 = 126;
 const USE_ACTIVE_ACTCTX: u32 = 4;
 const ACTCTX_IS_HMODULE: u32 = 8;
 const ACTCTX_IS_ADDRESS: u32 = 0x10;
 
+/// Whether `handle` is a module's handle or, with `inside`, an address in a module.
+fn names_a_module(ctx: &Context, handle: u64, inside: bool) -> bool {
+    let Ok(h) = u32::try_from(handle) else {
+        return false;
+    };
+    if crate::program::module_of(h).is_some_and(|m| m.base == h) {
+        return true;
+    }
+    if lock().dlls.module_name(h).is_some() {
+        return true;
+    }
+    if h == lock().image_base {
+        return true;
+    }
+    inside && super::vista::module_holding(&ctx.memory, h).is_some()
+}
+
 /// Information about an activation context. We create none, so there is only the default one:
 /// empty, with no assemblies and so nothing to say by assembly or file.
+///
+/// With ACTCTX_IS_HMODULE or IS_ADDRESS (and without USE_ACTIVE_ACTCTX) the handle names a
+/// module, or an address in one: NULL is ERROR_INVALID_PARAMETER, anything else that names
+/// none ERROR_MOD_NOT_FOUND.
 ///
 /// Wine: the recorded rows "QueryActCtxW ..." of both widths. Only the members of a structure
 /// are written, not the padding between or after them.
@@ -105,8 +132,16 @@ pub fn QueryActCtxW(
     }
     let from_address = dwFlags & (ACTCTX_IS_HMODULE | ACTCTX_IS_ADDRESS) != 0;
     // Without one of those flags the handle must be NULL: we hand out no context handles.
-    if (dwFlags & USE_ACTIVE_ACTCTX != 0 || !from_address) && hActCtx.0 != 0 {
+    if dwFlags & USE_ACTIVE_ACTCTX != 0 || !from_address {
+        if hActCtx.0 != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+    } else if hActCtx.0 == 0 {
         set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    } else if !names_a_module(ctx, hActCtx.0, dwFlags & ACTCTX_IS_ADDRESS != 0) {
+        set_last_error(ERROR_MOD_NOT_FOUND);
         return false;
     }
     let ptr = ptr_size(ctx);
@@ -155,7 +190,11 @@ pub fn QueryActCtxW(
 pub fn RtlPcToFileHeader(ctx: &mut Context, PcValue: Uptr, BaseOfImage: u32) -> u32 {
     let base = u32::try_from(PcValue.0)
         .ok()
-        .and_then(|pc| super::vista::module_holding(&ctx.memory, pc))
+        .and_then(|pc| {
+            // (A builtin DLL's handle isn't one of its exports' addresses.)
+            super::vista::module_holding(&ctx.memory, pc)
+                .or_else(|| lock().dlls.module_name(pc).map(|_| pc))
+        })
         .unwrap_or(0);
     if !write_ptr(ctx, BaseOfImage, u64::from(base)) {
         crate::guest::bad_pointer("RtlPcToFileHeader", BaseOfImage);

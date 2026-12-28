@@ -55,22 +55,6 @@ fn interface_detail_errors_as_recorded() {
         );
         assert_eq!(got, row(MORE, &format!("detail, {label}")), "{label}");
     }
-    // The buffer's cbSize and a NULL buffer with a length: the recorded error.
-    for (label, detail, detail_size, cb) in [
-        ("cbSize 5", DETAIL, 1200, 5),
-        ("NULL with a length", 0, 100, 6),
-    ] {
-        ctx.memory.write::<u32>(DETAIL, cb);
-        ctx.memory.write::<u32>(SIZE, 7);
-        let ok =
-            SetupDiGetDeviceInterfaceDetailW(&mut ctx, SET, DATA, detail, detail_size, SIZE, 0);
-        let got = format!(
-            "{ok}, error {:x}, size {}",
-            last_error(),
-            ctx.memory.read::<u32>(SIZE)
-        );
-        assert_eq!(got, row(MORE, &format!("detail, {label}")), "{label}");
-    }
     ctx.memory.write::<u32>(DATA, 4);
     let ok = SetupDiGetDeviceInterfaceDetailW(&mut ctx, SET, DATA, DETAIL, 1200, SIZE, 0);
     let got = format!(
@@ -95,15 +79,11 @@ fn interface_detail_sizes_of_a_64_bit_caller() {
     };
     let recorded = |label: &str| {
         let row = row(MORE64, &format!("detail, {label}"));
-        if row.contains("error 6f8") {
-            0x6f8
-        } else {
-            0x57
-        }
+        assert!(row.contains("error 57"), "{row}");
+        0x57
     };
-    assert_eq!(call(&mut ctx, 32, 5), recorded("cbSize 5"));
-    // A 32-bit program's sizes are wrong for a 64-bit one.
-    assert_eq!(call(&mut ctx, 32, 6), 0x6f8);
     assert_eq!(call(&mut ctx, 28, 8), recorded("data cbSize 4"));
     assert_eq!(call(&mut ctx, 32, 8), recorded("never enumerated"));
+    // No interface was enumerated: the detail buffer's size doesn't matter.
+    assert_eq!(call(&mut ctx, 32, 5), 0x57);
 }

@@ -27,7 +27,8 @@ pub fn SHAppBarMessage(ctx: &mut Context, dwMessage: u32, pData: u32) -> u32 {
     let cb = user_bytes(&ctx.memory, pData, 4)
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(u32::from_le_bytes);
-    if cb != Some(size) || user_bytes(&ctx.memory, pData, size as usize).is_none() {
+    // (A larger cbSize is accepted: the recorded row.)
+    if cb.is_none_or(|cb| cb < size) || user_bytes(&ctx.memory, pData, size as usize).is_none() {
         return 0;
     }
     crate::faked::faked!(

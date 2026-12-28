@@ -262,6 +262,7 @@ fn draw_state_text_as_recorded() {
         concat!(module_path!(), "::draw_state_text_as_recorded"),
         || {
             let ctx = &mut process();
+            crate::gdi32::font::use_wine_fonts();
             let c = Canvas::new(ctx);
             assert!(crate::guest::write_bytes(&mut ctx.memory, TEXT, b"ab\0\0"));
             let none = HANDLE::null();
@@ -275,10 +276,10 @@ fn draw_state_text_as_recorded() {
                 assert_eq!(answer(got), row(DOOM, label), "{label}");
                 assert_eq!(marks(&c.picture(ctx)).is_empty(), got.0 == 0, "{label}");
             }
-            // The other looks draw something too.
+            // The other looks give TRUE, not the height, and draw something too.
             for flags in [DSS_DISABLED, DSS_MONO, DSS_UNION] {
                 let got = draw(ctx, &c, none, 0, TEXT, 0, (0, 0), DST_TEXT | flags);
-                assert_ne!(got.0, 0, "{flags:x}");
+                assert_eq!(got, (1, 0xdead_beef), "{flags:x}");
                 assert!(!marks(&c.picture(ctx)).is_empty(), "{flags:x}");
             }
         },
@@ -316,6 +317,43 @@ fn draw_state_passes_a_64_bit_callers_values() {
             assert_eq!(got as u32, 1);
             assert_eq!(ctx.memory.read::<u64>(SEEN_64 + 8), 0x1111_2222_3333_4444);
             assert_eq!(ctx.memory.read::<u64>(SEEN_64 + 16), 0x5555_6666_7777_8888);
+        },
+    );
+}
+
+/// The dither starts at the picture's corner, wherever that is (doom_rev2.wine.txt).
+#[test]
+fn a_union_pictures_dither_moves_with_it() {
+    const REV2: &str = include_str!("testdata/doom_rev2.wine.txt");
+    in_own_process(
+        concat!(module_path!(), "::a_union_pictures_dither_moves_with_it"),
+        || {
+            let ctx = &mut process();
+            let c = Canvas::new(ctx);
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                MONO_BITS,
+                &[0; 16]
+            ));
+            let bitmap = gdi32::CreateBitmap(ctx, 8, 8, 1, 1, MONO_BITS).to_raw();
+            let red = gdi32::CreateSolidBrush(ctx, COLORREF::from_rgb(255, 0, 0));
+            let none = HANDLE::null();
+            for (label, brush, x, flags, viewport) in [
+                ("union at 3,2", none, 3, 0, 0),
+                ("union at 4,2", none, 4, 0, 0),
+                ("mono and union at 4,2", red, 4, DSS_MONO, 0),
+                ("union at 3,2, viewport 1,0", none, 3, 0, 1),
+            ] {
+                gdi32::SetViewportOrgEx(ctx, c.dc, viewport, 0, 0);
+                c.clear(ctx);
+                SetLastError(ctx, 0xdead_beef);
+                let flags = DST_BITMAP | DSS_UNION | flags;
+                let bitmap = Uptr(bitmap.into());
+                let got = DrawStateA(ctx, c.dc, brush, 0, bitmap, Uptr(0), x, 2, 8, 8, flags);
+                let got = (got, GetLastError(ctx));
+                assert_eq!(answer(got), row(REV2, label), "{label}");
+                assert_eq!(c.picture(ctx), picture(REV2, label), "{label}");
+            }
         },
     );
 }

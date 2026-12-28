@@ -40,7 +40,8 @@ fn grouped(digits: &str, grouping: &str, separator: &str) -> String {
 }
 
 /// `qdw` bytes as kilobytes, rounded up, grouped as the user's locale does, followed by " KB"
-/// (a negative size is "0 KB"). Returns pszBuf. A buffer too small for the text and its
+/// ("0 KB" for a negative number: the recorded library's own answers from -1024 down, NULL or
+/// "-0 KB", look like its mistake). Returns pszBuf. A buffer too small for the text and its
 /// terminator gets as much of the text as fits, unterminated, and NULL is returned; a size of
 /// 0 touches nothing and returns pszBuf.
 ///
@@ -49,6 +50,9 @@ fn grouped(digits: &str, grouping: &str, separator: &str) -> String {
 pub fn StrFormatKBSizeA(ctx: &mut Context, qdw: u64, pszBuf: u32, cchBuf: u32) -> u32 {
     if cchBuf == 0 {
         return pszBuf;
+    }
+    if qdw as i64 <= -1024 {
+        crate::faked::faked!(kind: "differs", "shlwapi", "StrFormatKBSizeA: a negative size is 0 KB");
     }
     let bytes = u64::try_from(qdw as i64).unwrap_or(0);
     let kilobytes = bytes / 1024 + u64::from(bytes % 1024 != 0);

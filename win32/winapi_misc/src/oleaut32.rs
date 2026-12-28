@@ -27,6 +27,9 @@ mod tests_date;
 #[cfg(test)]
 #[path = "oleaut32/tests_date_typelib.rs"]
 mod tests_date_typelib;
+#[cfg(test)]
+#[path = "oleaut32/tests_doom_rev1.rs"]
+mod tests_doom_rev1;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_sys_alloc_string_len.rs"]

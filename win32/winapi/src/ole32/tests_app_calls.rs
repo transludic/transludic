@@ -106,7 +106,7 @@ fn ole_translate_accelerator_as_recorded() {
                     ctx.cpu.regs.eax = *a.borrow();
                 }))
             });
-            let info = DATA + 0x100;
+            let info = DATA + 0x80;
             #[rustfmt::skip]
             let calls = [
                 ("F5", 20, 2, 0x100, 0x74, 0),

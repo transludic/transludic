@@ -74,15 +74,26 @@ fn query_interface(ctx: &mut Context, obj: u32, iid: &[u8; 16]) -> Option<u32> {
 
 /// The command of the first of the table's first `count` entries that the key message `msg`
 /// types; None for a table with fewer entries than that.
+///
+/// A virtual key entry matches WM_KEYDOWN, WM_SYSKEYDOWN and WM_SYSCHAR when Shift, Ctrl and Alt
+/// are down in the key state exactly as it says. A character entry without FALT matches
+/// WM_CHAR, whatever Alt does; one with FALT matches WM_SYSCHAR and WM_SYSKEYDOWN whose lParam
+/// has the context code (bit 29) and isn't an extended key (bit 24). The recorded rows
+/// "IsAccelerator ..." of doom_rev2.wine.txt.
 fn accelerator(ctx: &mut Context, table: u32, count: u32, msg: u32) -> Option<u16> {
     // MSG: hwnd (pointer size), message, then wParam at the next pointer boundary.
-    let (message_at, wparam_at) = if ptr_size(ctx) == 8 { (8, 16) } else { (4, 8) };
+    let (message_at, wparam_at, lparam_at) = if ptr_size(ctx) == 8 {
+        (8, 16, 24)
+    } else {
+        (4, 8, 12)
+    };
     let message = dword(ctx, msg.checked_add(message_at)?)?;
     let wparam = dword(ctx, msg.checked_add(wparam_at)?)?;
-    let is_char = matches!(message, WM_CHAR | WM_SYSCHAR);
-    if table == 0 || !(is_char || matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+    if table == 0 || !matches!(message, WM_KEYDOWN | WM_CHAR | WM_SYSKEYDOWN | WM_SYSCHAR) {
         return None;
     }
+    let sys = matches!(message, WM_SYSKEYDOWN | WM_SYSCHAR);
+    let alt_typed = sys && dword(ctx, msg.checked_add(lparam_at)?)? >> 24 & 0x21 == 0x20;
     let entries = crate::user32::accelerator_entries(ctx, table);
     let count = usize::try_from(count).ok()?;
     let entries = entries.get(..count)?;
@@ -93,10 +104,12 @@ fn accelerator(ctx: &mut Context, table: u32, count: u32, msg: u32) -> Option<u1
         }
     }
     entries.iter().find_map(|&(flags, key, command)| {
-        let typed = if is_char {
-            flags & FVIRTKEY == 0 && flags & FALT == mask & FALT
+        let typed = if flags & FVIRTKEY != 0 {
+            message != WM_CHAR && flags & (FSHIFT | FCONTROL | FALT) == mask
+        } else if message == WM_CHAR {
+            flags & FALT == 0
         } else {
-            flags & FVIRTKEY != 0 && flags & (FSHIFT | FCONTROL | FALT) == mask
+            flags & FALT != 0 && alt_typed
         };
         (typed && wparam == u32::from(key)).then_some(command)
     })
@@ -192,8 +205,8 @@ fn duplicate_global(ctx: &mut Context, handle: u32, flags: u32) -> u32 {
     copy
 }
 
-/// A copy of clipboard data: a bitmap or palette is copied as such, anything else as a global
-/// memory block. A metafile picture isn't copied.
+/// A copy of clipboard data: a bitmap, palette or enhanced metafile is copied as such,
+/// anything else as a global memory block. A metafile picture isn't copied.
 ///
 /// Microsoft: "OleDuplicateData function". Wine: the recorded rows "OleDuplicateData ...".
 #[win32_derive::dllexport]
@@ -201,6 +214,7 @@ pub fn OleDuplicateData(ctx: &mut Context, hSrc: u32, cfFormat: u32, uiFlags: u3
     const CF_BITMAP: u32 = 2;
     const CF_METAFILEPICT: u32 = 3;
     const CF_PALETTE: u32 = 9;
+    const CF_ENHMETAFILE: u32 = 14;
     if hSrc == 0 {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -220,6 +234,14 @@ pub fn OleDuplicateData(ctx: &mut Context, hSrc: u32, cfFormat: u32, uiFlags: u3
                 _ => return 0,
             };
             state.objects.add(Object::Palette(entries)).to_raw()
+        }
+        CF_ENHMETAFILE => {
+            let mut state = gdi32::lock();
+            let picture = match state.objects.get(HGDIOBJ::from_raw(hSrc)) {
+                Some(Object::Metafile(picture)) if picture.enhanced => picture.clone(),
+                _ => return 0,
+            };
+            state.objects.add(Object::Metafile(picture)).to_raw()
         }
         CF_METAFILEPICT => {
             crate::faked::faked!(
@@ -291,8 +313,8 @@ pub fn OleLockRunning(ctx: &mut Context, pUnknown: u32, fLock: u32, fLastUnlockC
     hr.unwrap_or(E_OUTOFMEMORY)
 }
 
-/// Tells an object that marshals itself (IMarshal) to drop its remote connections. We marshal
-/// nothing to other processes, so another object has none to drop.
+/// Tells an object that marshals itself (IMarshal) to drop its remote connections, and returns
+/// what it says. We marshal nothing to other processes, so another object has none to drop.
 ///
 /// Microsoft: "CoDisconnectObject function". Wine: the recorded rows "CoDisconnectObject ...".
 #[win32_derive::dllexport]
@@ -307,9 +329,9 @@ pub fn CoDisconnectObject(ctx: &mut Context, pUnk: u32, dwReserved: u32) -> u32 
         return E_INVALIDARG;
     };
     if marshal != 0 {
-        method(ctx, marshal, DISCONNECT_OBJECT, &[dwReserved]);
+        let hr = method(ctx, marshal, DISCONNECT_OBJECT, &[dwReserved]);
         method(ctx, marshal, RELEASE, &[]);
-        return S_OK;
+        return hr.unwrap_or(E_INVALIDARG);
     }
     if let Some(unknown) = query_interface(ctx, pUnk, &IID_IUNKNOWN)
         && unknown != 0

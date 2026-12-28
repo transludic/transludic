@@ -14,10 +14,12 @@ const TYPE_E_CANTLOADLIBRARY: u32 = 0x8002_9c4a;
 
 const VAR_TIMEVALUEONLY: u32 = 1;
 const VAR_DATEVALUEONLY: u32 = 2;
+const LOCALE_USE_NLS: u32 = 0x1000_0000;
 
 /// A DATE as text in the locale's short date and time formats. A date of day 0 (1899-12-30)
 /// shows only its time, a time of midnight only its date; the two flags take one of them away.
-/// Other flags change nothing here.
+/// Day 0 and midnight are those of `dateIn` itself, before it is rounded to seconds.
+/// LOCALE_USE_NLS shows both parts whatever else is asked. Other flags change nothing here.
 ///
 /// Wine: the recorded rows "VarBstrFromDate ...".
 #[win32_derive::dllexport]
@@ -35,10 +37,11 @@ pub fn VarBstrFromDate(
         Ok(date) => date.st,
         Err(hr) => return hr,
     };
-    let zero_day = (st.year, st.month, st.day) == (1899, 12, 30);
-    let midnight = (st.hour, st.minute, st.second) == (0, 0, 0);
-    let date = dwFlags & VAR_TIMEVALUEONLY == 0 && !zero_day;
-    let time = dwFlags & VAR_DATEVALUEONLY == 0 && (!midnight || zero_day);
+    let zero_day = dateIn.trunc() == 0.0;
+    let midnight = dateIn.fract() == 0.0;
+    let both = dwFlags & LOCALE_USE_NLS != 0;
+    let date = both || (dwFlags & VAR_TIMEVALUEONLY == 0 && !zero_day);
+    let time = both || (dwFlags & VAR_DATEVALUEONLY == 0 && (!midnight || zero_day));
     let words = [
         st.year,
         st.month,
