@@ -70,6 +70,8 @@ pub mod interp_api {
     };
     #[cfg(test)]
     pub use crate::interp::{FLAGS_WORD, StepWords, step_words};
+    #[cfg(feature = "x64")]
+    pub use crate::interp::{install_interp64, run64};
 }
 pub use codemap::{CodeMap, CodeTable, IrBodies};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};

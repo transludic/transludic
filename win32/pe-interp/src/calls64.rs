@@ -1,6 +1,6 @@
-//! Calls of our functions from 64-bit programs, for whatever runs the program's code (deusex-web
-//! plans/NATIVE64.md): which function an address is, and what is known of it for 64-bit programs
-//! (winapi's STATES64):
+//! What runs a 64-bit program's code (`install_engine`), and its calls of our functions, which
+//! are the same for each engine (deusex-web plans/NATIVE64.md): which function an address is, and
+//! what is known of it for 64-bit programs (winapi's STATES64):
 //! - known to be wrong, or never looked at: a THESEUS_UNCHECKED64 line at its first call;
 //! - right by reading only: one THESEUS_READ64 line at the end of the run, naming all it called;
 //! - right by a test: nothing.
@@ -24,6 +24,21 @@ struct Call {
     /// Bit 7: called. Bits 0-3: the arguments a line was printed for.
     said: AtomicU8,
 }
+
+/// Functions that need to stop a thread in the program's code, to walk its frames or read its
+/// registers, or to protect pages (`refuse` lets the harmless calls of VirtualAlloc and VirtualProtect pass).
+const REFUSED: &[&str] = &[
+    "kernel32::GetThreadContext",
+    "kernel32::RtlAddFunctionTable",
+    "kernel32::RtlCaptureContext",
+    "kernel32::RtlLookupFunctionEntry",
+    "kernel32::RtlUnwind",
+    "kernel32::RtlVirtualUnwind",
+    "kernel32::SuspendThread",
+    "kernel32::TerminateThread",
+    "kernel32::VirtualAllocEx",
+    "ntdll::NtAllocateVirtualMemory",
+];
 
 const CALLED: u8 = 0x80;
 
@@ -101,6 +116,32 @@ pub fn last() -> u32 {
     LAST.get()
 }
 
+/// Install the engine for the program's code, before winapi::program::run: the processor itself
+/// where that is possible (direct.rs), unless THESEUS_ENGINE64=interp asks for the interpreter
+/// (runtime interp64.rs), which is the only one elsewhere. `ours`: the addresses that are our
+/// functions'.
+pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
+    const DEFAULT: &str = match cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        true => "direct",
+        false => "interp",
+    };
+    let asked = envvar::var("THESEUS_ENGINE64").ok();
+    match asked.as_deref().unwrap_or(DEFAULT) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "direct" => {
+            crate::direct::install(ours);
+            return Ok(());
+        }
+        "interp" => {}
+        other => return Err(format!("THESEUS_ENGINE64={other}: there is no such engine")),
+    }
+    let _ = ours;
+    match runtime::interp_api::install_interp64(builtin) {
+        true => Ok(()),
+        false => Err("another engine for 64-bit code is installed".into()),
+    }
+}
+
 /// Whether the upper half of an argument is what the convention's callers produce for a 32-bit
 /// value: 0, or its sign. (Anything is allowed there; a value that is neither may be a 64-bit
 /// one that our function cuts.)
@@ -114,6 +155,7 @@ fn plain_upper_half(v: u64) -> bool {
 /// as ExitThread as a thread's start, doesn't come through here and isn't reported.)
 pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
     LAST.set(at);
+    refuse(ctx, at);
     if let Some(i) = crate::builtin_index(at)
         && let Some(call) = calls().get(i)
     {
@@ -123,6 +165,35 @@ pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
         note(ctx, call);
     }
     ctx.dispatch(at)
+}
+
+/// Stop at a call that can't give the right answer here.
+fn refuse(ctx: &Context, at: u32) {
+    static INDEXES: OnceLock<(Vec<u32>, [Option<u32>; 2])> = OnceLock::new();
+    let (refused, [alloc, protect]) = INDEXES.get_or_init(|| {
+        let at = |name: &str| {
+            let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| *n == name)?;
+            Some(crate::builtin_at(i))
+        };
+        (
+            REFUSED.iter().filter_map(|n| at(n)).collect(),
+            ["kernel32::VirtualAlloc", "kernel32::VirtualProtect"].map(at),
+        )
+    });
+    if refused.contains(&at) {
+        panic!("{} isn't possible in a 64-bit program yet", name_at(at));
+    }
+    // PAGE_NOACCESS and PAGE_GUARD: protections are only recorded, the program wouldn't fault.
+    // (A reserved page isn't there at all; MEM_COMMIT is 0x1000.)
+    let r = &ctx.cpu64.regs;
+    let page = match Some(at) {
+        a if a == *protect => r.r8 as u32,
+        a if a == *alloc && r.r8 & 0x1000 != 0 => r.r9 as u32,
+        _ => return,
+    };
+    if page & 0xff == 1 || page & 0x100 != 0 {
+        panic!("page protection {page:#x}: the pages stay readable and writable");
+    }
 }
 
 fn note(ctx: &Context, call: &Call) {
@@ -191,6 +262,15 @@ mod tests {
         assert!(!plain_upper_half(0xffff_ffff_7fff_ffff));
         assert!(!plain_upper_half(0x1_0000_0000));
         assert!(!plain_upper_half(0x0000_7fff_1234_5678));
+    }
+
+    /// A name that no builtin has would refuse nothing.
+    #[test]
+    fn refused_names_are_builtins() {
+        for name in REFUSED {
+            let found = winapi::BUILTIN_TABLE.iter().any(|(n, _)| n == name);
+            assert!(found, "{name}");
+        }
     }
 
     /// Every name on the list is a builtin, and the list is sorted (it is searched).
