@@ -185,22 +185,45 @@ fn jpeg(bytes: &[u8]) -> Result<Bitmap, u32> {
         };
         bitmap.set_own_row(y, &out);
     }
-    // JFIF density: 1 is dots an inch, 2 dots a centimetre.
-    let scale = match info.pixel_density {
-        1 => Some(1.0),
-        2 => Some(2.54),
-        _ => None,
-    };
-    if let Some(scale) = scale
-        && info.x_density != 0
-        && info.y_density != 0
-    {
-        bitmap.dpi = (
-            f32::from(info.x_density) * scale,
-            f32::from(info.y_density) * scale,
-        );
+    if let Some(dpi) = jfif_dpi(bytes) {
+        bitmap.dpi = dpi;
     }
     Ok(bitmap)
+}
+
+/// The density in the JFIF header, which follows the picture's first marker (the decoder doesn't
+/// give it): "JFIF" and a 0, two version bytes, the unit (1 an inch, 2 a centimetre), then the
+/// horizontal and vertical density, high byte first.
+fn jfif_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
+    let header = bytes.get(2..18)?.first_chunk::<16>()?;
+    let [
+        0xff,
+        0xe0,
+        _,
+        _,
+        b'J',
+        b'F',
+        b'I',
+        b'F',
+        0,
+        _,
+        _,
+        unit,
+        x1,
+        x0,
+        y1,
+        y0,
+    ] = *header
+    else {
+        return None;
+    };
+    let scale = match unit {
+        1 => 1.0,
+        2 => 2.54,
+        _ => return None,
+    };
+    let (x, y) = (u16::from_be_bytes([x1, x0]), u16::from_be_bytes([y1, y0]));
+    (x != 0 && y != 0).then(|| (f32::from(x) * scale, f32::from(y) * scale))
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u32, u32> {
