@@ -315,6 +315,15 @@ impl Context {
             self.stack_top64 = target;
         }
         let _top64_guard = StackTop64Guard(&raw mut self.stack_top64, prev_top64);
+        struct CallbackRspGuard(*mut Option<(u64, u64)>, Option<(u64, u64)>);
+        impl Drop for CallbackRspGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let bounds = Some((target, self.stack_hi64(target)));
+        let prev_rsp = std::mem::replace(&mut self.callback_rsp, bounds);
+        let _rsp_guard = CallbackRspGuard(&raw mut self.callback_rsp, prev_rsp);
         struct AttentionRspReset(*mut Option<(u64, u64)>, bool);
         impl Drop for AttentionRspReset {
             fn drop(&mut self) {
@@ -404,6 +413,16 @@ impl Context {
         } else {
             target_rsp
         }
+    }
+
+    /// Whether 64-bit code has left the callback it was called for without returning from it (a
+    /// longjmp): its stack pointer is above that callback's frame, on the same stack.
+    #[cfg(feature = "x64")]
+    #[inline]
+    pub fn left_callback64(&self) -> bool {
+        let rsp = self.cpu64.regs.rsp;
+        self.callback_rsp
+            .is_some_and(|(target, stack_hi)| rsp > target && rsp <= stack_hi)
     }
 
     /// True when a control transfer (`pc` with current `esp`/`rsp`) inside an in-place attention
@@ -627,6 +646,11 @@ impl Context {
             self.unwinding = true;
             return Cont(Context::return_from_x86, ret);
         }
+        // Without a catcher (wasm) the program goes on inside this callback's call_x64.
+        #[cfg(all(feature = "x64", not(target_family = "wasm")))]
+        if self.callback_unwind_depth > 0 && !self.in_attention && self.left_callback64() {
+            self.leave_callback64(ret);
+        }
         // A nested CRT call can temporarily change RC for another callee.
         // Observe it only after the outer guest dispatch has returned.
         if depth == 0 && !self.unwinding {
@@ -636,6 +660,24 @@ impl Context {
             interrupt::request();
         }
         self.indirect32(ret)
+    }
+
+    /// 64-bit code left its callback by a longjmp and goes on at `to`: the functions of ours
+    /// between that callback and the one the program called there return too, as cpu_loop_inner
+    /// does it for 32-bit code.
+    #[cfg(all(feature = "x64", not(target_family = "wasm")))]
+    #[cold]
+    #[inline(never)]
+    fn leave_callback64(&mut self, to: u32) -> ! {
+        let (target, stack_hi) = self.callback_rsp.unwrap_or_default();
+        std::panic::resume_unwind(Box::new(CallbackJump {
+            target: to,
+            target_esp: target as u32,
+            check_sp: self.cpu64.regs.rsp as u32,
+            stack_hi: stack_hi as u32,
+            depth: self.callback_unwind_depth,
+            caught: false,
+        }))
     }
 
     /// The ContFn for real-mode IR functions (`Module::DOS` under `TC_IR`): serve any pending
