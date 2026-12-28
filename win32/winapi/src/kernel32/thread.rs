@@ -14,13 +14,14 @@ pub(crate) fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]
         ctx.call_x64(f, args);
         return ctx.cpu64.regs.rax as u32;
     }
-    // (No caller has more than 4.)
-    let mut low = [0u32; 4];
-    for (d, &a) in low.iter_mut().zip(args) {
-        *d = a as u32;
+    // The calls the program makes often have few arguments: no allocation for them.
+    let mut few = [0u32; 8];
+    if let Some(low) = few.get_mut(..args.len()) {
+        low.iter_mut().zip(args).for_each(|(d, &a)| *d = a as u32);
+        return ctx.call_guest(f, low);
     }
-    let n = args.len().min(low.len());
-    ctx.call_guest(f, low.get(..n).unwrap_or_default())
+    let all: Vec<u32> = args.iter().map(|&a| a as u32).collect();
+    ctx.call_guest(f, &all)
 }
 
 #[repr(C)]

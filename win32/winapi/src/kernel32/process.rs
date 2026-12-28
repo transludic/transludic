@@ -540,7 +540,9 @@ pub(crate) fn duplicate_same_access(h: u32) -> Option<u32> {
     if (0xF11E_0001..=0xF11E_0003).contains(&h) {
         return Some(h);
     }
-    super::event::duplicate(crate::HANDLE::from_raw(h), 0, true).map(|d| d.to_raw())
+    super::event::duplicate(crate::HANDLE::from_raw(h), 0, true)
+        .ok()
+        .map(|d| d.to_raw())
 }
 
 /// DuplicateHandle: a new handle value for the same object, which lives until each of its
@@ -618,15 +620,21 @@ pub fn DuplicateHandle(
             // The current thread's own object (Windows and Wine give a real handle).
             let key = crate::HANDLE::from_raw(ctx.thread_handle);
             match super::event::duplicate_thread(key) {
-                Some(dup) => Some(dup),
-                None => Some(key), // (a context without a thread object)
+                Some(dup) => Ok(dup),
+                None => Ok(key), // (a context without a thread object)
             }
         } else {
             super::event::duplicate(crate::HANDLE::from_raw(src), dwDesiredAccess, same)
         };
-        let Some(dup) = dup else {
-            kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
-            return false;
+        let dup = match dup {
+            Ok(dup) => dup,
+            Err(error) => {
+                if closes {
+                    super::CloseHandle(ctx, crate::HANDLE::from_raw(src));
+                }
+                kernel32::set_last_error(error);
+                return false;
+            }
         };
         (dup.to_raw(), true)
     };

@@ -2404,7 +2404,7 @@ fn map_view_internal(
     }
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
+    let Some(Object::File(file)) = k.objects.object_mut(file_h) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return (0, 0);
@@ -2536,7 +2536,9 @@ fn map_view_internal(
     }
     drop(read);
     let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
+    // (The holders go by the mapping's own number, not by a duplicate's or an opened handle.)
+    let mapping = k.objects.resolve(hFileMappingObject).to_raw();
+    super::k32file3::view_mapped(mapping, addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
     let view_len = if layout_image { mapped_len } else { alloc_len };
