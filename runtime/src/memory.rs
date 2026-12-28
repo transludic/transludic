@@ -281,17 +281,19 @@ impl Memory<'_> {
         return self.base;
     }
 
-    /// Host pointer for guest address `addr` (already folded). In zero-base mode, converts
-    /// `addr as usize` via integer-to-pointer cast instead of `null.add(addr)` (which would be
-    /// `gep inbounds` off `ptr null` — UB in Rust/LLVM).
+    /// Host pointer for guest address `addr` (already folded). On Linux x86-64 the base may be null
+    /// (zero-base mode), and `null.add(addr)` is undefined: there the address is an integer sum. Not
+    /// a test for null: LLVM keeps it, and every access of every program would pay for it.
     #[inline(always)]
     fn guest_ptr(&self, addr: u32) -> *mut u8 {
         let base = self.base();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        if base.is_null() {
-            return (addr as usize) as *mut u8;
+        return (base as usize + addr as usize) as *mut u8;
+        // Safety: inside the allocation (`read`).
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        unsafe {
+            base.add(addr as usize)
         }
-        unsafe { base.add(addr as usize) }
     }
 }
 
