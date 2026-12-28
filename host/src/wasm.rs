@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -304,10 +304,25 @@ impl Host {
     /// player does something, and every other thread's file reads, saves and audio calls take
     /// `chan`. The channel holds no state (each call has its own answer word); WAITING only
     /// keeps one waiter at a time, as the page's queue answers one (web/host.ts MessageQueue).
-    pub fn wait(&self) -> host::Message {
+    pub fn wait(&self) -> Option<host::Message> {
         static WAITING: Mutex<()> = Mutex::new(());
         let _one = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        WebHostSendChannel::new().wait_message()
+        Some(WebHostSendChannel::new().wait_message())
+    }
+
+    /// Nothing here: the page answers `wait` when it has input (web/host.ts MessageQueue), and
+    /// no worker can end that wait, so a message posted meanwhile is seen at the next input
+    /// (ticket 3628). Said once.
+    pub fn wake(&self) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if SAID.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        log::warn!("host: wake() doesn't end the page's wait for input (ticket 3628)");
+        crate::report(
+            "faked",
+            "{\"kind\":\"faked\",\"area\":\"host\",\"what\":\"wake(): a message posted by another thread doesn't end the page's wait for input (ticket 3628)\",\"n\":1}",
+        );
     }
 
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {

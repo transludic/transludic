@@ -3,7 +3,7 @@
 use std::{
     ffi::CString,
     mem::MaybeUninit,
-    sync::{Mutex, PoisonError},
+    sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -24,6 +24,14 @@ fn check(res: bool) {
 fn check_ptr<T>(t: *mut T) -> *mut T {
     check(!t.is_null());
     t
+}
+
+/// The type of the user event `Host::wake` pushes (0: SDL has none left to give).
+static WAKE_EVENT: LazyLock<u32> = LazyLock::new(|| unsafe { sdl::events::SDL_RegisterEvents(1) });
+
+fn is_wake(event: &sdl::events::SDL_Event) -> bool {
+    // (Every event begins with its type.)
+    unsafe { event.r#type == *WAKE_EVENT }
 }
 
 pub struct MainThread {
@@ -342,18 +350,25 @@ impl MainThread {
 
     pub fn poll(&self) -> Option<host::Message> {
         show_new_ramp(RAMP_WAIT);
-        let event = unsafe {
-            let mut event = MaybeUninit::uninit();
-            if !sdl::events::SDL_PollEvent(event.as_mut_ptr()) {
-                return None;
+        let event = loop {
+            let event = unsafe {
+                let mut event = MaybeUninit::uninit();
+                if !sdl::events::SDL_PollEvent(event.as_mut_ptr()) {
+                    return None;
+                };
+                event.assume_init()
             };
-            event.assume_init()
+            // A wake (Host::wake) is no input: on to what is queued behind it.
+            if !is_wake(&event) {
+                break event;
+            }
         };
         let msg = self.msg_from_event(&event)?;
         Some(msg)
     }
 
-    pub fn wait(&self) -> host::Message {
+    /// The next input, or None for a wake (Host::wake).
+    pub fn wait(&self) -> Option<host::Message> {
         loop {
             // (With a ramp still to be shown, no longer than until its time.)
             let ramp = show_new_ramp(RAMP_WAIT);
@@ -369,8 +384,11 @@ impl MainThread {
                 };
                 event.assume_init()
             };
+            if is_wake(&event) {
+                return None;
+            }
             if let Some(msg) = self.msg_from_event(&event) {
-                return msg;
+                return Some(msg);
             }
         }
     }
@@ -710,7 +728,8 @@ impl Host {
         }
         self.main_thread.get().poll()
     }
-    pub fn wait(&self) -> host::Message {
+    /// Blocks until there is host input (Some) or `wake` ends the wait (None).
+    pub fn wait(&self) -> Option<host::Message> {
         if self.elsewhere() {
             // On another thread (headless or not): SDL's queue isn't this thread's to read, and
             // no host input ever comes here (see `poll`, `elsewhere`). A message that does nothing (no view scroll)
@@ -719,9 +738,29 @@ impl Host {
             // (A real sleep, also under the virtual clock: advancing it here would let a
             // thread in GetMessage push every thread's clock forward without bound.)
             std::thread::sleep(std::time::Duration::from_millis(10));
-            return host::Message::ViewScroll(0, 0);
+            return Some(host::Message::ViewScroll(0, 0));
         }
         self.main_thread.get().wait()
+    }
+
+    /// Ends the `wait` SDL's thread is in, or else its next one: that wait returns None, and
+    /// `poll` skips the event. Any thread may call it (SDL_PushEvent is thread-safe), once SDL's
+    /// thread has made the host.
+    pub fn wake(&self) {
+        let typ = *WAKE_EVENT;
+        if typ == 0 {
+            log::warn!("wake: SDL has no user event left; the wait goes on");
+            return;
+        }
+        // SAFETY: all zeroes is a valid SDL_Event, and SDL copies what is pushed.
+        unsafe {
+            let mut event: sdl::events::SDL_Event = std::mem::zeroed();
+            event.r#type = typ;
+            if !sdl::events::SDL_PushEvent(&mut event) {
+                let err = std::ffi::CStr::from_ptr(sdl::error::SDL_GetError());
+                log::warn!("wake: SDL_PushEvent: {}", err.to_string_lossy());
+            }
+        }
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
         if self.headless_elsewhere() {
@@ -942,3 +981,7 @@ mod tests_gamma;
 #[cfg(test)]
 #[path = "sdl_tests_gamma_wait.rs"]
 mod tests_gamma_wait;
+
+#[cfg(test)]
+#[path = "sdl_tests_wake.rs"]
+mod tests_wake;
