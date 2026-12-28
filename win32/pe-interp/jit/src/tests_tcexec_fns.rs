@@ -709,6 +709,17 @@ pub(crate) fn load_modules_folded(
     entries: &[u32],
     folded: bool,
 ) -> Option<Loaded> {
+    load_modules_with_args(modules, name, entries, folded, &[], &[])
+}
+
+pub(crate) fn load_modules_with_args(
+    modules: &[&str],
+    name: &str,
+    entries: &[u32],
+    folded: bool,
+    opt_extra: &[&str],
+    llc_extra: &[&str],
+) -> Option<Loaded> {
     crate::tests_tcexec_callargs::check(name, modules);
     crate::tests_tcgeneric::check_loaded(name, modules);
     crate::tests_tcwasm::loaded(name, modules, entries);
@@ -819,16 +830,35 @@ pub(crate) fn load_modules_folded(
     if !shim.is_empty() {
         all_modules.push(&shim);
     }
+    let v3_env = cfg!(target_arch = "x86_64")
+        && opt_extra.is_empty()
+        && llc_extra.is_empty()
+        && std::env::var_os("THESEUS_TEST_V3").is_some();
+    let v3_triple = if cfg!(target_os = "macos") {
+        "-mtriple=x86_64-apple-darwin"
+    } else if cfg!(target_os = "windows") {
+        "-mtriple=x86_64-pc-windows-msvc"
+    } else {
+        "-mtriple=x86_64-unknown-linux-gnu"
+    };
+    let v3_opt = [v3_triple, "-mcpu=x86-64-v3"];
+    let v3_llc = [v3_triple, "-mcpu=x86-64-v3", "-fp-contract=off"];
+    let (opt_extra, llc_extra): (&[&str], &[&str]) = if v3_env {
+        (&v3_opt, &v3_llc)
+    } else {
+        (opt_extra, llc_extra)
+    };
     let mut objs = Vec::new();
     for (k, text) in all_modules.iter().enumerate() {
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
         let obj = dir.join(format!("m{k}.o"));
-        crate::tests_tcexec_opt::optimize(opt.as_ref(), text, &src, &bc, &[]);
+        crate::tests_tcexec_opt::optimize(opt.as_ref(), text, &src, &bc, opt_extra);
         let r = run_cmd(
             std::process::Command::new(&llc)
                 .args(crate::tests_tcexec_opt::llc_args(text))
+                .args(llc_extra)
                 .args(["-filetype=obj", "-relocation-model=pic"])
                 .arg("-o")
                 .arg(&obj)

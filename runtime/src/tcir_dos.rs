@@ -23,8 +23,9 @@ pub const STI: u32 = 8;
 pub const IF_BIT: u32 = 9;
 /// popf and popfd at address b: the interrupt flag is a's bit 9.
 pub const SET_IF: u32 = 10;
-/// lar and lsl for selector a (dos::descriptor): the rights, 0 where there is no descriptor
-/// (no descriptor's rights are 0), and the limit, 0 there.
+/// lar and lsl for selector a (dos::accessible_descriptor): for LAR, b != 0 applies LSL's
+/// stricter system-descriptor type list; returns the rights (never 0 when valid) or 0 when
+/// invalid/inaccessible; for LSL, returns the limit or 0 when invalid/inaccessible.
 pub const LAR: u32 = 11;
 pub const LSL: u32 = 12;
 /// From here up, by `STOPS`' index: the system instruction at address a, in function b, which
@@ -114,8 +115,8 @@ mod entry {
             STI => dos::set_if(true),
             IF_BIT => return dos::if_bit(),
             SET_IF => dos::set_if_at(a & 0x200 != 0, b),
-            LAR => return dos::descriptor(a as u16).map_or(0, |d| d.rights),
-            LSL => return dos::descriptor(a as u16).map_or(0, |d| d.limit),
+            LAR => return dos::accessible_descriptor(a as u16, b != 0).map_or(0, |d| d.rights),
+            LSL => return dos::accessible_descriptor(a as u16, true).map_or(0, |d| d.limit),
             _ if id >= STOP => stop(id - STOP, a, b),
             _ => unreachable!("tcir_dos: unknown operation {id}"),
         }

@@ -151,12 +151,6 @@ flat/dpmi.rs::RmRegs::write::arith::at+34 1  # baseline
 flat/dpmi.rs::RmRegs::write::arith::at+36 1  # baseline
 flat/dpmi.rs::RmRegs::write::arith::at+4 1  # baseline
 flat/dpmi.rs::RmRegs::write::arith::at+8 1  # baseline
-flat/dpmi.rs::Selectors::alloc::arith::i+1-n 1  # baseline
-flat/dpmi.rs::Selectors::alloc::arith::run+=1 1  # baseline
-flat/dpmi.rs::Selectors::alloc::index::self.used[i] 1  # baseline
-flat/dpmi.rs::Selectors::alloc::slice::self.used[first..=i] 1  # first = i + 1 - n with run == n <= i: in range
-flat/dpmi.rs::Selectors::free::index::self.used[i] 2  # baseline
-flat/dpmi.rs::Selectors::new::index::used[(sel>>3)asusize] 1  # baseline
 flat/dpmi.rs::callback_address::arith::0xff00+iasu16*4 1  # baseline
 flat/dpmi.rs::clear::arith::(addr+size) 1  # baseline
 flat/dpmi.rs::clear::slice::ctx.memory.bytes[addrasusize..(addr+size)asusize] 1  # addr/lin and size come from the heap arena, which hands out ranges inside memory
@@ -174,11 +168,7 @@ flat/dpmi.rs::int31::arith::at+0x18 1  # baseline
 flat/dpmi.rs::int31::arith::at+0x1c 1  # baseline
 flat/dpmi.rs::int31::arith::at+0x20 1  # baseline
 flat/dpmi.rs::int31::arith::at+0xc 1  # baseline
-flat/dpmi.rs::int31::arith::at+2 1  # baseline
-flat/dpmi.rs::int31::arith::at+4 2  # baseline
-flat/dpmi.rs::int31::arith::at+5 1  # baseline
-flat/dpmi.rs::int31::arith::at+6 1  # baseline
-flat/dpmi.rs::int31::arith::at+7 1  # baseline
+flat/dpmi.rs::int31::arith::at+4 1  # baseline
 flat/dpmi.rs::int31::arith::at+8 1  # baseline
 flat/dpmi.rs::int31::arith::at+i*4 1  # baseline
 flat/dpmi.rs::int31::arith::ctx.cpu.regs.get_bx()asu32*16 1  # baseline
