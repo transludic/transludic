@@ -19,6 +19,7 @@ pub enum State64 {
 /// function with a pointer-sized argument, result or field that three 64-bit programs import).
 /// The `Right` ones: deusex-web's x64/tests (crt64, paths64) and x64/tests/run64 (k32, callbacks,
 /// structs, formats, exec, crypt), against Wine.
+/// `Right` doesn't cover sizes above 4 GB yet: the allocators and MapViewOfFile cut them (3571).
 /// The two exception-handler functions are right as far as they register and return handlers;
 /// a 64-bit exception stops the run before any handler is called.
 pub const STATES64: &[(&str, State64)] = &[
@@ -63,6 +64,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::CancelIoEx", State64::Read),
     ("kernel32::CloseHandle", State64::Right),
     ("kernel32::CreateActCtxW", State64::Read),
+    ("kernel32::CreateDirectoryA", State64::Right),
     ("kernel32::CreateDirectoryW", State64::Read),
     ("kernel32::CreateEventA", State64::Right),
     ("kernel32::CreateEventW", State64::Read),
@@ -95,10 +97,13 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::FormatMessageA", State64::Read),
     ("kernel32::FormatMessageW", State64::Read),
     ("kernel32::GetCommandLineA", State64::Right),
+    ("kernel32::GetCurrentDirectoryA", State64::Right),
     ("kernel32::GetCurrentProcess", State64::Right),
     ("kernel32::GetCurrentThread", State64::Right),
     ("kernel32::GetCurrentThreadId", State64::Right),
+    ("kernel32::GetEnvironmentStrings", State64::Right),
     ("kernel32::GetEnvironmentStringsW", State64::Read),
+    ("kernel32::GetEnvironmentVariableA", State64::Right),
     ("kernel32::GetExitCodeProcess", State64::Right),
     ("kernel32::GetExitCodeThread", State64::Right),
     ("kernel32::GetFileSize", State64::Right),
@@ -165,9 +170,11 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::ReleaseSRWLockExclusive", State64::Read),
     ("kernel32::ReleaseSRWLockShared", State64::Read),
     ("kernel32::ReleaseSemaphore", State64::Right),
+    ("kernel32::RemoveDirectoryA", State64::Right),
     ("kernel32::RemoveVectoredExceptionHandler", State64::Right),
     ("kernel32::RtlUnwind", State64::Wrong),
     ("kernel32::SearchPathA", State64::Right),
+    ("kernel32::SetEnvironmentVariableA", State64::Right),
     ("kernel32::SetEvent", State64::Right),
     ("kernel32::SetLastError", State64::Right),
     ("kernel32::SetProcessAffinityMask", State64::Read),
