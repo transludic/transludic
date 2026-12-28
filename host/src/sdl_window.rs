@@ -185,6 +185,25 @@ pub enum NoNative {
     Driver,
 }
 
+/// A top-level window's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowState {
+    Normal,
+    Minimized,
+    Maximized,
+}
+
+/// Whose doing a state is that SDL told of (`VulkanWindow::heard`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateChange {
+    /// The user's or the window manager's.
+    Users,
+    /// What the program asked for with `Window::set_state`.
+    Programs,
+    /// The window has another state by now, and that is told next.
+    Past,
+}
+
 /// RGBA rows: a frame drawn before there was a renderer to show it, or what a surface holds.
 #[derive(Clone)]
 struct Frame {
@@ -223,6 +242,15 @@ struct View {
     size: Option<Asked>,
     /// Whether the user can change that.
     resizable: bool,
+    /// It has a caption: without one the host's has no frame, and covers the display if it has
+    /// that size.
+    caption: bool,
+    /// The native window covers the display (SDL's "fullscreen", without a display mode).
+    covers: bool,
+    /// `dress` has to wait until the window is no longer minimized.
+    undressed: bool,
+    /// The state the program gave it last, until the user gives it another.
+    state: Option<WindowState>,
     /// Something was drawn in 2D while Vulkan draws in the window (`Window::take_hidden`).
     hidden: bool,
 }
@@ -270,6 +298,110 @@ impl Shared {
                 drop(Arc::from_raw(this.cast_const().cast::<Shared>()));
                 log::error!("SDL's thread can't be asked to change the window's picture");
             }
+        }
+    }
+}
+
+/// SDL's calls without the lock: on macOS SDL sees to its events while it waits for the window
+/// system, and those may want the window (`make_renderer`).
+impl Shared {
+    /// Gives the native window the frame and, if `sized` (or its frame asks for it), the size the
+    /// program asked for last: no frame, and the display's size, for one that covers the display.
+    fn dress(&self, sized: bool) {
+        let mut v = lock(&self.view);
+        let window = v.window;
+        // SDL waits for ever for the window to be seen if it takes the frame off a minimized one
+        // (SDL_x11window.c X11_SetWindowBordered).
+        v.undressed = v.state_now() == Some(WindowState::Minimized)
+            || v.state == Some(WindowState::Minimized);
+        let size = v.size.map(|asked| asked.sdl);
+        let (caption, covered) = (v.caption, v.covers);
+        if !v.undressed {
+            v.covers = !caption
+                && match v.size {
+                    Some(asked) => display().is_some_and(|d| asked.client == (d.width, d.height)),
+                    // (The window manager gave it the size it has.)
+                    None => covered,
+                };
+        }
+        let (covers, undressed) = (v.covers, v.undressed);
+        drop(v);
+        unsafe {
+            if covers && !covered {
+                // The program's screen is the first display.
+                let first = sdl::video::SDL_GetPrimaryDisplay();
+                if sdl::video::SDL_GetDisplayForWindow(window) != first {
+                    let there = sdl::video::SDL_WINDOWPOS_CENTERED_DISPLAY(first);
+                    sdl::video::SDL_SetWindowPosition(window, there, there);
+                }
+            }
+            if covers != covered && !sdl::video::SDL_SetWindowFullscreen(window, covers) {
+                let error = std::ffi::CStr::from_ptr(sdl::error::SDL_GetError());
+                log::error!(
+                    "the window {} the display: {}",
+                    if covers {
+                        "can't cover"
+                    } else {
+                        "still covers"
+                    },
+                    error.to_string_lossy()
+                );
+            }
+            if covers {
+                return;
+            }
+            if !undressed {
+                sdl::video::SDL_SetWindowBordered(window, caption);
+            }
+            if let Some((w, h)) = size.filter(|_| sized || covered) {
+                check(sdl::video::SDL_SetWindowSize(window, w, h));
+            }
+        }
+    }
+
+    /// Gives the native window the state asked for last.
+    fn state_window(&self) {
+        use sdl::video as v;
+        // SDL doesn't know the state yet that it was asked for just before.
+        let window = lock(&self.view).window;
+        unsafe { v::SDL_SyncWindow(window) };
+        let (state, caption, now) = {
+            let v = lock(&self.view);
+            let Some(state) = v.state else {
+                return;
+            };
+            (state, v.caption, v.state_now())
+        };
+        let restored = || unsafe {
+            now != Some(WindowState::Minimized)
+                || v::SDL_RestoreWindow(window) && {
+                    v::SDL_SyncWindow(window);
+                    true
+                }
+        };
+        // (SDL brings one that was maximized before it was minimized back as that.)
+        let normal = || lock(&self.view).state_now() == Some(WindowState::Normal);
+        let done = unsafe {
+            match state {
+                WindowState::Minimized => v::SDL_MinimizeWindow(window),
+                WindowState::Maximized if caption => restored() && v::SDL_MaximizeWindow(window),
+                // Without a caption its size alone makes it cover the display (`dress`).
+                WindowState::Maximized => restored(),
+                WindowState::Normal => restored() && (normal() || v::SDL_RestoreWindow(window)),
+            }
+        };
+        if done && (caption || state != WindowState::Maximized) {
+            return;
+        }
+        let mut v = lock(&self.view);
+        v.state = None;
+        // (A window the user can't size has no maximized state in SDL, only the size.)
+        if !done && has_states() && (state != WindowState::Maximized || v.resizable) {
+            let error = unsafe { std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()) };
+            log::error!(
+                "the host's window can't be {state:?}: {}",
+                error.to_string_lossy()
+            );
         }
     }
 }
@@ -348,13 +480,27 @@ fn on_x11() -> bool {
     !driver.is_null() && unsafe { std::ffi::CStr::from_ptr(driver) } == c"x11"
 }
 
-/// Gives the native window the size the program asked for last.
+/// Gives the native window the size and frame the program asked for last.
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn size_window(shared: *mut std::ffi::c_void) {
     let shared = unsafe { Arc::from_raw(shared.cast_const().cast::<Shared>()) };
-    let v = lock(&shared.view);
-    v.size_window();
-    v.fit();
+    shared.dress(true);
+    lock(&shared.view).fit();
+}
+
+/// Gives the native window the state the program asked for last.
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn state_window(shared: *mut std::ffi::c_void) {
+    let shared = unsafe { Arc::from_raw(shared.cast_const().cast::<Shared>()) };
+    shared.state_window();
+}
+
+/// SDL's video driver has windows with states. (Its drivers without a display keep none, and their
+/// flags say nothing.)
+fn has_states() -> bool {
+    let driver = unsafe { sdl::video::SDL_GetCurrentVideoDriver() };
+    !driver.is_null()
+        && ![c"dummy", c"offscreen"].contains(&unsafe { std::ffi::CStr::from_ptr(driver) })
 }
 
 impl View {
@@ -470,13 +616,24 @@ impl View {
         Some((client(now.0), client(now.1)))
     }
 
-    /// The size asked for last, if there is one.
-    fn size_window(&self) {
-        let Some(asked) = self.size else {
-            return;
-        };
-        let (w, h) = asked.sdl;
-        unsafe { check(sdl::video::SDL_SetWindowSize(self.window, w, h)) };
+    fn flag(&self, flag: sdl::video::SDL_WindowFlags) -> bool {
+        unsafe { sdl::video::SDL_GetWindowFlags(self.window) & flag != 0 }
+    }
+
+    /// The state the window has, as far as SDL has heard. None: not known.
+    fn state_now(&self) -> Option<WindowState> {
+        use sdl::video::SDL_WindowFlags as F;
+        if self.window.is_null() || !has_states() {
+            return None;
+        }
+        Some(if self.flag(F::MINIMIZED) {
+            WindowState::Minimized
+        } else if self.flag(F::MAXIMIZED) && !self.covers {
+            // (Some window managers call one that covers the display maximized, too.)
+            WindowState::Maximized
+        } else {
+            WindowState::Normal
+        })
     }
 
     /// (null: an error.)
@@ -621,6 +778,10 @@ impl Window {
                 failed: false,
                 size: None,
                 resizable: false,
+                caption: true,
+                covers: false,
+                undressed: false,
+                state: None,
                 hidden: false,
             }),
             ready: Condvar::new(),
@@ -675,11 +836,10 @@ impl Window {
             self.0.post(size_window);
             return;
         }
-        if !there {
-            v.size_window();
-        }
+        drop(v);
+        self.0.dress(!there);
         #[cfg(target_os = "macos")]
-        v.fit();
+        lock(&self.0.view).fit();
     }
 
     /// `VulkanWindow::client_size`.
@@ -687,13 +847,24 @@ impl Window {
         self.vulkan().client_size()
     }
 
-    /// Whether the user can change the window's size; no window's can be until this says so.
-    pub fn set_resizable(&mut self, on: bool) {
+    /// The program's window has a caption, and a frame the user can size it by. No window can be
+    /// sized until this says so. For a program that uses Vulkan.
+    pub fn set_frame(&mut self, caption: bool, resizable: bool) {
         let mut v = lock(&self.0.view);
-        if !v.window.is_null() {
-            unsafe { check(sdl::video::SDL_SetWindowResizable(v.window, on)) };
-            v.resizable = on;
+        v.caption = caption;
+        v.resizable = resizable;
+        let window = v.window;
+        drop(v);
+        if window.is_null() {
+            return;
         }
+        unsafe { check(sdl::video::SDL_SetWindowResizable(window, resizable)) };
+        #[cfg(target_os = "macos")]
+        if !on_main_thread() {
+            self.0.post(size_window);
+            return;
+        }
+        self.0.dress(false);
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
@@ -746,10 +917,12 @@ impl Window {
         }
     }
 
-    /// What `set_resizable` said. (For tests: SDL's dummy display doesn't keep it.)
+    /// What `set_frame` said, whether it covers the display, and `set_state`'s last. (For tests:
+    /// SDL's dummy display keeps none of them.)
     #[doc(hidden)]
-    pub fn resizable(&self) -> bool {
-        lock(&self.0.view).resizable
+    pub fn frame(&self) -> (bool, bool, bool, Option<WindowState>) {
+        let v = lock(&self.0.view);
+        (v.caption, v.resizable, v.covers, v.state)
     }
 
     /// For user32's tests, which have no host window: as if a picture was drawn over Vulkan's.
@@ -788,6 +961,14 @@ impl VulkanWindow {
         // SDL has the one before. (On a timeout too: another event follows.)
         unsafe { sdl::video::SDL_SyncWindow(window) };
         let mut v = lock(&self.0.view);
+        if v.undressed && v.state_now() != Some(WindowState::Minimized) {
+            if v.state == Some(WindowState::Minimized) {
+                v.state = None;
+            }
+            drop(v);
+            self.0.dress(false);
+            v = lock(&self.0.view);
+        }
         let size = v.client();
         if v.size.map(|s| s.client) != size {
             // The user gave it another.
@@ -796,6 +977,45 @@ impl VulkanWindow {
             v.fit();
         }
         size
+    }
+
+    /// The program gives its window this state. Without `user32`'s lock, as `client_size`.
+    pub fn set_state(&self, state: WindowState) {
+        let mut v = lock(&self.0.view);
+        v.state = Some(state);
+        if v.window.is_null() {
+            return;
+        }
+        drop(v);
+        #[cfg(target_os = "macos")]
+        if !on_main_thread() {
+            self.0.post(state_window);
+            return;
+        }
+        self.0.state_window();
+    }
+
+    /// SDL told that the window has this state now: whose doing it is. On SDL's thread, and without
+    /// `user32`'s lock, as `client_size`.
+    pub fn heard(&self, state: WindowState) -> StateChange {
+        let window = lock(&self.0.view).window;
+        if !window.is_null() {
+            unsafe { sdl::video::SDL_SyncWindow(window) };
+        }
+        let mut v = lock(&self.0.view);
+        if v.state_now().is_some_and(|now| now != state) {
+            return StateChange::Past;
+        }
+        if v.state == Some(state) {
+            return StateChange::Programs;
+        }
+        v.state = None;
+        StateChange::Users
+    }
+
+    /// None: not known.
+    pub fn state(&self) -> Option<WindowState> {
+        lock(&self.0.view).state_now()
     }
 
     /// The native window, without a renderer until `release` is called as often. If it has one, that
@@ -887,3 +1107,7 @@ impl MainThread {
 #[cfg(test)]
 #[path = "sdl_tests_window_review.rs"]
 mod tests_review;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sdl_tests_state.rs"]
+mod tests_state;

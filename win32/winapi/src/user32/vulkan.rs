@@ -119,6 +119,9 @@ pub(super) fn host_size(ctx: &mut Context, what: u32) {
     let Some(hwnd) = super::window::host_window_hwnd() else {
         return;
     };
+    let Some(users) = by_user(what) else {
+        return;
+    };
     let host_maximized = match what {
         MAXIMIZED | RESTORED => HOST_MAXIMIZED.swap(what == MAXIMIZED, Relaxed),
         _ => HOST_MAXIMIZED.load(Relaxed),
@@ -128,7 +131,14 @@ pub(super) fn host_size(ctx: &mut Context, what: u32) {
         // The single window of a RegisterClass class: it has no state to keep.
         return host_size_of_single_window(ctx, hwnd, what);
     }
-    // (Only the program maximized it: the host's window has that size, but not that state.)
+    if !users && super::get_rect(hwnd).is_some() {
+        // The program knows of its own doing, but not what size the window manager made of it.
+        if !super::IsIconic(ctx, hwnd) {
+            sized_by_user(ctx, hwnd);
+        }
+        return;
+    }
+    // (Only the program maximized it: the host's window may have that size, but not that state.)
     let back = minimized && !host_maximized && BACK_TO_MAXIMIZED.load(Relaxed) == hwnd.to_raw();
     let show = match what {
         MINIMIZED if !minimized => SW_MINIMIZE,
@@ -172,34 +182,57 @@ pub(super) fn host_size(ctx: &mut Context, what: u32) {
     }
 }
 
+/// Whether the user (or the window manager) did what the host's window tells of, not the program.
+/// None: it is past, and what came after it follows.
+fn by_user(what: u32) -> Option<bool> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let state = match what {
+            RESTORED => host::WindowState::Normal,
+            MINIMIZED => host::WindowState::Minimized,
+            MAXIMIZED => host::WindowState::Maximized,
+            _ => return Some(true),
+        };
+        // (Without user32's lock: SDL may see to its events meanwhile.)
+        let host = lock().window.as_ref()?.host.vulkan();
+        match host.heard(state) {
+            host::StateChange::Past => None,
+            host::StateChange::Programs => Some(false),
+            host::StateChange::Users => Some(true),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = what;
+        Some(true)
+    }
+}
+
 thread_local! {
     /// The window whose state `host_size` is changing, and the client size the host gives it.
     static BY_HOST: std::cell::Cell<Option<(u32, Option<(u32, u32)>)>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// The rect that ShowWindow gives a window with its new state (fullscreen.rs): the host's size, if
-/// the user changed it there, so that the program hears of state and size in one WM_SIZE.
+/// The rect that ShowWindow gives a window with its new state, which it has already
+/// (fullscreen.rs). The host's window gets the state, too, if it isn't the user who gave it that;
+/// and the program's the size it has with it, so that the program hears of both in one WM_SIZE.
 pub(super) fn state_rect(ctx: &mut Context, hwnd: u32, rect: [i32; 4]) -> [i32; 4] {
     if !uses_vulkan() {
         return rect;
     }
     // (Once: what the window's procedure does meanwhile is the program's own.)
-    let by_host = BY_HOST.get().filter(|h| h.0 == hwnd);
-    if by_host.is_some() {
-        BY_HOST.set(None);
-    } else if super::window::host_window_hwnd().map(|h| h.to_raw()) == Some(hwnd) {
-        BACK_TO_MAXIMIZED.store(0, Relaxed);
-        crate::faked::faked!(
-            kind: "differs",
-            "user32",
-            "the program minimizes, maximizes or restores its window: the host's gets the size, but not the state"
-        );
-    }
-    let Some((_, Some((width, height)))) = by_host else {
+    let h = HWND::from_raw(hwnd);
+    let size = match BY_HOST.get().filter(|b| b.0 == hwnd) {
+        Some((_, size)) => {
+            BY_HOST.set(None);
+            size
+        }
+        None => state_to_host(ctx, h),
+    };
+    let Some((width, height)) = size else {
         return rect;
     };
-    let h = HWND::from_raw(hwnd);
     let menu = super::GetMenu(ctx, h) != 0;
     let Some((style, ex_style)) = super::wnd::with_window(h, |w| (w.style, w.ex_style)) else {
         return rect;
@@ -217,6 +250,45 @@ pub(super) fn state_rect(ctx: &mut Context, hwnd: u32, rect: [i32; 4]) -> [i32; 
         outer.right.wrapping_sub(outer.left),
         outer.bottom.wrapping_sub(outer.top),
     ]
+}
+
+/// The program gave its window a state: so does the host's, if it is that window. The client size
+/// it has maximized: what the window manager leaves it, not what the program's screen measures.
+fn state_to_host(ctx: &mut Context, hwnd: HWND) -> Option<(u32, u32)> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let host = {
+            let st = lock();
+            let w = st.window.as_ref().filter(|w| w.hwnd == hwnd)?;
+            // Under a display mode the picture has the mode's size.
+            (w.host.vulkan(), w.mode_pinned())
+        };
+        BACK_TO_MAXIMIZED.store(0, Relaxed);
+        let (host, mode) = host;
+        let state = if super::IsIconic(ctx, hwnd) {
+            host::WindowState::Minimized
+        } else if super::IsZoomed(ctx, hwnd) {
+            host::WindowState::Maximized
+        } else {
+            host::WindowState::Normal
+        };
+        // (Without user32's lock: SDL may see to its events meanwhile.)
+        host.set_state(state);
+        // (Another thread's window is sized when SDL tells of it.)
+        if state != host::WindowState::Maximized
+            || mode
+            || ctx.thread_id != super::message::MAIN_THREAD_ID
+        {
+            return None;
+        }
+        let size = host.client_size();
+        (host.state() == Some(state)).then_some(size)?
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (ctx, hwnd);
+        None
+    }
 }
 
 /// The client size the host's window has now: one from the time of the change could undo a newer
@@ -268,10 +340,20 @@ fn sized_by_user(ctx: &mut Context, hwnd: HWND) {
     if let Some((cw, ch)) = super::wnd::client_size(raw)
         && !super::IsIconic(ctx, hwnd)
         && (cw, ch) != (width as i32, height as i32)
-        && let Some(w) = lock().window.as_mut().filter(|w| w.hwnd == hwnd)
-        && !w.mode_pinned()
     {
-        w.host.resize(cw.max(1) as u32, ch.max(1) as u32);
+        // (A maximized one keeps its size.)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let host = lock().window.as_ref().map(|w| w.host.vulkan());
+            if let Some(h) = host.filter(|h| h.state() == Some(host::WindowState::Maximized)) {
+                h.set_state(host::WindowState::Normal);
+            }
+        }
+        if let Some(w) = lock().window.as_mut().filter(|w| w.hwnd == hwnd)
+            && !w.mode_pinned()
+        {
+            w.host.resize(cw.max(1) as u32, ch.max(1) as u32);
+        }
     }
 }
 
@@ -303,7 +385,9 @@ fn host_size_of_single_window(ctx: &mut Context, hwnd: HWND, what: u32) {
     super::wnd::send_to_window(ctx, hwnd.to_raw(), WM_SIZE, state, lparam);
 }
 
-/// The host's window can be sized by the user if the program's has WS_THICKFRAME.
+/// The host's window can be sized by the user if the program's has WS_THICKFRAME, and has a frame
+/// if it has a caption (Microsoft, "Window Styles"); without one it covers the display if it has the
+/// screen's size.
 pub(super) fn frame_in(window: &mut super::Window, windows: &super::Windows) {
     #[cfg(not(target_family = "wasm"))]
     if uses_vulkan()
@@ -311,14 +395,8 @@ pub(super) fn frame_in(window: &mut super::Window, windows: &super::Windows) {
     {
         const WS_THICKFRAME: u32 = 0x0004_0000;
         const WS_CAPTION: u32 = 0x00c0_0000;
-        window.host.set_resizable(w.style & WS_THICKFRAME != 0);
-        if w.style & WS_CAPTION != WS_CAPTION {
-            crate::faked::faked!(
-                kind: "differs",
-                "user32",
-                "a window without a caption (borderless, fullscreen): the host's has its frame, and doesn't cover the screen"
-            );
-        }
+        let caption = w.style & WS_CAPTION == WS_CAPTION;
+        window.host.set_frame(caption, w.style & WS_THICKFRAME != 0);
     }
     #[cfg(target_family = "wasm")]
     let _ = (window, windows);

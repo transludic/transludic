@@ -31,10 +31,19 @@ const PM_REMOVE: u32 = 1;
 /// size then. (tests_create_maximized.rs def_pos_changed: which do.)
 type Sizes = std::rc::Rc<std::cell::RefCell<Vec<(&'static str, i32, i32)>>>;
 
+/// On SDL's dummy display.
 fn context() -> Context {
     let ctx = context_of(0x20_0000);
-    // SAFETY: in its own process, before the host's first use.
+    // SAFETY: in its own process, before the host's first use (init_state is one).
     unsafe { envvar::remove_var("THESEUS_HEADLESS") };
+    with_heap(ctx)
+}
+
+fn context_without_display() -> Context {
+    with_heap(context_of(0x20_0000))
+}
+
+fn with_heap(ctx: Context) -> Context {
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
     ctx
@@ -316,3 +325,6 @@ fn hidden_stays_hidden() {
 
 #[path = "tests_vulkan_window_review2.rs"]
 mod second;
+
+#[path = "tests_vulkan_state.rs"]
+mod states;

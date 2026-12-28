@@ -16,8 +16,8 @@ mod metal;
 #[path = "sdl_window.rs"]
 mod window;
 pub use window::{
-    Display, NativeWindow, NoNative, Surface, VulkanWindow, Window, display, pretend_display,
-    set_pixel_units, use_vulkan, uses_vulkan,
+    Display, NativeWindow, NoNative, StateChange, Surface, VulkanWindow, Window, WindowState,
+    display, pretend_display, set_pixel_units, use_vulkan, uses_vulkan,
 };
 
 fn check(res: bool) {
