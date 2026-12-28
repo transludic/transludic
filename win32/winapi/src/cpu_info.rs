@@ -1,18 +1,223 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The processor as winapi reports it to the program: its speed, and what the program's own
-//! cpuid says it is (the strings of the registry's processor key).
+//! The machine as winapi reports it to the program: the processor's speed and the video memory,
+//! which follow from when the program was built (`init`), and what the program's own cpuid says
+//! the processor is (the strings of the registry's processor key).
+//!
+//! The rule (issue 3521): a program sees a good machine of its time. Its year is the only input;
+//! neither the host nor the program's name is one.
 
-use runtime::Context;
+use std::sync::OnceLock;
+
+use runtime::{Context, Memory};
 
 /// The processor's speed in MHz, wherever it is reported (the registry's ~MHz, powrprof's
-/// MaxMhz, CurrentMhz and MhzLimit, DxDiag's): the rate rdtsc counts at. A program turns
-/// rdtsc's ticks into time with the speed it reads, so the two must agree. runtime's rdtsc is a
-/// nanosecond clock (runtime/src/lib.rs, `TSC`), 1 GHz; this must follow it.
-pub const TSC_MHZ: u32 = 1000;
+/// MaxMhz, CurrentMhz and MhzLimit, DxDiag's). It is runtime's own rate: a program turns rdtsc's
+/// ticks into time with the speed it reads, so the two must agree.
+pub fn mhz() -> u32 {
+    runtime::tsc_mhz()
+}
+
+/// The adapter's video memory in bytes, wherever Direct3D 8 and 9 or a query about the adapter
+/// (DxDiag, WMI) reports it.
+pub fn video_memory() -> u32 {
+    video_memory_in(YEAR.get().copied().unwrap_or(0))
+}
+
+/// The video memory DirectDraw reports, whatever the year: what every DirectDraw program has
+/// been run with.
+pub(crate) const DIRECTDRAW_VIDEO_MEMORY: u32 = 256 << 20;
+/// As DIRECTDRAW_VIDEO_MEMORY, for the DirectDraw objects of a DirectX 6 program (d3d6).
+pub(crate) const DIRECTX6_VIDEO_MEMORY: u32 = 32 << 20;
+
+/// The program's year (`Program::year`), set once by `init`.
+static YEAR: OnceLock<u32> = OnceLock::new();
+
+/// Take the program's year from its main exe, mapped at `base`. Called once, when the images are
+/// in guest memory and before any of the program's code runs; a program that is never given (unit
+/// tests, DOS) has 1000 MHz and 256 MB.
+pub(crate) fn init(memory: &Memory, base: u32) {
+    let year = Program::read(memory, base).year();
+    if YEAR.set(year).is_err() {
+        return;
+    }
+    runtime::set_tsc_mhz(mhz_in(year));
+    let year = match year {
+        0 => "unknown".to_string(),
+        y => y.to_string(),
+    };
+    log::info!(
+        "the program's year: {year}; it sees {} MHz and {} MB of video memory",
+        mhz(),
+        video_memory() >> 20
+    );
+}
+
+/// Note a graphics card with less memory than the program is told of. `kib`: what the driver
+/// says the card has, 0 if it doesn't.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn note_card_memory(kib: i32) {
+    if let Some(note) = card_memory_note(kib, video_memory()) {
+        log::warn!("{note}");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn card_memory_note(kib: i32, told: u32) -> Option<String> {
+    let told = told >> 10;
+    let has = u32::try_from(kib).ok().filter(|&k| k > 0 && k < told)?;
+    Some(format!(
+        "the graphics card has {} MB of memory, the program is told {} MB",
+        has >> 10,
+        told >> 10
+    ))
+}
+
+/// About the fastest desktop processor on sale at the start of `year`; 1000 is the floor.
+fn mhz_in(year: u32) -> u32 {
+    match year {
+        0..=2000 => 1000,
+        2001 => 1500,
+        2002 => 2000,
+        _ => 3000,
+    }
+}
+
+/// A good graphics card's memory in `year`, in bytes.
+fn video_memory_in(year: u32) -> u32 {
+    match year {
+        0..=2008 => 256 << 20,
+        _ => 1024 << 20,
+    }
+}
+
+/// What the main exe says about when it was built.
+#[derive(Debug, Default, PartialEq)]
+struct Program {
+    /// The file header's TimeDateStamp: seconds since 1970, UTC.
+    stamp: u32,
+    /// PE32+.
+    is_64_bit: bool,
+    /// The newest of Direct3D 8 and 9 the exe names, or 0.
+    direct3d: u32,
+}
+
+impl Program {
+    /// A stamp after this year isn't a date (reproducible builds put a hash there), and 0 is none.
+    const LAST_YEAR: u32 = 2030;
+
+    /// The year of the stamp, raised to what the program itself proves: a missing or false date
+    /// (Delphi's linker writes 1992 into every exe) is corrected by it. 0 if nothing tells it.
+    fn year(&self) -> u32 {
+        let stamped = match year_of(self.stamp) {
+            y if self.stamp == 0 || y > Self::LAST_YEAR => 0,
+            y => y,
+        };
+        let direct3d = match self.direct3d {
+            9 => 2003,
+            8 => 2001,
+            _ => 0,
+        };
+        let bits = if self.is_64_bit { 2005 } else { 0 };
+        stamped.max(direct3d).max(bits)
+    }
+
+    /// From the exe's image in guest memory. Without PE headers there, it proves nothing.
+    fn read(memory: &Memory, base: u32) -> Program {
+        let image = |at: u32, len: usize| crate::guest::bytes(memory, base.checked_add(at)?, len);
+        let u16_at = |at: u32| Some(u16::from_le_bytes(image(at, 2)?.try_into().ok()?));
+        let u32_at = |at: u32| Some(u32::from_le_bytes(image(at, 4)?.try_into().ok()?));
+        let headers = || {
+            let pe = u32_at(0x3c)?;
+            let field = |at: u32| pe.checked_add(at);
+            if u16_at(0)? != 0x5a4d || u32_at(pe)? != 0x4550 {
+                return None;
+            }
+            // IMAGE_FILE_HEADER.TimeDateStamp; IMAGE_OPTIONAL_HEADER.Magic, .SizeOfImage (the
+            // same offset in PE32 and PE32+).
+            Some((
+                u32_at(field(8)?)?,
+                u16_at(field(24)?)? == 0x20b,
+                u32_at(field(80)?)?,
+            ))
+        };
+        let Some((stamp, is_64_bit, size)) = headers() else {
+            return Program::default();
+        };
+        let mut program = Program {
+            stamp,
+            is_64_bit,
+            direct3d: 0,
+        };
+        // Searched only when Direct3D 9 could raise the year.
+        if program.year() < 2003 {
+            program.direct3d = direct3d_named(image(0, size as usize).unwrap_or(&[]));
+        }
+        program
+    }
+}
+
+/// The newest of Direct3D 8 and 9 that `image` names, or 0: its DLL or its create function, as an
+/// import (the import table's names lie in the image) or as a string for LoadLibrary and
+/// GetProcAddress, in any case, ASCII or UTF-16.
+fn direct3d_named(image: &[u8]) -> u32 {
+    const NAMES: [(&[u8], u32); 4] = [
+        (b"d3d9.dll", 9),
+        (b"direct3dcreate9", 9),
+        (b"d3d8.dll", 8),
+        (b"direct3dcreate8", 8),
+    ];
+    let ascii = |at: &[u8], name: &[u8]| {
+        at.get(..name.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    };
+    let wide = |at: &[u8], name: &[u8]| {
+        let mut units = at.chunks_exact(2);
+        name.iter().all(|c| {
+            units
+                .next()
+                .is_some_and(|u| matches!(u, [l, 0] if l.eq_ignore_ascii_case(c)))
+        })
+    };
+    let mut newest = 0;
+    for (i, c) in image.iter().enumerate() {
+        if !c.eq_ignore_ascii_case(&b'd') {
+            continue;
+        }
+        let at = image.get(i..).unwrap_or(&[]);
+        for (name, version) in NAMES {
+            if version > newest && (ascii(at, name) || wide(at, name)) {
+                newest = version;
+            }
+        }
+        if newest == 9 {
+            break;
+        }
+    }
+    newest
+}
+
+/// The year, UTC, of `stamp` seconds since 1970.
+fn year_of(stamp: u32) -> u32 {
+    let mut days = stamp / 86_400;
+    let mut year = 1970;
+    loop {
+        // (Right up to 2100, which isn't a leap year.)
+        let length = if year % 4 == 0 { 366 } else { 365 };
+        if days < length {
+            return year;
+        }
+        days = days.saturating_sub(length);
+        year = year.saturating_add(1);
+    }
+}
 
 #[cfg(test)]
 #[path = "kernel32/tests_tsc_rate.rs"]
 mod tests_tsc_rate;
+
+#[cfg(test)]
+#[path = "kernel32/tests_program_year.rs"]
+mod tests_program_year;
 
 /// What cpuid says the program runs on.
 pub(crate) struct Processor {

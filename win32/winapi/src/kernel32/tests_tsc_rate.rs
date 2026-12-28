@@ -1,27 +1,97 @@
-//! cpu_info::TSC_MHZ against runtime's rdtsc, without a clock: the platform's time source counts
-//! nanoseconds (runtime::set_tsc_source), and what rdtsc makes of one second of it must be
-//! TSC_MHZ million ticks.
+//! The speed a program reads (~MHz), the rate rdtsc counts at and the speed it measures with
+//! rdtsc against QueryPerformanceCounter are one number, for a program of each step of
+//! cpu_info's table. No wall clock: the platform's time source is the virtual clock
+//! (THESEUS_VCLOCK=1), which stands still until it is moved.
 
-use super::TSC_MHZ;
-use crate::test_util::in_own_process;
+use super::mhz;
+use super::tests_program_year::load_program;
+use crate::kernel32::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use crate::test_util::in_own_process_with_env;
+use runtime::Context;
 
-const SECOND_NS: u64 = 1_000_000_000;
+const NAME: u32 = 0x40_1000; // in the test exe's image
+const OUT: u32 = 0x40_1100;
 
-#[test]
-fn a_second_of_the_source_is_tsc_mhz_million_ticks() {
-    in_own_process(
-        concat!(
-            module_path!(),
-            "::a_second_of_the_source_is_tsc_mhz_million_ticks"
-        ),
-        || {
-            // The source can be set once in a process.
-            runtime::set_tsc_source(|| SECOND_NS);
-            runtime::tsc_resync();
-            assert_eq!(
-                runtime::rdtsc(),
-                u64::from(TSC_MHZ).saturating_mul(1_000_000)
-            );
-        },
-    );
+fn counter(ctx: &mut Context) -> u64 {
+    assert!(QueryPerformanceCounter(ctx, crate::Ptr::new(OUT)));
+    ctx.memory.read::<u64>(OUT)
 }
+
+fn frequency(ctx: &mut Context) -> u64 {
+    assert!(QueryPerformanceFrequency(ctx, crate::Ptr::new(OUT)));
+    ctx.memory.read::<u64>(OUT)
+}
+
+/// HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0, ~MHz.
+fn registry_mhz(ctx: &mut Context) -> u32 {
+    let put = |ctx: &mut Context, s: &[u8]| {
+        assert!(crate::guest::write_bytes(&mut ctx.memory, NAME, s));
+    };
+    put(ctx, b"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0");
+    let r = crate::advapi32::RegOpenKeyExA(ctx, 0x8000_0002, NAME, 0, 0x2_0019, OUT);
+    assert_eq!(r, 0);
+    let key = ctx.memory.read::<u32>(OUT);
+    put(ctx, b"~MHz\0");
+    ctx.memory.write::<u32>(OUT + 4, 4);
+    let r = crate::advapi32::RegQueryValueExA(ctx, key, NAME, 0, 0, OUT, OUT + 4);
+    assert_eq!(r, 0);
+    ctx.memory.read::<u32>(OUT)
+}
+
+fn one_speed(test: &str, stamp: u32, want: u32) {
+    in_own_process_with_env(test, &[("THESEUS_VCLOCK", "1")], || {
+        let mut ctx = load_program(stamp);
+        let ctx = &mut ctx;
+        assert_eq!(mhz(), want);
+        assert_eq!(registry_mhz(ctx), want);
+        let hz = u64::from(want) * 1_000_000;
+        // A counter query moves the clock by QUERY_NS and then reads it: with the advance, whole
+        // seconds from one query to the next, so neither count is rounded.
+        let f = frequency(ctx);
+        for seconds in [1u64, 10, 100 * 86_400] {
+            let (q1, t1) = (counter(ctx), runtime::rdtsc());
+            let ns = seconds * 1_000_000_000 - host::vclock::QUERY_NS;
+            host::vclock::advance(std::time::Duration::from_nanos(ns));
+            let (q2, t2) = (counter(ctx), runtime::rdtsc());
+            assert_eq!(t2 - t1, seconds * hz, "{seconds} s");
+            assert_eq!(q2 - q1, seconds * f, "{seconds} s");
+            let measured = u128::from(t2 - t1) * u128::from(f) / u128::from(q2 - q1);
+            assert_eq!(measured, u128::from(hz), "{seconds} s");
+        }
+        // The counter is the clock's nanoseconds at that rate, and never stands still.
+        let ns = host::vclock::now_ns();
+        assert_eq!(runtime::tsc_state().1, ns / 1000 * u64::from(want));
+        let mut last = runtime::rdtsc();
+        for i in 0..200 {
+            if i % 50 == 0 {
+                runtime::tsc_resync();
+            }
+            if i % 70 == 0 {
+                host::vclock::advance(std::time::Duration::from_micros(1));
+            }
+            let t = runtime::rdtsc();
+            assert!(t > last, "{last} -> {t}");
+            last = t;
+        }
+    });
+}
+
+macro_rules! step {
+    ($name:ident, $stamp:expr, $mhz:expr) => {
+        #[test]
+        fn $name() {
+            one_speed(
+                concat!(module_path!(), "::", stringify!($name)),
+                $stamp,
+                $mhz,
+            );
+        }
+    };
+}
+
+// 1 June of the year (`date -u -d '<year>-06-01' +%s`).
+step!(one_speed_without_a_date, 0, 1000);
+step!(one_speed_in_2000, 959_817_600, 1000);
+step!(one_speed_in_2001, 991_353_600, 1500);
+step!(one_speed_in_2002, 1_022_889_600, 2000);
+step!(one_speed_in_2003, 1_054_425_600, 3000);

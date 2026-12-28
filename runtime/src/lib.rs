@@ -751,11 +751,36 @@ fn source_ns() -> u64 {
     TSC.get().map_or(0, |f| f())
 }
 
-/// The time stamp counter.
+/// The rate rdtsc counts at, in MHz. winapi sets it from the program (cpu_info.rs); DOS
+/// programs and tests have 1000.
+static TSC_MHZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+
+/// Set the processor's speed: once, before the program's code runs.
+pub fn set_tsc_mhz(mhz: u32) {
+    TSC_MHZ.store(mhz, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The processor's speed: what rdtsc counts at, and what winapi reports.
+#[inline]
+pub fn tsc_mhz() -> u32 {
+    TSC_MHZ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `ns` nanoseconds in ticks of a `mhz` MHz counter, rounded down. (In two parts: `ns * mhz`
+/// passes 64 bits after 71 days at 3000 MHz, this after 194 years.)
+#[inline]
+fn ticks(ns: u64, mhz: u32) -> u64 {
+    let mhz = u64::from(mhz);
+    (ns / 1000)
+        .saturating_mul(mhz)
+        .saturating_add(ns % 1000 * mhz / 1000)
+}
+
+/// The time stamp counter. Its state (TSC_LAST) is in ticks.
 #[inline]
 pub fn rdtsc() -> u64 {
     TSC_LAST.with(|c| {
-        let r = next_reading(c.get(), source_ns);
+        let r = next_reading(c.get(), || ticks(source_ns(), tsc_mhz()));
         c.set(r);
         r.1
     })

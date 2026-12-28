@@ -583,6 +583,8 @@ pub fn run(
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
     }
+    // The machine the program sees. (The exe's image is never one of split_image's.)
+    crate::cpu_info::init(&memory, exe.base);
     // Record module lock notes once every module's init has run; MODE must not have been
     // locked in yet (deferred until gil::install).
     crate::gil::note_translated_modules(all.len());

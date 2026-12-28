@@ -42,3 +42,41 @@ fn readings_follow_the_source_and_never_go_back() {
     assert_eq!(next_reading((0, 5000), || 3000), (1, 5001));
     assert_eq!(next_reading((0, 5000), || 5000), (1, 5001));
 }
+
+/// Nanoseconds to ticks: exact for every whole microsecond, rounded down between, the same as
+/// 128-bit arithmetic up to an uptime of 150 years.
+#[test]
+fn ticks_at_each_rate() {
+    const YEAR_NS: u64 = 365 * 86_400 * 1_000_000_000;
+    for mhz in [1000u32, 1500, 2000, 3000] {
+        assert_eq!(ticks(0, mhz), 0);
+        assert_eq!(ticks(1_000, mhz), u64::from(mhz));
+        assert_eq!(ticks(1_000_000_000, mhz), u64::from(mhz) * 1_000_000);
+        // ns * mhz passes u64 here at every rate.
+        for ns in [
+            999,
+            1_001,
+            u64::MAX / u64::from(mhz),
+            u64::MAX / u64::from(mhz) + 1,
+            YEAR_NS,
+            150 * YEAR_NS + 1_234_567_891,
+        ] {
+            let exact = u128::from(ns) * u128::from(mhz) / 1000;
+            assert_eq!(u128::from(ticks(ns, mhz)), exact, "{ns} ns at {mhz} MHz");
+        }
+    }
+    assert_eq!(ticks(999, 1500), 1498);
+    // Past what 64 bits hold it stays at the top.
+    assert_eq!(ticks(u64::MAX, 3000), u64::MAX);
+    assert_eq!(next_reading((0, u64::MAX), || u64::MAX), (1, u64::MAX));
+}
+
+/// The frozen and restored state is in ticks: the rate doesn't touch it.
+#[test]
+fn a_restored_state_is_kept_as_it_is() {
+    on_a_thread(|| {
+        set_tsc_state((1, 0x12_ffff_fffe));
+        assert_eq!((rdtsc(), rdtsc()), (0x12_ffff_ffff, 0x13_0000_0000));
+        assert_eq!(tsc_state(), (3, 0x13_0000_0000));
+    });
+}

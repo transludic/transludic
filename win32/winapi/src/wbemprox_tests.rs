@@ -264,7 +264,7 @@ fn prey_chain() {
         // "Numbers" (WMI): a uint32 property is VT_I4. Prey reads it signed.
         assert_eq!(ctx.memory.read::<u16>(VAR), 3);
         let ram = ctx.memory.read::<i32>(VAR + 8);
-        assert_eq!(ram as u32, adapter_ram(crate::d3d9::VIDMEM_BYTES));
+        assert_eq!(ram as u32, adapter_ram(crate::cpu_info::video_memory()));
         assert!(ram >= 0);
         // services.c:58-67: the last Release gives 0.
         assert_eq!(IWbemClassObject::Release(&mut ctx, obj), 0);
@@ -523,7 +523,7 @@ fn get_properties() {
             // The whole VARIANT is written, its reserved words and unused bytes zero.
             assert_eq!(
                 ctx.memory.read::<[u32; 4]>(VAR),
-                [3, 0, adapter_ram(crate::d3d9::VIDMEM_BYTES), 0]
+                [3, 0, adapter_ram(crate::cpu_info::video_memory()), 0]
             );
             assert_eq!(ctx.memory.read::<u32>(TYPE), CIM_UINT32);
             // probe: "Get AdapterRAM" (flavor)
