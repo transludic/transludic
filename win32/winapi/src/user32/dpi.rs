@@ -169,17 +169,20 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Microsoft, SetProcessDPIAware: system DPI aware from now on. TRUE also when something was
-/// declared before, which then stays.
-// Wine: none, from Microsoft's page alone.
+/// Microsoft, SetProcessDPIAware: system DPI aware from now on. (Recorded: a second declaration
+/// changes nothing, but is TRUE with ERROR_ACCESS_DENIED.)
+// Wine: none of its code; Wine 12's answers in deusex-web tools/wineprobe/
+// user32_dpi_declared.wine.txt, as Microsoft's page doesn't say what a second declaration returns.
 #[win32_derive::dllexport(nolock)]
 pub fn SetProcessDPIAware(ctx: &mut Context) -> bool {
-    declare_dpi_awareness(ctx, Awareness::System);
+    if !declare_dpi_awareness(ctx, Awareness::System) {
+        set_last_error(ERROR_ACCESS_DENIED);
+    }
     true
 }
 
 /// Microsoft, IsProcessDPIAware.
-// Wine: none, from Microsoft's page alone.
+// Wine: none, it agrees with Microsoft's page.
 #[win32_derive::dllexport(nolock)]
 pub fn IsProcessDPIAware(ctx: &mut Context) -> bool {
     declared_dpi_awareness(ctx).is_some_and(Awareness::is_aware)
@@ -187,7 +190,7 @@ pub fn IsProcessDPIAware(ctx: &mut Context) -> bool {
 
 /// Microsoft, SetProcessDpiAwarenessContext: a value that isn't one of DPI_AWARENESS_CONTEXT's is
 /// ERROR_INVALID_PARAMETER, one after something was declared ERROR_ACCESS_DENIED.
-// Wine: none, from Microsoft's page alone.
+// Wine: none, it agrees with Microsoft's page.
 #[win32_derive::dllexport(nolock)]
 pub fn SetProcessDpiAwarenessContext(ctx: &mut Context, value: i32) -> bool {
     let a = match value {
@@ -209,7 +212,7 @@ pub fn SetProcessDpiAwarenessContext(ctx: &mut Context, value: i32) -> bool {
 }
 
 /// Microsoft, GetDpiForSystem: 96 for an unaware program, else the system's.
-// Wine: none, from Microsoft's page alone.
+// Wine: none, it agrees with Microsoft's page.
 #[win32_derive::dllexport(nolock)]
 pub fn GetDpiForSystem(ctx: &mut Context) -> u32 {
     declared_dpi_awareness(ctx);
@@ -217,7 +220,8 @@ pub fn GetDpiForSystem(ctx: &mut Context) -> u32 {
 }
 
 /// Microsoft, GetDpiForWindow: 96 for an unaware window, else its display's; 0 for no window.
-// Wine: none, from Microsoft's page alone.
+// Wine: none of its code. Microsoft's page doesn't give the last error for no window: recorded from
+// Wine 12 (deusex-web tools/wineprobe/user32_dpi_declared.wine.txt).
 #[win32_derive::dllexport(nolock)]
 pub fn GetDpiForWindow(ctx: &mut Context, hWnd: HWND) -> u32 {
     let known = super::wnd::is_window(hWnd.to_raw())

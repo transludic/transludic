@@ -10,7 +10,7 @@ use runtime::Context;
 use crate::{
     FromABIParam, Ptr, RECT,
     gdi32::GetDeviceCapsArg,
-    kernel32::last_error,
+    kernel32::{last_error, set_last_error},
     test_util::{CALLBACK_4, ON_CALLBACK, context_of, in_own_process},
     user32::*,
 };
@@ -210,13 +210,17 @@ fn screen_and_dpi() {
         assert!(SetProcessDpiAwarenessContext(ctx, -4));
         assert!(!SetProcessDpiAwarenessContext(ctx, -1), "only once");
         assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+        // (The rest of these: deusex-web tools/wineprobe/user32_dpi_declared.wine.txt.)
+        set_last_error(0xdead);
         assert!(SetProcessDPIAware(ctx), "TRUE, though it changes nothing");
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED);
         assert!(IsProcessDPIAware(ctx));
         let dpi = (96. * d.scale).round() as u32;
         assert_eq!(GetDpiForSystem(ctx), dpi);
         assert_eq!(caps(GetDeviceCapsArg::LOGPIXELSX), dpi as i32);
         let hwnd = window(ctx, &Sizes::default());
         assert_eq!(GetDpiForWindow(ctx, hwnd), dpi);
+        set_last_error(0xdead);
         assert_eq!(GetDpiForWindow(ctx, HWND::from_raw(0xdead)), 0);
         assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
     });
