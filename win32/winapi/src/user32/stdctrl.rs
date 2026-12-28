@@ -49,6 +49,17 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_PRINTCLIENT: u32 = 0x0318;
 const MK_LBUTTON: u32 = 0x0001;
 
+/// An owner-drawn button's or static's WM_DRAWITEM to its parent.
+fn send_draw_item(ctx: &mut Context, parent: u32, id: u32, dis: [u32; 12]) {
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "user32",
+            "owner-drawn button or static: a 64-bit program is sent the 32-bit DRAWITEMSTRUCT"
+        );
+    }
+    controls::send_struct(ctx, parent, WM_DRAWITEM, id, dis);
+}
+
 const STM_SETICON: u32 = 0x0170;
 const STM_GETICON: u32 = 0x0171;
 const STM_SETIMAGE: u32 = 0x0172;
@@ -528,7 +539,7 @@ fn static_paint_dc(
                     ch as u32,
                     0,
                 ];
-                controls::send_struct(ctx, parent, WM_DRAWITEM, id, dis);
+                send_draw_item(ctx, parent, id, dis);
             }
             if let Some(old) = old_font {
                 crate::gdi32::SelectObject(ctx, hdc, old);
@@ -1195,7 +1206,7 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
                 ch as u32,
                 0,
             ];
-            controls::send_struct(ctx, parent, WM_DRAWITEM, id, dis);
+            send_draw_item(ctx, parent, id, dis);
         }
     } else if matches!(btn_type, BS_PUSHBUTTON | BS_DEFPUSHBUTTON | BS_USERBUTTON)
         || (style & BS_PUSHLIKE != 0
