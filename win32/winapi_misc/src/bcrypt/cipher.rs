@@ -165,7 +165,13 @@ fn blocks(ctx: &mut Context, key: &mut Key, decrypt: bool, call: &Call) -> Resul
         key.chain
     };
     if padding && decrypt {
-        unpad(ctx, key, mode, call, &mut iv)?;
+        let result = unpad(ctx, key, mode, call, &mut iv);
+        if result == Err(STATUS_UNSUCCESSFUL) {
+            // Everything was deciphered before the padding turned out wrong: the recorded chain
+            // stands at the last block of cipher text (bcrypt_chain.wine.txt).
+            key.chain = iv;
+        }
+        result?;
     } else {
         require(call.output_len >= need, STATUS_BUFFER_TOO_SMALL)?;
         readable(ctx, call.input, len)?;
@@ -179,7 +185,7 @@ fn blocks(ctx: &mut Context, key: &mut Key, decrypt: bool, call: &Call) -> Resul
     if call.iv != 0 {
         output(ctx, call.iv, &iv)?;
     }
-    // Only now: a size query or a failed call leaves the chain where it was.
+    // Only now: a size query or a refused call leaves the chain where it was.
     key.chain = iv;
     Ok(())
 }
@@ -210,7 +216,7 @@ fn unpad(
     key.aes.run(mode, true, &mut chain, &mut last);
     let result = unpad_end(ctx, key, mode, call, iv, before, &last);
     wipe(&mut last);
-    if result.is_ok() {
+    if matches!(result, Ok(()) | Err(STATUS_UNSUCCESSFUL)) {
         *iv = chain;
     }
     wipe(&mut chain);
