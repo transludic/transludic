@@ -120,6 +120,9 @@ struct Key {
     modes: Modes,
     provider: u32,
     bits: u32,
+    /// What a CBC or CFB call without a vector goes on from: where the last successful call of
+    /// this key left the chain, or what the "IV" property set. Zeros in a new key.
+    chain: [u8; 16],
 }
 
 enum Object {
@@ -179,8 +182,8 @@ impl Table {
         }
     }
 
-    fn key(&self, handle: Uptr) -> Result<&Key, u32> {
-        match self.objects.get(&number(handle)) {
+    fn key(&mut self, handle: Uptr) -> Result<&mut Key, u32> {
+        match self.objects.get_mut(&number(handle)) {
             Some(Object::Key(key)) => Ok(key),
             _ => Err(STATUS_INVALID_HANDLE),
         }
@@ -407,6 +410,15 @@ fn set_segment(ctx: &Context, modes: &mut Modes, value: u32, len: u32) -> Result
     Ok(())
 }
 
+/// BCRYPT_INITIALIZATION_VECTOR: one block.
+fn set_chain(ctx: &Context, key: &mut Key, value: u32, len: u32) -> Result<(), u32> {
+    require(len == 16, STATUS_INVALID_PARAMETER)?;
+    key.chain = input(ctx, value, 16)?
+        .try_into()
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    Ok(())
+}
+
 fn set_property(ctx: &Context, object: Uptr, name: u32, value: u32, len: u32) -> Result<(), u32> {
     let mut table = table();
     let object = table
@@ -416,6 +428,7 @@ fn set_property(ctx: &Context, object: Uptr, name: u32, value: u32, len: u32) ->
     let name = wide_string(ctx, name).ok_or(STATUS_INVALID_PARAMETER)?;
     let modes = match object {
         Object::Algorithm(Algorithm::Aes(modes)) => modes,
+        Object::Key(key) if name == "IV" => return set_chain(ctx, key, value, len),
         Object::Key(key) => &mut key.modes,
         _ => return Err(STATUS_NOT_SUPPORTED),
     };
@@ -546,6 +559,7 @@ fn generate_key(
         modes,
         provider: number(algorithm),
         bits: used.saturating_mul(8),
+        chain: [0; 16],
     };
     publish(ctx, result, Object::Key(Box::new(key)))
 }
@@ -557,7 +571,9 @@ fn duplicate_key(
     object: u32,
     object_len: u32,
 ) -> Result<(), u32> {
-    let twin = table().key(key)?.clone();
+    let mut twin = table().key(key)?.clone();
+    // Not documented: the copy starts with a new key's chain.
+    twin.chain = [0; 16];
     require(result != 0, STATUS_INVALID_PARAMETER)?;
     object_fits(object, object_len, KEY_OBJECT)?;
     publish(ctx, result, Object::Key(Box::new(twin)))
@@ -651,7 +667,8 @@ pub fn BCryptGetProperty(
     ))
 }
 
-/// BCryptSetProperty: ChainingMode and MessageBlockLength of an AES algorithm or key.
+/// BCryptSetProperty: ChainingMode and MessageBlockLength of an AES algorithm or key, and a
+/// key's IV (learn.microsoft.com/en-us/windows/win32/seccng/cng-property-identifiers).
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptsetproperty
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_aes; recorded runs of bcrypt15.c.
 /// faked: CCM and the other settable properties are STATUS_NOT_SUPPORTED.
@@ -782,7 +799,8 @@ pub fn BCryptGenerateSymmetricKey(
     ))
 }
 
-/// BCryptEncrypt with an AES key.
+/// BCryptEncrypt with an AES key. A CBC or CFB call without a vector goes on with the key's
+/// chain (Wine: recorded runs of bcrypt_vector.c).
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptencrypt
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_BCryptEncrypt; recorded runs of bcrypt15.c.
 /// faked: chained GCM calls (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG) are STATUS_NOT_SUPPORTED.
@@ -857,7 +875,7 @@ pub fn BCryptDestroyKey(ctx: &mut Context, hKey: Uptr) -> u32 {
     status(remove(hKey, |object| matches!(object, Object::Key(_))))
 }
 
-/// BCryptDuplicateKey: an independent copy, with the key's own chaining mode.
+/// BCryptDuplicateKey: an independent copy, with the key's own chaining mode and a new chain.
 /// learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptduplicatekey
 /// Wine: dlls/bcrypt/tests/bcrypt.c test_BCryptGenerateSymmetricKey; recorded runs of bcrypt15.c.
 #[win32_derive::dllexport]

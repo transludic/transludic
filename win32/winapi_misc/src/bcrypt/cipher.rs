@@ -34,7 +34,7 @@ pub(super) struct Call {
 }
 
 pub(super) fn crypt(ctx: &mut Context, decrypt: bool, call: &Call) -> Result<(), u32> {
-    let table = table();
+    let mut table = table();
     let key = table.key(call.key)?;
     require(call.result != 0, STATUS_INVALID_PARAMETER)?;
     require(
@@ -117,7 +117,7 @@ fn pieces(
 }
 
 /// ECB, CBC and CFB.
-fn blocks(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<(), u32> {
+fn blocks(ctx: &mut Context, key: &mut Key, decrypt: bool, call: &Call) -> Result<(), u32> {
     // Padding information belongs to the asymmetric and authenticated modes only.
     require(call.info == 0, STATUS_INVALID_PARAMETER)?;
     let modes = key.modes;
@@ -150,10 +150,11 @@ fn blocks(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<()
     if call.output == 0 {
         return Ok(());
     }
+    // Without a vector the call goes on where the key's last one ended.
     let mut iv = if call.iv != 0 {
         block_at(ctx, call.iv)?
     } else {
-        [0; 16]
+        key.chain
     };
     if padding && decrypt {
         unpad(ctx, key, mode, call, &mut iv)?;
@@ -170,6 +171,8 @@ fn blocks(ctx: &mut Context, key: &Key, decrypt: bool, call: &Call) -> Result<()
     if call.iv != 0 {
         output(ctx, call.iv, &iv)?;
     }
+    // Only now: a size query or a failed call leaves the chain where it was.
+    key.chain = iv;
     Ok(())
 }
 
