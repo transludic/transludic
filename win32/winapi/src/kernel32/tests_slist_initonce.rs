@@ -90,11 +90,21 @@ fn init_once_sync_async_and_execute() {
             assert_eq!(ctx.memory.read::<u32>(once), 1);
 
             // Unaligned context rejected with ERROR_INVALID_PARAMETER (87).
-            assert!(!InitOnceComplete(&mut ctx, once, 0, 0xdead_beef));
+            assert!(!InitOnceComplete(
+                &mut ctx,
+                once,
+                0,
+                crate::Uptr(0xdead_beef)
+            ));
             assert_eq!(last_error(), 87);
 
             // Complete with aligned context -> Ptr = ctx | 2.
-            assert!(InitOnceComplete(&mut ctx, once, 0, 0xdead_bee0));
+            assert!(InitOnceComplete(
+                &mut ctx,
+                once,
+                0,
+                crate::Uptr(0xdead_bee0)
+            ));
             assert_eq!(ctx.memory.read::<u32>(once), 0xdead_bee2);
 
             // Subsequent check-only succeeds and returns context.
@@ -114,9 +124,19 @@ fn init_once_sync_async_and_execute() {
                 &mut ctx, once, 0, pending, out_ctx
             ));
             assert_eq!(last_error(), 87);
-            assert!(!InitOnceComplete(&mut ctx, once, INIT_FAILED, 0));
+            assert!(!InitOnceComplete(
+                &mut ctx,
+                once,
+                INIT_FAILED,
+                crate::Uptr(0)
+            ));
             assert_eq!(last_error(), 87);
-            assert!(InitOnceComplete(&mut ctx, once, ASYNC, 0x1234_5670));
+            assert!(InitOnceComplete(
+                &mut ctx,
+                once,
+                ASYNC,
+                crate::Uptr(0x1234_5670)
+            ));
             assert_eq!(ctx.memory.read::<u32>(once), 0x1234_5672);
 
             // InitOnceExecuteOnce with callback returning 1 sets context and runs once.
@@ -134,14 +154,22 @@ fn init_once_sync_async_and_execute() {
                 }))
             });
             assert!(InitOnceExecuteOnce(
-                &mut ctx, once, CALLBACK_3, 0x1111, out_ctx
+                &mut ctx,
+                once,
+                CALLBACK_3,
+                crate::Uptr(0x1111),
+                out_ctx
             ));
             assert_eq!(calls.get(), 1);
             assert_eq!(ctx.memory.read::<u32>(once), 0xaaaa_bbb2);
             // Second call returns cached context without calling callback again.
             ctx.memory.write::<u32>(out_ctx, 0);
             assert!(InitOnceExecuteOnce(
-                &mut ctx, once, CALLBACK_3, 0x1111, out_ctx
+                &mut ctx,
+                once,
+                CALLBACK_3,
+                crate::Uptr(0x1111),
+                out_ctx
             ));
             assert_eq!(calls.get(), 1);
             assert_eq!(ctx.memory.read::<u32>(out_ctx), 0xaaaa_bbb0);
@@ -154,7 +182,13 @@ fn init_once_sync_async_and_execute() {
                 }))
             });
             set_last_error(0xdead_beef);
-            assert!(!InitOnceExecuteOnce(&mut ctx, once, CALLBACK_3, 0, out_ctx));
+            assert!(!InitOnceExecuteOnce(
+                &mut ctx,
+                once,
+                CALLBACK_3,
+                crate::Uptr(0),
+                out_ctx
+            ));
             assert_eq!(last_error(), 0xdead_beef);
             assert_eq!(ctx.memory.read::<u32>(once), 0);
             ON_CALLBACK.with(|c| *c.borrow_mut() = None);

@@ -219,7 +219,7 @@ fn suspended_child_peb_matches_the_parent() {
             let (hp, ht) = suspended_child(&mut ctx, &dir, 0);
             let p = 0x5000;
             assert!(
-                ReadProcessMemory(&mut ctx, hp, CHILD_PEB, p, 0x250, 0),
+                ReadProcessMemory(&mut ctx, hp, CHILD_PEB, p, crate::Uptr(0x250), 0),
                 "err {}",
                 last_error()
             );
@@ -348,7 +348,7 @@ fn open_process_of_this_process_checks_access() {
             let read = |ctx: &mut runtime::Context, h: u32, at: u32| {
                 ctx.memory.write::<u32>(nread, 0xdead_beef);
                 set_last_error(0xdead_beef);
-                ReadProcessMemory(ctx, h, at, buf, 4, nread)
+                ReadProcessMemory(ctx, h, at, buf, crate::Uptr(4), nread)
             };
 
             // Without PROCESS_VM_OPERATION: no allocation; reading is allowed.

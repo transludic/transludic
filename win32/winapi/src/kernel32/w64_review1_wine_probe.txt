@@ -1,0 +1,30 @@
+Recorded with Wine 12.0-rc1. "64:" lines are from a 64-bit program, the others are the same from a
+32-bit and a 64-bit one. count: *lpNumberOfBytesWritten/Read ("untouched": what it held before the
+call). Last error 0xdeadbeef before every call; "error 0" on a success: not looked at.
+
+WriteProcessMemory, 4 bytes
+self: 1, error 0, count 4, written
+NULL handle: 0, error 6, count untouched, not written
+event handle: 0, error 6, count untouched, not written
+bogus handle: 0, error 6, count untouched, not written
+to PAGE_READWRITE: 1, error 0, count 4, written
+to PAGE_READONLY: 0, error 998, count untouched, not written
+to PAGE_NOACCESS: 0, error 998, count untouched, not written
+to PAGE_EXECUTE: 1, error 0, count 4, written
+to PAGE_EXECUTE_READ: 1, error 0, count 4, written
+to PAGE_EXECUTE_READWRITE: 1, error 0, count 4, written
+from PAGE_NOACCESS: 0, error 299, count 0
+NULL destination: 0, error 998, count untouched
+reserved destination: 0, error 998, count untouched
+NULL source: 0, error 299, count 0
+
+64: NtQueueApcThread(self, apc, 0x1122334455667788, 0x1122334455667789, 0x112233445566778a): 0
+64: the routine's arguments: 1122334455667788 1122334455667789 112233445566778a
+
+GetExitCodeThread of a _beginthread thread whose routine returned: 0
+
+UnregisterWaitEx(wait, INVALID_HANDLE_VALUE), the callback running: 1, error 0xdeadbeef, after its return
+UnregisterWaitEx(wait, 0xdead0), no callback running: 1, error 0xdeadbeef
+
+lpReserved2 of a child started by _spawnl: cbReserved2 = 4 + count * 5, descriptor i's handle at 4 + count + i * 4
+64: cbReserved2 = 4 + count * 9, descriptor i's handle at 4 + count + i * 8

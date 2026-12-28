@@ -286,7 +286,18 @@ fn duplicate_keeps_the_share_until_the_last_close() {
                 CreationDisposition::OPEN_EXISTING,
             );
             assert!(!h.is_invalid());
-            super::file::note_duplicate(h.to_raw());
+            let me = 0xffff_ffff; // GetCurrentProcess()
+            assert!(DuplicateHandle(
+                &mut ctx,
+                me,
+                h.to_raw(),
+                me,
+                0x2f00,
+                0,
+                false,
+                2 // DUPLICATE_SAME_ACCESS
+            ));
+            let dup = crate::HANDLE::from_raw(ctx.memory.read::<u32>(0x2f00));
             assert!(CloseHandle(&mut ctx, h));
             let h2 = open(
                 &mut ctx,
@@ -297,7 +308,7 @@ fn duplicate_keeps_the_share_until_the_last_close() {
             );
             assert!(h2.is_invalid());
             assert_eq!(last_error(), ERROR_SHARING_VIOLATION);
-            assert!(CloseHandle(&mut ctx, h));
+            assert!(CloseHandle(&mut ctx, dup));
             let h2 = open(
                 &mut ctx,
                 "share.dat",

@@ -684,6 +684,29 @@ pub mod test_util {
             _ => 0x2000 + n * 0x100,
         }
     }
+    /// A callback of 64-bit code (Win64: rcx, rdx, r8, r9): it leaves its four register
+    /// arguments, 8 bytes each, at SEEN_64 (also for a thread without ON_CALLBACK), returns 1,
+    /// and runs ON_CALLBACK (address CALLBACK_64, no stack slots), which may set rax instead.
+    #[cfg(feature = "x64")]
+    pub const CALLBACK_64: u32 = 0x1700;
+    #[cfg(feature = "x64")]
+    pub const SEEN_64: u32 = 0x3800;
+    #[cfg(feature = "x64")]
+    fn callback_64(ctx: &mut Context) -> Cont {
+        let r = &ctx.cpu64.regs;
+        let args = [r.rcx, r.rdx, r.r8, r.r9];
+        for (k, v) in (0u32..).zip(args) {
+            ctx.memory.write::<u64>(SEEN_64 + 8 * k, v);
+        }
+        ctx.cpu64.regs.rax = 1;
+        let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
+        if let Some(f) = f.as_mut() {
+            f(ctx, CALLBACK_64, [0; 5]);
+        }
+        ON_CALLBACK.with(|c| *c.borrow_mut() = f);
+        ctx.cpu64.regs.rsp += 8; // the return address (to the host)
+        Cont(ret, 0)
+    }
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -708,7 +731,7 @@ pub mod test_util {
         ctx.return_from_x86()
     }
     /// In address order, as the code map's binary-search fallback needs (issue 0767).
-    static BLOCKS: [(u32, ContFn); 14] = [
+    static BLOCKS: &[(u32, ContFn)] = &[
         (RET, ret),
         (CALLBACK_A, callback_at::<CALLBACK_A, 5>),
         (CALLBACK_B, callback_at::<CALLBACK_B, 5>),
@@ -716,6 +739,8 @@ pub mod test_util {
         (CALLBACK_C, callback_at::<CALLBACK_C, 0>),
         (CALLBACK_1, callback_at::<CALLBACK_1, 1>),
         (CALLBACK_3, callback_at::<CALLBACK_3, 3>),
+        #[cfg(feature = "x64")]
+        (CALLBACK_64, callback_64),
         (CALLBACK_0, callback_at::<CALLBACK_0, 0>),
         (CALLBACK_2, callback_at::<CALLBACK_2, 2>),
         (CALLBACK_5, callback_at::<CALLBACK_5, 5>),
@@ -785,7 +810,7 @@ pub mod test_util {
             0,
             1,
             mem,
-            runtime::CodeMap::made(&BLOCKS),
+            runtime::CodeMap::made(BLOCKS),
             runtime::CodeMap::EMPTY,
         );
         ctx.cpu.regs.esp = STACK;

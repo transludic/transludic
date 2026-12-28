@@ -9,6 +9,7 @@ use runtime::Context;
 use super::{
     EINVAL, block, call_cdecl, galloc, gstr, ptr_size, read_ptr, set_errno, state, write_ptr,
 };
+use crate::Uptr;
 use crate::kernel32;
 
 /// argc and argv (a guest char*[]) from the command line, split as Microsoft documents for
@@ -728,7 +729,7 @@ pub fn _getpid(ctx: &mut Context) -> i32 {
 // stores the handle in the thread data, calls the routine, then _endthread)
 // (tools/wineprobe/msvcrt_batch7).
 #[win32_derive::dllexport(cdecl)]
-pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -> u32 {
+pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: Uptr) -> u32 {
     if start == 0 {
         set_errno(ctx, EINVAL);
         return u32::MAX;
@@ -740,10 +741,21 @@ pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -
         state()
             .beginthread_handles
             .insert(ctx.thread_id, ctx.thread_handle);
-        call_cdecl(ctx, start, &[arg]);
+        // (arglist is a void *: all 8 bytes to 64-bit code.)
+        if ctx.cpu.long_mode() {
+            let f = ctx.indirect32(start);
+            kernel32::call_with_values(ctx, f, &[arg.0]);
+        } else {
+            call_cdecl(ctx, start, &[arg.low()]);
+        }
         // _endthread, returning instead of ExitThread: the exit code is 0.
         close_beginthread_handle(ctx);
         ctx.cpu.regs.eax = 0;
+        // (A 64-bit thread's exit code is read from rax.)
+        #[cfg(feature = "x64")]
+        {
+            ctx.cpu64.regs.rax = 0;
+        }
     });
     drop(lock);
     // Wine: a failed CreateThread is -1 with msvcrt_set_errno (issue 1078).
@@ -950,7 +962,7 @@ pub fn _beginthreadex(
     security: u32,
     stack_size: u32,
     start: u32,
-    arg: u32,
+    arg: Uptr,
     flags: u32,
     id: u32,
 ) -> u32 {
@@ -963,7 +975,7 @@ pub fn _beginthreadex(
         crate::Ptr::new(security),
         stack_size,
         crate::Ptr::new(start),
-        crate::Ptr::new(arg),
+        arg,
         flags,
         crate::Ptr::new(id),
     );
