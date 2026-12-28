@@ -2059,16 +2059,6 @@ fn create_file_mapping(
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return HANDLE::null();
     }
-    if super::share::recorded(hFile.to_raw()) {
-        // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
-        // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and
-        // writes to an image mapping's file. share.rs tracks handles, not mappings.
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateFileMapping of a file: later CreateFile opens aren't checked against the mapping (Windows: ERROR_SHARING_VIOLATION / ERROR_USER_MAPPED_FILE)"
-        );
-    }
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;
@@ -2200,6 +2190,7 @@ fn create_file_mapping(
     // Register the holder before releasing kernel32's lock so no concurrent SetEndOfFile/CloseHandle
     // sees the mapping without its holder (same lock order as event.rs CloseHandle / file.rs SetEndOfFile).
     super::k32file3::mapping_made(h.to_raw(), hFile.to_raw());
+    super::k32file3::mapping_protects(h.to_raw(), image, base_protect);
     drop(k);
     h
 }
@@ -2283,6 +2274,8 @@ fn map_view_internal(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((view, addr, view_protection(dwDesiredAccess)));
+        // FILE_MAP_EXECUTE: the program may run what is in the view (the other views' below).
+        crate::interp::note_protection(view, view_len, view_protection(dwDesiredAccess));
         return (view, runtime::round_to_page(view_len.max(1)));
     }
     let (file_h, size, image, pe_info) = (m.file, m.size, m.image, m.pe_info.clone());
@@ -2464,6 +2457,8 @@ fn map_view_internal(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((addr, view_len, desc, view_prot, image));
+    // FILE_MAP_EXECUTE.
+    crate::interp::note_protection(addr, view_len, view_prot);
     (addr, mapped_len)
 }
 

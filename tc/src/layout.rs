@@ -60,7 +60,7 @@ impl LayoutModule {
         let exe::Parse::PE(pe) = exe::parse(&buf)? else {
             anyhow::bail!("{}: not a PE file", self.file);
         };
-        Ok(map_image(&buf, &pe))
+        map_image(&buf, &pe).map_err(|e| anyhow::anyhow!("{}: {e:#}", self.file))
     }
 
     /// The page after the image, for the module's import-related data (COM vtables, dynamic
@@ -335,18 +335,28 @@ fn dll_base(next: u32, size: u32, exe: &std::ops::Range<u32>) -> u32 {
     }
 }
 
-/// The PE image as the loader would map it at its preferred base (headers and sections).
-fn map_image(buf: &[u8], pe: &exe::PE) -> Vec<u8> {
-    let mut img = vec![0u8; pe.opt_header.SizeOfImage as usize];
+/// The PE image as the loader would map it at its preferred base (headers and sections), with
+/// tc's own loader's rule for a section's bytes in the file (exe::section_file_range): a section
+/// with file offset 0 has none and stays zero, whatever its raw size says.
+pub(crate) fn map_image(buf: &[u8], pe: &exe::PE) -> anyhow::Result<Vec<u8>> {
+    let image_size = pe.opt_header.SizeOfImage;
+    let mut img = vec![0u8; image_size as usize];
     let hdr = 0x1000.min(buf.len()).min(img.len());
     img[..hdr].copy_from_slice(&buf[..hdr]);
     for sec in &pe.sections {
-        let raw = &buf[sec.PointerToRawData as usize..][..sec.SizeOfRawData as usize];
+        let range = crate::exe::section_file_range(
+            sec,
+            pe.opt_header.SectionAlignment,
+            image_size,
+            buf.len(),
+        )?;
+        let Some(range) = range else { continue };
+        let raw = &buf[range.start..range.end.min(buf.len())];
         let at = sec.VirtualAddress as usize;
         let n = raw.len().min(img.len().saturating_sub(at));
         img[at..at + n].copy_from_slice(&raw[..n]);
     }
-    img
+    Ok(img)
 }
 
 impl Layout {
@@ -428,7 +438,7 @@ impl Layout {
             let exe::Parse::PE(pe) = exe::parse(&buf)? else {
                 anyhow::bail!("{file}: not a PE file");
             };
-            let img = map_image(&buf, &pe);
+            let img = map_image(&buf, &pe).map_err(|e| anyhow::anyhow!("{file}: {e:#}"))?;
             let size = pe.opt_header.SizeOfImage;
             if modules.is_empty() {
                 bits = pe.bits;

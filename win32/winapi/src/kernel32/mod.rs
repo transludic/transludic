@@ -62,6 +62,8 @@ pub(crate) mod ms_sort_table;
 mod mui;
 mod nls;
 pub mod osversion;
+#[cfg(feature = "x64")]
+mod peb64;
 pub(crate) mod pipe;
 mod process;
 mod profile_wine;
@@ -282,6 +284,10 @@ mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
 #[cfg(test)]
+mod tests_file_refusals;
+#[cfg(all(test, feature = "x64"))]
+mod tests_file_refusals_x64;
+#[cfg(test)]
 mod tests_find_altname;
 #[cfg(test)]
 mod tests_find_file_times;
@@ -370,6 +376,10 @@ mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;
 #[cfg(test)]
+mod tests_memstatus;
+#[cfg(all(test, feature = "x64"))]
+mod tests_memstatus_x64;
+#[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
 mod tests_minor_review;
@@ -409,6 +419,10 @@ mod tests_pseudo;
 mod tests_push25;
 #[cfg(test)]
 mod tests_qpc;
+#[cfg(test)]
+mod tests_replace_file;
+#[cfg(test)]
+mod tests_replace_mapped;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]

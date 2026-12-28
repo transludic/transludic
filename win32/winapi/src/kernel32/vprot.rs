@@ -95,6 +95,8 @@ pub fn reserved(base: u32, size: u32, alloc_type: u32, prot: u32) {
 
 /// HeapCreate's first segment at `base`: `size` bytes committed with `prot`, as one allocation.
 pub fn reserved_heap(base: u32, size: u32, prot: u32) {
+    // A heap made with HEAP_CREATE_ENABLE_EXECUTE, and each segment it grows by.
+    crate::interp::note_protection(base, size, prot);
     let n = (u64::from(size).saturating_add(u64::from(PAGE - 1)) >> 12) as usize;
     regions().insert(
         base,
