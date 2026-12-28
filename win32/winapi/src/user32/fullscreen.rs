@@ -106,6 +106,40 @@ pub(crate) fn show_window_state_messages(
     window_pos_with_messages(ctx, hwnd, 0, rect, flags, false, true)
 }
 
+/// The WINDOWPOS at `at`, as the seven dwords of a 32-bit program's (hwnd, hwndInsertAfter, x, y,
+/// cx, cy, flags). A 64-bit program's is 40 bytes, its two handles 8 each, so x is at 16 and
+/// flags at 32 (testdata/user32_64_layout.w64.wine.txt).
+fn read_window_pos(ctx: &Context, at: u32) -> Option<[u32; 7]> {
+    if ctx.cpu.long_mode() {
+        let [hwnd, _, after, _, x, y, cx, cy, flags, _] =
+            crate::Ptr::<[u32; 10]>::new(at).read(&ctx.memory)?;
+        return Some([hwnd, after, x, y, cx, cy, flags]);
+    }
+    crate::Ptr::<[u32; 7]>::new(at).read(&ctx.memory)
+}
+
+/// Write `v` (as read_window_pos gives it) at `at` in the program's layout.
+fn write_window_pos(ctx: &mut Context, at: u32, v: [u32; 7]) -> Option<()> {
+    if !ctx.cpu.long_mode() {
+        return crate::Ptr::<[u32; 7]>::new(at).write(&mut ctx.memory, v);
+    }
+    let [hwnd, after, x, y, cx, cy, flags] = v;
+    let (hwnd, after) = (crate::guest::handle64(hwnd), crate::guest::handle64(after));
+    let wide: [u32; 10] = [
+        hwnd as u32,
+        (hwnd >> 32) as u32,
+        after as u32,
+        (after >> 32) as u32,
+        x,
+        y,
+        cx,
+        cy,
+        flags,
+        0,
+    ];
+    crate::Ptr::<[u32; 10]>::new(at).write(&mut ctx.memory, wide)
+}
+
 fn window_pos_with_messages(
     ctx: &mut Context,
     hwnd: u32,
@@ -121,9 +155,10 @@ fn window_pos_with_messages(
     let saved_esp = ctx.cpu.regs.esp;
     let wp = (saved_esp.wrapping_sub(0x40)) & !0xf;
     ctx.cpu.regs.esp = wp;
-    let write = |ctx: &mut Context, v: [u32; 7]| ctx.memory.write::<[u32; 7]>(wp, v);
-    write(
+    // (The 0x40 bytes hold either layout.)
+    write_window_pos(
         ctx,
+        wp,
         [
             hwnd,
             insert_after,
@@ -135,7 +170,16 @@ fn window_pos_with_messages(
         ],
     );
     super::wnd::send_to_window(ctx, hwnd, WM_WINDOWPOSCHANGING, 0, wp);
-    let [_, after, nx, ny, ncx, ncy, nflags] = ctx.memory.read::<[u32; 7]>(wp);
+    // (What the procedure left there; the call's own values if the stack can't be read.)
+    let [_, after, nx, ny, ncx, ncy, nflags] = read_window_pos(ctx, wp).unwrap_or([
+        hwnd,
+        insert_after,
+        x as u32,
+        y as u32,
+        cx as u32,
+        cy as u32,
+        flags,
+    ]);
     let (nx, ny, ncx, ncy) = (nx as i32, ny as i32, ncx as i32, ncy as i32);
     let (px, py) = if nflags & SWP_NOMOVE != 0 {
         (old.left, old.top)
@@ -179,8 +223,9 @@ fn window_pos_with_messages(
     let activated = shown_by_caller
         && nflags & SWP_NOACTIVATE == 0
         && super::activate::activate_shown(ctx, hwnd, true);
-    write(
+    write_window_pos(
         ctx,
+        wp,
         [
             hwnd,
             after,
@@ -205,8 +250,7 @@ pub fn window_pos_changing(ctx: &mut Context, hwnd: u32, winpos: u32) {
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_MINIMIZE: u32 = 0x2000_0000;
-    let p = crate::Ptr::<[u32; 7]>::new(winpos);
-    let Some(mut v) = p.read(&ctx.memory) else {
+    let Some(v) = read_window_pos(ctx, winpos) else {
         crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGING)", winpos);
         return;
     };
@@ -226,9 +270,13 @@ pub fn window_pos_changing(ctx: &mut Context, hwnd: u32, winpos: u32) {
         cx = cx.max(min_x);
         cy = cy.max(min_y);
     }
-    v[4] = cx as u32;
-    v[5] = cy as u32;
-    if p.write(&mut ctx.memory, v).is_none() {
+    // (Only cx and cy are stored: the handles stay as the program has them.)
+    let size_at = winpos.wrapping_add(if ctx.cpu.long_mode() { 24 } else { 16 });
+    let size = crate::Ptr::<[u32; 2]>::new(size_at);
+    if size
+        .write(&mut ctx.memory, [cx as u32, cy as u32])
+        .is_none()
+    {
         crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGING)", winpos);
     }
 }
@@ -236,7 +284,7 @@ pub fn window_pos_changing(ctx: &mut Context, hwnd: u32, winpos: u32) {
 /// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE (the
 /// state's SIZE_x, the client size) unless SWP_NOCLIENTSIZE, or on SWP_STATECHANGED. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
 pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
-    let Some(v) = crate::Ptr::<[u32; 7]>::new(winpos).read(&ctx.memory) else {
+    let Some(v) = read_window_pos(ctx, winpos) else {
         crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGED)", winpos);
         return;
     };

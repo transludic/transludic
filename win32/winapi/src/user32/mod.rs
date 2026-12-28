@@ -441,14 +441,15 @@ pub use wnd::*;
 // which take u32 and are what code inside winapi calls, stay where they were.
 mod wide;
 pub use wide::{
-    BroadcastSystemMessageA_POPS, BroadcastSystemMessageA_STUB, BroadcastSystemMessageA_stdcall,
-    BroadcastSystemMessageExA_POPS, BroadcastSystemMessageExA_STUB,
-    BroadcastSystemMessageExA_stdcall, BroadcastSystemMessageExW_POPS,
-    BroadcastSystemMessageExW_STUB, BroadcastSystemMessageExW_stdcall,
-    BroadcastSystemMessageW_POPS, BroadcastSystemMessageW_STUB, BroadcastSystemMessageW_stdcall,
-    CallNextHookEx_POPS, CallNextHookEx_STUB, CallNextHookEx_stdcall, CallWindowProcA_POPS,
-    CallWindowProcA_STUB, CallWindowProcA_stdcall, CallWindowProcW_POPS, CallWindowProcW_STUB,
-    CallWindowProcW_stdcall, CreateDialogIndirectParamA_POPS, CreateDialogIndirectParamA_STUB,
+    BeginPaint_POPS, BeginPaint_STUB, BeginPaint_stdcall, BroadcastSystemMessageA_POPS,
+    BroadcastSystemMessageA_STUB, BroadcastSystemMessageA_stdcall, BroadcastSystemMessageExA_POPS,
+    BroadcastSystemMessageExA_STUB, BroadcastSystemMessageExA_stdcall,
+    BroadcastSystemMessageExW_POPS, BroadcastSystemMessageExW_STUB,
+    BroadcastSystemMessageExW_stdcall, BroadcastSystemMessageW_POPS, BroadcastSystemMessageW_STUB,
+    BroadcastSystemMessageW_stdcall, CallNextHookEx_POPS, CallNextHookEx_STUB,
+    CallNextHookEx_stdcall, CallWindowProcA_POPS, CallWindowProcA_STUB, CallWindowProcA_stdcall,
+    CallWindowProcW_POPS, CallWindowProcW_STUB, CallWindowProcW_stdcall,
+    CreateDialogIndirectParamA_POPS, CreateDialogIndirectParamA_STUB,
     CreateDialogIndirectParamA_stdcall, CreateDialogIndirectParamW_POPS,
     CreateDialogIndirectParamW_STUB, CreateDialogIndirectParamW_stdcall, CreateDialogParamA_POPS,
     CreateDialogParamA_STUB, CreateDialogParamA_stdcall, CreateDialogParamW_POPS,
@@ -480,7 +481,7 @@ pub use wide::{
 };
 #[cfg(feature = "x64")]
 pub use wide::{
-    BroadcastSystemMessageA_win64, BroadcastSystemMessageExA_win64,
+    BeginPaint_win64, BroadcastSystemMessageA_win64, BroadcastSystemMessageExA_win64,
     BroadcastSystemMessageExW_win64, BroadcastSystemMessageW_win64, CallNextHookEx_win64,
     CallWindowProcA_win64, CallWindowProcW_win64, CreateDialogIndirectParamA_win64,
     CreateDialogIndirectParamW_win64, CreateDialogParamA_win64, CreateDialogParamW_win64,

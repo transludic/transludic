@@ -9,6 +9,7 @@ use runtime::{Cont, Context};
 use crate::{
     Ptr,
     dllexport::{Iptr, Uptr},
+    gdi32::HDC,
 };
 
 use super::{
@@ -681,4 +682,14 @@ pub fn CreateDialogParamW(
         dwInitParam.0 as u64,
         true,
     )
+}
+
+// Wine: dlls/win32u/dce.c NtUserBeginPaint
+#[win32_derive::dllexport(nolock)]
+pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: u32) -> HDC {
+    if ctx.cpu.long_mode() {
+        super::window::begin_paint64(ctx, hWnd, lpPaint)
+    } else {
+        super::window::BeginPaint(ctx, hWnd, Ptr::new(lpPaint))
+    }
 }

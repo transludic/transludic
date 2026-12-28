@@ -2017,6 +2017,47 @@ fn input_size(long_mode: bool) -> u32 {
     if long_mode { 40 } else { 28 }
 }
 
+/// TrackMouseEvent. Nothing is tracked: a TME_QUERY answers as with no request made (rows:
+/// "query.idle"), and any other request is TRUE with no WM_MOUSELEAVE or WM_MOUSEHOVER to follow
+/// (faked). A cbSize that isn't the program's TRACKMOUSEEVENT, 24 bytes for a 64-bit one and 16
+/// for a 32-bit one, is FALSE with ERROR_INVALID_PARAMETER (rows: "query cbsize",
+/// testdata/user32_64_input{,.w64}.wine.txt).
+// Microsoft: "TrackMouseEvent function", "TRACKMOUSEEVENT structure"
+#[win32_derive::dllexport(nolock)]
+pub fn TrackMouseEvent(ctx: &mut Context, lpEventTrack: u32) -> u32 {
+    const TME_QUERY: u32 = 0x4000_0000;
+    let long_mode = ctx.cpu.long_mode();
+    let size = if long_mode { 24 } else { 16 };
+    let Some([cb_size, flags]) = crate::Ptr::<[u32; 2]>::new(lpEventTrack).read(&ctx.memory) else {
+        crate::guest::bad_pointer("TrackMouseEvent", lpEventTrack);
+        return 0;
+    };
+    if cb_size != size {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if flags & TME_QUERY == 0 {
+        // (Issue 1031: unlogged.)
+        crate::faked::faked!(
+            "user32",
+            "TrackMouseEvent: no WM_MOUSELEAVE or WM_MOUSEHOVER is sent (TRUE)"
+        );
+        return 1;
+    }
+    // dwFlags, hwndTrack (8 bytes in a 64-bit program) and dwHoverTime: all zero.
+    let at = lpEventTrack.wrapping_add(4);
+    let written = if long_mode {
+        crate::Ptr::<[u32; 4]>::new(at).write(&mut ctx.memory, [0; 4])
+    } else {
+        crate::Ptr::<[u32; 3]>::new(at).write(&mut ctx.memory, [0; 3])
+    };
+    if written.is_none() {
+        crate::guest::bad_pointer("TrackMouseEvent", lpEventTrack);
+        return 0;
+    }
+    1
+}
+
 // Wine: dlls/win32u/input.c NtUserSendInput: a size other than sizeof(INPUT) and a count of 0
 // are ERROR_INVALID_PARAMETER, a NULL array ERROR_NOACCESS (all returning 0); INPUT_HARDWARE
 // stops there with ERROR_CALL_NOT_IMPLEMENTED; the result is how many were sent.

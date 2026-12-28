@@ -1777,7 +1777,8 @@ pub struct PAINTSTRUCT {
     reserved: [u32; 10],
 }
 
-#[win32_derive::dllexport(nolock)]
+/// BeginPaint into a 32-bit PAINTSTRUCT: the export of 32-bit programs (wide.rs), and what our
+/// own window procedures call with their 64 bytes, whatever the program's width.
 pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> HDC {
     // Wine: dlls/win32u/dce.c NtUserBeginPaint stores *ps (a bad pointer faults:
     // guest::bad_pointer); checked before anything is painted.
@@ -1801,6 +1802,43 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> H
     hdc
 }
 
+/// BeginPaint into a 64-bit program's PAINTSTRUCT, 72 bytes: hdc 0 (8), fErase 8, rcPaint 12,
+/// then fRestore, fIncUpdate and rgbReserved, all zero (testdata/user32_64_layout.w64.wine.txt).
+pub(crate) fn begin_paint64(ctx: &mut Context, hwnd: HWND, at: u32) -> HDC {
+    let out = Ptr::<[u32; 18]>::new(at);
+    if !out.valid(&ctx.memory) {
+        crate::guest::bad_pointer("BeginPaint", at);
+        return HDC::null();
+    }
+    let Some((hdc, rc, erase)) = super::paint::begin_paint(ctx, hwnd.to_raw()) else {
+        return HDC::null();
+    };
+    let handle = crate::guest::handle64(hdc);
+    let paint: [u32; 18] = [
+        handle as u32,
+        (handle >> 32) as u32,
+        erase as u32,
+        rc.left as u32,
+        rc.top as u32,
+        rc.right as u32,
+        rc.bottom as u32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let _ = out.write(&mut ctx.memory, paint); // (valid: checked above)
+    HDC::from_raw(hdc)
+}
+
+/// (A 64-bit program's PAINTSTRUCT has its hdc at 0 too, and nothing else is read.)
 #[win32_derive::dllexport(nolock)]
 pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bool {
     // Wine: dlls/win32u/dce.c NtUserEndPaint: NULL is FALSE; it reads ps->hdc (a bad pointer
