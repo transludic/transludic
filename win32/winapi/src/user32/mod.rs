@@ -317,6 +317,8 @@ mod tests_show_window_state;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
+mod tests_struct_wide;
+#[cfg(test)]
 mod tests_subtract_rect;
 #[cfg(test)]
 mod tests_sys_color_brush;

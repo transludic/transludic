@@ -1,0 +1,162 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7B2F0000: builtin
+parent made=1
+create child (thick frame)
+  minmax maxsize-parent=6,6 maxpos=-3,-3 mintrack-metric=-113,-28 maxtrack-metric=0,0
+  nccalcsize w=00000000:00000000
+  rect 110,110-210,190
+  posbits w=00000000:00000000
+  changing same_hwnd=1 after=00000000:00000000 x=0 y=0 cx=0 cy=0 flags=57
+  changed same_hwnd=1 after=00000000:00000000 x=10 y=10 cx=100 cy=80 flags=1857
+setwindowpos move and size
+  posbits w=00000000:00000000
+  changing same_hwnd=1 after=00000000:00000000 x=20 y=25 cx=120 cy=90 flags=0
+  minmax maxsize-parent=6,6 maxpos=-3,-3 mintrack-metric=-113,-28 maxtrack-metric=0,0
+  nccalcsize w=00000000:00000001
+  new 20,25-140,115
+  old 10,10-110,90
+  oldclient 13,13-107,87
+  lppos same_hwnd=1 after=00000000:00000000 x=20 y=25 cx=120 cy=90 flags=1804
+  changed same_hwnd=1 after=00000000:00000000 x=20 y=25 cx=120 cy=90 flags=4
+setwindowpos changing modified (cx+7, y+3)
+  posbits w=00000000:00000000
+  changing same_hwnd=1 after=00000000:00000000 x=20 y=25 cx=130 cy=95 flags=14
+  changed same_hwnd=1 after=00000000:00000000 x=20 y=28 cx=137 cy=95 flags=14
+  size 137,95
+setwindowpos nccalcsize modified (inflate -5)
+  nccalcsize w=00000000:00000001
+  new 20,25-160,125
+  old 20,28-157,123
+  oldclient 23,31-154,120
+  lppos same_hwnd=1 after=00000000:00000000 x=20 y=25 cx=140 cy=100 flags=1814
+  client 124,84 at +8,+8
+minmax read
+  minmax maxsize-parent=6,6 maxpos=-3,-3 mintrack-metric=-113,-28 maxtrack-metric=0,0
+  size 500,500
+minmax modified (max 200x150, min 60x50)
+  minmax maxsize-parent=6,6 maxpos=-3,-3 mintrack-metric=-113,-28 maxtrack-metric=0,0
+  size 200,150
+  minmax maxsize-parent=6,6 maxpos=-3,-3 mintrack-metric=-113,-28 maxtrack-metric=0,0
+  size 60,50
+style
+  stylechanging w=00000000:fffffff0 old=50040000 new=50800000
+  stylechanged w=00000000:fffffff0 old=50040000 new=50800000
+  set style prev=50040000 err=1234 now=50800000
+  stylechanging w=00000000:fffffff0 old=50800000 new=50000000
+  stylechanged w=00000000:fffffff0 old=50800000 new=50020000
+  modified style now=50020000
+  stylechanging w=00000000:ffffffec old=00000000 new=00000200
+  stylechanged w=00000000:ffffffec old=00000000 new=00000600
+  modified exstyle now=00000600
+help
+listbox owner-drawn
+  measure w=00000000:00000042 type=2 ctlid=00000042 item=00000000:ffffffff data=00000000:00000000
+  add 0 r=00000000:00000000 err=1234
+  compare w=00000000:00000042 type=2 ctlid=00000042 same_item=1 data1=00000000:00000500 data2=00000000:00000300
+  add 1 r=00000000:00000000 err=1234
+  add 2 r=00000000:00000001 err=1234
+  data 0 00000000:00000300
+  data 1 00000000:00000400
+  data 2 00000000:00000500
+  data 99 r=00000000:ffffffff err=585
+  gettext r=00000000:00000004 err=1234 value=00000000:00000300 next_byte=cc
+  gettextlen r=00000000:00000004
+  find_full r=00000000:00000001
+  find_low_only r=00000000:00000001
+  draw w=00000000:00000042 type=2 ctlid=00000042 item=00000000:00000000 action=1 state=0 same_item=1 has_dc=1 data=00000000:00000300
+  rcitem 0,0-120,17
+  setdata r=00000000:00000001 now=00000000:00000301
+  setdata_minus1 r=00000000:00000001 now=00000000:ffffffff
+  delete w=00000000:00000042 type=2 ctlid=00000042 item=1 same_item=1 data=00000000:00000400
+  deletestring r=00000000:00000002 deletes=1
+  delete w=00000000:00000042 type=2 ctlid=00000042 item=1 same_item=1 data=00000000:00000500
+  reset deletes=2
+combobox owner-drawn
+  measure w=00000000:ffffffff type=3 ctlid=ffffffff item=00000000:ffffffff data=00000000:00000000
+  measure w=00000000:ffffffff type=3 ctlid=ffffffff item=00000000:00000000 data=00000000:00000000
+  add 0 r=00000000:00000000 err=1234
+  compare w=00000000:ffffffff type=3 ctlid=ffffffff same_item=1 data1=00000000:00000500 data2=00000000:00000300
+  add 1 r=00000000:00000000 err=1234
+  add 2 r=00000000:00000001 err=1234
+  data 0 00000000:00000300
+  data 1 00000000:00000400
+  data 2 00000000:00000500
+  data 99 r=00000000:ffffffff err=585
+  gettext r=00000000:00000004 err=1234 value=00000000:00000300 next_byte=cc
+  gettextlen r=00000000:00000004
+  find_full r=00000000:00000001
+  find_low_only r=00000000:00000001
+  draw w=00000000:ffffffff type=3 ctlid=ffffffff item=00000000:ffffffff action=1 state=1000 same_item=1 has_dc=1 data=00000000:ffffffff
+  rcitem 3,3-100,20
+  setdata r=00000000:00000001 now=00000000:00000301
+  setdata_minus1 r=00000000:00000001 now=00000000:ffffffff
+  delete w=00000000:ffffffff type=3 ctlid=ffffffff item=1 same_item=1 data=00000000:00000400
+  deletestring r=00000000:00000002 deletes=1
+  delete w=00000000:ffffffff type=3 ctlid=ffffffff item=1 same_item=1 data=00000000:00000500
+  reset deletes=2
+listbox strings
+  setdata r=00000000:00000001 data=00000000:00000601
+  getselitems r=00000000:00000001 00000001 cccccccc
+  settabstops r=00000000:00000001
+  getitemrect r=00000000:00000001 left=0 top=0 width=120
+  gettext r=00000000:00000005 text=alpha
+button owner-drawn, id -1
+  draw w=00000000:ffffffff type=4 ctlid=ffffffff item=00000000:00000000 action=1 state=0 same_item=1 has_dc=1 data=00000000:00000000
+  rcitem 0,0-40,20
+static colour
+  ctlcolorstatic l_is_child=1 w_nonzero=1 w_sign_extended=1
+static.setimage prev=00000000:00000000 err=1234
+static.getimage is_bitmap=1
+static.setimage prev_is_bitmap=1
+static.seticon prev=00000000:00000000
+static.geticon is_icon=1
+button.setimage prev=00000000:00000000
+button.getimage is_bitmap=1
+edit
+  setsel r=00000000:00000001
+  getsel r=00000000:00030001 start=1 end=3
+  replacesel r=00000000:00000001 text_start=lXYe one
+  getline r=00000000:00000008 text=line two after=cc
+  settabstops r=00000000:00000001
+  formatrect 5,6-150,70
+  gethandle nonzero=1
+  gethandle text=lXYe
+  wordbreakproc is_set=1
+text
+  gettext 0 r=00000000:00000000 err=1234 bytes cc cc cc cc cc cc
+  gettext 1 r=00000000:00000000 err=1234 bytes 00 cc cc cc cc cc
+  gettext 4 r=00000000:00000003 err=1234 bytes 68 65 6c 00 cc cc
+  gettext 8 r=00000000:00000005 err=1234 bytes 68 65 6c 6c 6f 00
+  settext_null r=00000000:00000001 err=1234 len=0
+notify.same_thread r=00000000:00000a0a err=1234 calls=1 w=00000000:00000089 idfrom=00000000:00000088 code=fffffff4 from_same=1 lp_same=1
+copydata.same_thread r=00000000:00000b0b err=1234 calls=1 w_is_sender=1 data=00000000:00000099 cb=5 lp_same=1 data_same=1
+copydata.same_thread.empty r=00000000:00000b0b err=1234 calls=1 cb=0 data_null=1
+notify.other_thread r=00000000:00000a0a err=1234 calls=1 w=00000000:00000089 idfrom=00000000:00000088 code=fffffff4 from_same=1 lp_same=1
+copydata.other_thread r=00000000:00000b0b err=1234 calls=1 w_is_sender=1 data=00000000:00000099 cb=5 lp_same=0 data_same=0
+copydata.other_thread.empty r=00000000:00000b0b err=1234 calls=1 cb=0 data_null=1
+dialog template id ffff, 6 bytes of data
+  item create param_null=0 in_template=1 offset=48 hmenu=00000000:0000ffff
+  item words 0006 1111 2222
+  made=1 err=578 item=1
+  getdlgctrlid=0000ffff gwlp_id=00000000:0000ffff getdlgitem_finds=0
+dialog templateex id ffffffff
+  item create param_null=0 in_template=1 offset=62 hmenu=00000000:ffffffff
+  item words 0004 3333 4444
+  made=1 err=578 item=1
+  getdlgctrlid=ffffffff gwlp_id=00000000:ffffffff getdlgitem_finds=1
+dialog templateex id 89abcdef
+  item create param_null=0 in_template=1 offset=62 hmenu=00000000:89abcdef
+  item words 0004 3333 4444
+  made=1 err=578 item=1
+  getdlgctrlid=89abcdef gwlp_id=00000000:89abcdef getdlgitem_finds=1
+mdi
+  client made=1 err=578
+  mdi create mdis=1
+  mdi lparam=00000000:0000feed same_struct=0 title=one x=0 cx_is_cs=1 style=00000000
+  mdicreate r_is_child=1 err=578 id=00000000:00000100
+  mdi create mdis=1
+  mdi lparam=00000000:0000bead same_struct=0 title=two x=0 cx_is_cs=1 style=00000000
+  createmdiwindow r_is_child=1 err=578 id=00000000:00000101
+  mdigetactive r_is_last=1 zoomed=0
+  mdidestroy r=00000000:00000000 gone=1
+done

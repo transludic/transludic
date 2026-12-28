@@ -3,7 +3,9 @@
 //! GetRawInputDeviceList's error checks: Wine's dlls/user32/tests/input.c
 //! test_GetRawInputDeviceList (input.c:2003-2030).
 //!
-//! Not asserted: the rows of the WH_KEYBOARD_LL, WH_KEYBOARD and WH_MOUSE hooks (never called
+//! TrackMouseEvent: its cbSize check and the query with nothing tracked.
+//!
+//! Not asserted: TrackMouseEvent's rows of a request (nothing is tracked), the rows of the WH_KEYBOARD_LL, WH_KEYBOARD and WH_MOUSE hooks (never called
 //! here), the messages' and keyboard raw data's extra info (not kept), and the 32-bit
 //! "rawinput buffer" rows (recorded under WoW64, see tests_raw_input_buffer.rs).
 
@@ -481,6 +483,72 @@ fn mouse_hook_struct_32() {
 fn mouse_hook_struct_64() {
     in_own_process(concat!(module_path!(), "::mouse_hook_struct_64"), || {
         mouse_hook_struct(true)
+    });
+}
+
+/// TrackMouseEvent's cbSize check and TME_QUERY, rows "query cbsize" and "query.idle".
+fn track_mouse_event(long: bool) {
+    const TME_QUERY: u32 = 0x4000_0000;
+    let mut ctx = context();
+    let ctx = &mut ctx;
+    set_width(ctx, long);
+    let size: u32 = if long { 24 } else { 16 };
+
+    let rows: Vec<&str> = file(long)
+        .lines()
+        .skip_while(|l| *l != "trackmouseevent")
+        .map(str::trim_start)
+        .take_while(|l| !l.starts_with("query.idle"))
+        .filter(|l| l.starts_with("query cbsize "))
+        .collect();
+    assert_eq!(rows.len(), 7);
+    for row in rows {
+        let number = row
+            .split_whitespace()
+            .nth(2)
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("{row}"));
+        let ok = row.contains(" r=1 ");
+        let code = row
+            .split_once("err=")
+            .and_then(|(_, e)| u32::from_str_radix(e, 16).ok())
+            .unwrap_or_else(|| panic!("{row}"));
+        crate::guest::write_bytes(&mut ctx.memory, BUF, &[0; 32]);
+        ctx.memory.write::<[u32; 2]>(BUF, [number, TME_QUERY]);
+        clear_error();
+        assert_eq!(TrackMouseEvent(ctx, BUF) != 0, ok, "{row}");
+        assert_eq!(error(ctx), code, "{row}");
+    }
+
+    let row = recorded(long, "trackmouseevent", "query.idle ");
+    assert!(row.contains("flags=0 track=none hover=0"), "{row}");
+    crate::guest::write_bytes(&mut ctx.memory, BUF, &[0xcc; 32]);
+    ctx.memory.write::<[u32; 2]>(BUF, [size, TME_QUERY]);
+    clear_error();
+    assert_eq!(TrackMouseEvent(ctx, BUF), 1, "{row}");
+    assert_eq!(error(ctx), 0x1234, "{row}");
+    assert_eq!(ctx.memory.read::<[u32; 2]>(BUF), [size, 0]);
+    // hwndTrack (8 bytes in a 64-bit program) and dwHoverTime.
+    let rest: [u8; 12] = ctx.memory.read(BUF + 8);
+    let len = if long { 12 } else { 8 };
+    assert!(rest.iter().take(len).all(|&b| b == 0), "{rest:x?}");
+    // Nothing is stored past the structure's last field.
+    let end = if long { BUF + 20 } else { BUF + 16 };
+    assert_eq!(ctx.memory.read::<u32>(end), 0xcccc_cccc);
+}
+
+#[test]
+fn track_mouse_event_32() {
+    in_own_process(concat!(module_path!(), "::track_mouse_event_32"), || {
+        track_mouse_event(false)
+    });
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn track_mouse_event_64() {
+    in_own_process(concat!(module_path!(), "::track_mouse_event_64"), || {
+        track_mouse_event(true)
     });
 }
 
