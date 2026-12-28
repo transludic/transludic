@@ -163,12 +163,7 @@ impl Table {
     }
 
     fn algorithm(&self, handle: Uptr) -> Result<Algorithm, u32> {
-        if (1..0x1000).contains(&handle.0) {
-            crate::faked::faked!(
-                "bcrypt",
-                "algorithm pseudo-handles (BCRYPT_*_ALG_HANDLE) are invalid handles"
-            );
-        }
+        note_pseudo_handle(handle);
         match self.objects.get(&number(handle)) {
             Some(Object::Algorithm(algorithm)) => Ok(*algorithm),
             _ => Err(STATUS_INVALID_HANDLE),
@@ -188,6 +183,25 @@ impl Table {
             _ => Err(STATUS_INVALID_HANDLE),
         }
     }
+}
+
+/// Logs a BCRYPT_*_ALG_HANDLE, which the table doesn't have.
+fn note_pseudo_handle(handle: Uptr) {
+    if (1..0x1000).contains(&handle.0) {
+        crate::faked::faked!(
+            "bcrypt",
+            "algorithm pseudo-handles (BCRYPT_*_ALG_HANDLE) are invalid handles"
+        );
+    }
+}
+
+/// STATUS_NOT_SUPPORTED for a property we don't set on the object.
+fn unsettable() -> u32 {
+    crate::faked::faked!(
+        "bcrypt",
+        "BCryptSetProperty: only ChainingMode and MessageBlockLength of AES, and a key's IV"
+    );
+    STATUS_NOT_SUPPORTED
 }
 
 fn status(result: Result<(), u32>) -> u32 {
@@ -311,8 +325,11 @@ fn property(object: &Object, name: &str, pointer_size: u32) -> Option<Vec<u8>> {
         bytes.resize(64, 0);
         bytes
     };
-    let cfb_segment =
-        |modes: Modes| (modes.chaining == Chaining::Cfb).then(|| dword(modes.segment));
+    // The default, 1, in the modes that don't use it.
+    let block_length = |modes: Modes| match modes.chaining {
+        Chaining::Cfb => dword(modes.segment),
+        _ => dword(1),
+    };
     match object {
         Object::Algorithm(Algorithm::Hash { alg, .. }) => match name {
             "AlgorithmName" => Some(wide_bytes(alg.name())),
@@ -325,13 +342,15 @@ fn property(object: &Object, name: &str, pointer_size: u32) -> Option<Vec<u8>> {
             "AlgorithmName" => Some(wide_bytes("AES")),
             "ObjectLength" => Some(dword(KEY_OBJECT)),
             "BlockLength" => Some(dword(16)),
+            // "An array of DWORDs" (CNG Property Identifiers): AES has the one block length.
+            "BlockSizeList" => Some(dword(16)),
             "ChainingMode" => Some(mode(*modes)),
             // BCRYPT_KEY_LENGTHS_STRUCT: minimum, maximum, step, in bits.
             "KeyLengths" => Some([128u32, 256, 64].into_iter().flat_map(dword).collect()),
             // BCRYPT_AUTH_TAG_LENGTHS_STRUCT, in bytes.
             "AuthTagLength" => (modes.chaining == Chaining::Gcm)
                 .then(|| [12u32, 16, 1].into_iter().flat_map(dword).collect()),
-            "MessageBlockLength" => cfb_segment(*modes),
+            "MessageBlockLength" => Some(block_length(*modes)),
             _ => None,
         },
         Object::Algorithm(Algorithm::Rng) => match name {
@@ -350,7 +369,7 @@ fn property(object: &Object, name: &str, pointer_size: u32) -> Option<Vec<u8>> {
             "BlockLength" => Some(dword(16)),
             "ChainingMode" => Some(mode(key.modes)),
             "KeyLength" | "KeyStrength" => Some(dword(key.bits)),
-            "MessageBlockLength" => cfb_segment(key.modes),
+            "MessageBlockLength" => Some(block_length(key.modes)),
             "ProviderHandle" => Some(handle(key.provider)),
             _ => None,
         },
@@ -365,6 +384,7 @@ fn get_property(
     out_len: u32,
     result: u32,
 ) -> Result<(), u32> {
+    note_pseudo_handle(object);
     let pointer_size = guest::ptr_size(ctx);
     let bytes = {
         let table = table();
@@ -374,7 +394,14 @@ fn get_property(
             .ok_or(STATUS_INVALID_HANDLE)?;
         require(name != 0 && result != 0, STATUS_INVALID_PARAMETER)?;
         let name = wide_string(ctx, name).ok_or(STATUS_INVALID_PARAMETER)?;
-        property(object, &name, pointer_size).ok_or(STATUS_NOT_SUPPORTED)?
+        let Some(bytes) = property(object, &name, pointer_size) else {
+            crate::faked::faked!(
+                "bcrypt",
+                "BCryptGetProperty: a property the object doesn't have here"
+            );
+            return Err(STATUS_NOT_SUPPORTED);
+        };
+        bytes
     };
     // A property is at most 64 bytes.
     let need = bytes.len() as u32;
@@ -420,6 +447,7 @@ fn set_chain(ctx: &Context, key: &mut Key, value: u32, len: u32) -> Result<(), u
 }
 
 fn set_property(ctx: &Context, object: Uptr, name: u32, value: u32, len: u32) -> Result<(), u32> {
+    note_pseudo_handle(object);
     let mut table = table();
     let object = table
         .objects
@@ -430,12 +458,12 @@ fn set_property(ctx: &Context, object: Uptr, name: u32, value: u32, len: u32) ->
         Object::Algorithm(Algorithm::Aes(modes)) => modes,
         Object::Key(key) if name == "IV" => return set_chain(ctx, key, value, len),
         Object::Key(key) => &mut key.modes,
-        _ => return Err(STATUS_NOT_SUPPORTED),
+        _ => return Err(unsettable()),
     };
     match name.as_str() {
         "ChainingMode" => set_chaining(ctx, modes, value),
         "MessageBlockLength" => set_segment(ctx, modes, value, len),
-        _ => Err(STATUS_NOT_SUPPORTED),
+        _ => Err(unsettable()),
     }
 }
 
