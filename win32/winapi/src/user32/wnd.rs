@@ -515,6 +515,14 @@ fn call_wndproc_unrecorded(
     let kind = MSG_KIND.with(|k| k.take());
     // (The builtin controls' procedures, some of them hidden code, take and return 32 bits.)
     if let Some(r) = super::controls::dispatch(ctx, wndproc, hwnd, msg, w as u32, l as u32, kind) {
+        // LB_ADDSTRING, LB_INSERTSTRING, LB_SETITEMDATA and the CB_ ones, whose lParam may be
+        // the item's data.
+        if l > u64::from(u32::MAX) && matches!(msg, 0x180 | 0x181 | 0x19a | 0x143 | 0x14a | 0x151) {
+            crate::faked::faked!(
+                "user32",
+                "list and combo box item data is the low 32 bits of a 64-bit program's value"
+            );
+        }
         return super::wide::builtin_result(r);
     }
     if wndproc == 0 {
