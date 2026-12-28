@@ -268,12 +268,13 @@ fn create_loaded_bitmap(
         let Ok(alloc_u32) = u32::try_from(alloc_len) else {
             return HANDLE::null();
         };
-        let at = kernel32::VirtualAlloc(
+        let at = kernel32::virtual_alloc_ex(
             ctx,
             crate::Ptr::new(0),
             alloc_u32,
             MEM_COMMIT_RESERVE,
             PAGE_READWRITE,
+            false,
         );
         if at == 0 {
             return HANDLE::null();

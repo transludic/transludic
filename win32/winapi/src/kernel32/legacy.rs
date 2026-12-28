@@ -16,7 +16,7 @@ use crate::Ptr;
 /// moveable block with LMEM_MOVEABLE; hMem 0 is ERROR_INVALID_HANDLE (issue 1133).
 // Wine: dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport(nolock)]
-pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u32 {
+pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, #[size_t] uBytes: u32, uFlags: u32) -> u32 {
     super::hlocal::local_realloc(ctx, hMem, uBytes, uFlags)
 }
 

@@ -67,13 +67,15 @@ fn bad_ptr(ctx: &Context, p: u32, n: u32) -> bool {
     p == 0 || (p as usize).saturating_add(n as usize) > ctx.memory.bytes.len()
 }
 
+// Wine: its recorded behaviour for a size of 4 GB or more (testdata/sizes_more.w64.wine.txt).
 #[win32_derive::dllexport]
-pub fn IsBadReadPtr(ctx: &mut Context, lp: u32, ucb: u32) -> bool {
+pub fn IsBadReadPtr(ctx: &mut Context, lp: u32, #[size_t] ucb: u32) -> bool {
     ucb != 0 && bad_ptr(ctx, lp, ucb)
 }
 
+// Wine: its recorded behaviour for a size of 4 GB or more (testdata/sizes_more.w64.wine.txt).
 #[win32_derive::dllexport]
-pub fn IsBadWritePtr(ctx: &mut Context, lp: u32, ucb: u32) -> bool {
+pub fn IsBadWritePtr(ctx: &mut Context, lp: u32, #[size_t] ucb: u32) -> bool {
     ucb != 0 && bad_ptr(ctx, lp, ucb)
 }
 
@@ -109,13 +111,13 @@ fn bad_string(ctx: &Context, p: u32, max: u32, unit: u32) -> bool {
 
 // Wine: dlls/kernel32/virtual.c IsBadStringPtrA
 #[win32_derive::dllexport]
-pub fn IsBadStringPtrA(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
+pub fn IsBadStringPtrA(ctx: &mut Context, lpsz: u32, #[size_t] ucchMax: u32) -> bool {
     bad_string(ctx, lpsz, ucchMax, 1)
 }
 
 // Wine: dlls/kernelbase/memory.c IsBadStringPtrW
 #[win32_derive::dllexport]
-pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
+pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, #[size_t] ucchMax: u32) -> bool {
     bad_string(ctx, lpsz, ucchMax, 2)
 }
 
@@ -1235,6 +1237,7 @@ pub fn GetComputerNameW(ctx: &mut Context, lpBuffer: u32, nSize: Ptr<u32>) -> bo
     true
 }
 
+// Wine: include/winbase.h declares both sizes PSIZE_T, of the caller's width.
 #[win32_derive::dllexport]
 pub fn GetProcessWorkingSetSize(
     ctx: &mut Context,
@@ -1242,8 +1245,14 @@ pub fn GetProcessWorkingSetSize(
     lpMinimum: u32,
     lpMaximum: u32,
 ) -> bool {
-    ctx.memory.write::<u32>(lpMinimum, 200 << 10);
-    ctx.memory.write::<u32>(lpMaximum, 1380 << 10);
+    // PSIZE_T: 8 bytes each for a 64-bit program.
+    if ctx.cpu.long_mode() {
+        crate::guest::write_ptr(ctx, lpMinimum, 200 << 10);
+        crate::guest::write_ptr(ctx, lpMaximum, 1380 << 10);
+    } else {
+        ctx.memory.write::<u32>(lpMinimum, 200 << 10);
+        ctx.memory.write::<u32>(lpMaximum, 1380 << 10);
+    }
     true
 }
 
@@ -1406,8 +1415,8 @@ pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMa
 
 /// GetProcessAffinityMask: the one processor GetSystemInfo reports, for this process and its
 /// children. A handle that is no process is ERROR_INVALID_HANDLE and writes nothing.
-// Microsoft: "GetProcessAffinityMask function" (both masks are DWORD_PTR); Wine: its recorded
-// behaviour (testdata/affinity.wine.txt, the same in both widths).
+// Wine: its recorded behaviour (testdata/affinity.wine.txt, the same in both widths); both masks
+// are of the caller's pointer width.
 #[win32_derive::dllexport]
 pub fn GetProcessAffinityMask(
     ctx: &mut Context,

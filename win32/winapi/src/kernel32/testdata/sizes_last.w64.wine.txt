@@ -1,0 +1,55 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 00006F7BC6BD0000: builtin
+# ntdll: build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 00006F7BC6D30000: builtin
+VirtualProtect of a reservation of 0x3000, 0x1000 bytes: 0, last error 1e7
+VirtualProtect of a reservation of 0x3000, 0x3000 bytes: 0, last error 1e7
+VirtualProtect of a reservation of 0x3000, 0x3001 bytes: 0, last error 57
+VirtualProtect of a reservation of 0x3000, 0x4000 bytes: 0, last error 57
+VirtualProtect of a reservation of 0x3000, 0x100000 bytes: 0, last error 57
+VirtualProtect of a reservation with its first page committed, 0x1000 bytes: 1, last error deadbeef
+VirtualProtect of a reservation with its first page committed, 0x3000 bytes: 0, last error 1e7
+VirtualProtect of a reservation with its first page committed, 0x3001 bytes: 0, last error 57
+VirtualProtect of a reservation with its first page committed, 0x4000 bytes: 0, last error 57
+VirtualProtect of a reservation with its first page committed, 0x100000 bytes: 0, last error 57
+VirtualAlloc of 0x1000, type 0x0: 0, last error 57
+VirtualAlloc of 0x1000, type 0x10: 0, last error 57
+VirtualAlloc of 0x1000, type 0x4000: 0, last error 57
+VirtualAlloc of 0x1000, type 0x8000: 0, last error 57
+VirtualAlloc of 0x1000, type 0x1000: 1, last error deadbeef
+VirtualAlloc of 0x1000, type 0x2000: 1, last error deadbeef
+VirtualAlloc of 0x7ffffffe0000, type 0x0: 0, last error 57
+VirtualAlloc of 0x7ffffffe0000, type 0x10: 0, last error 57
+VirtualAlloc of 0x7ffffffe0000, type 0x4000: 0, last error 57
+VirtualAlloc of 0x7ffffffe0000, type 0x8000: 0, last error 57
+VirtualAlloc of 0x100000010, type 0x0: 0, last error 57
+VirtualAlloc of 0x100000010, type 0x10: 0, last error 57
+VirtualAlloc of 0x100000010, type 0x4000: 0, last error 57
+VirtualAlloc of 0x100000010, type 0x8000: 0, last error 57
+VirtualAlloc of 0x7fff000000000010, type 0x0: 0, last error 57
+VirtualAlloc of 0x7fff000000000010, type 0x10: 0, last error 57
+VirtualAlloc of 0x7fff000000000010, type 0x4000: 0, last error 57
+VirtualAlloc of 0x7fff000000000010, type 0x8000: 0, last error 57
+VirtualAlloc of 0xffffffffffffffff, type 0x0: 0, last error 57
+VirtualAlloc of 0xffffffffffffffff, type 0x10: 0, last error 57
+VirtualAlloc of 0xffffffffffffffff, type 0x4000: 0, last error 57
+VirtualAlloc of 0xffffffffffffffff, type 0x8000: 0, last error 57
+VirtualAlloc of 0x7ffffffe0000, commit in a reservation: 0, last error 57
+VirtualAlloc of 0x100000010, commit in a reservation: 0, last error 1e7
+VirtualAlloc of 0x7fff000000000010, commit in a reservation: 0, last error 57
+VirtualAlloc of 0xffffffffffffffff, commit in a reservation: 0, last error 57
+VirtualAlloc of 0x7ffffffe0000, type 0 in a reservation: 0, last error 57
+VirtualAlloc of 0x100000010, type 0 in a reservation: 0, last error 57
+VirtualAlloc of 0x7fff000000000010, type 0 in a reservation: 0, last error 57
+VirtualAlloc of 0xffffffffffffffff, type 0 in a reservation: 0, last error 57
+NtMapViewOfSection at offset 0x0, protection 0x4: 0
+NtMapViewOfSection at offset 0x0, protection 0x77: c0000045
+NtMapViewOfSection at offset 0x0, protection 0x0: c0000045
+NtMapViewOfSection at offset 0x100, protection 0x4: c0000220
+NtMapViewOfSection at offset 0x100, protection 0x77: c0000220
+NtMapViewOfSection at offset 0x100, protection 0x0: c0000220
+NtMapViewOfSection of a bad handle at offset 0x0, protection 0x4: c0000008
+NtMapViewOfSection of a bad handle at offset 0x0, protection 0x77: c0000045
+NtMapViewOfSection of a bad handle at offset 0x0, protection 0x0: c0000045
+NtMapViewOfSection of a bad handle at offset 0x100, protection 0x4: c0000220
+NtMapViewOfSection of a bad handle at offset 0x100, protection 0x77: c0000220
+NtMapViewOfSection of a bad handle at offset 0x100, protection 0x0: c0000220

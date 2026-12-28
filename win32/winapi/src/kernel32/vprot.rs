@@ -150,7 +150,14 @@ pub fn decommit(addr: u32, size: u32) -> Result<(), u32> {
         }
         Some(0..len)
     } else {
-        page_span(base, len, addr, size)
+        let span = page_span(base, len, addr, size);
+        // Past the allocation's end: ERROR_INVALID_PARAMETER and nothing changes (testdata/
+        // sizes_plain.wine.txt "NtFreeVirtualMemory decommit of 0x100000: 0xc000001a"). A
+        // heap's segments may run on past it, as for `protect`.
+        if span.is_none() && !region.heap {
+            return Err(87);
+        }
+        span
     };
     if let Some(pages) = span.and_then(|s| region.pages.get_mut(s)) {
         pages.fill(0);
@@ -164,8 +171,10 @@ pub fn released(base: u32) {
 }
 
 /// VirtualProtect of `size` bytes at `addr` inside a reservation: the first page's protection
-/// before, or ERROR_INVALID_ADDRESS (487) when a page in the range isn't committed or the range
-/// runs past the reservation. None outside one.
+/// before, ERROR_INVALID_ADDRESS (487) when a page in the range isn't committed, or
+/// ERROR_INVALID_PARAMETER (87) when the range runs past the reservation, whether its pages are
+/// committed or not (testdata/sizes_last.wine.txt "VirtualProtect of a reservation of 0x3000,
+/// 0x3001 bytes: 0, last error 57"). None outside one.
 pub fn protect(addr: u32, size: u32, prot: u32) -> Option<Result<u32, u32>> {
     let mut r = regions();
     let base = region_of(&r, addr)?;
@@ -186,7 +195,7 @@ pub fn protect(addr: u32, size: u32, prot: u32) -> Option<Result<u32, u32>> {
     let Some(pages) =
         page_span(base, region.pages.len(), addr, size).and_then(|s| region.pages.get_mut(s))
     else {
-        return Some(Err(487));
+        return Some(Err(87));
     };
     if pages.contains(&0) {
         return Some(Err(487));
@@ -347,7 +356,7 @@ mod tests {
         assert_eq!(protect(base + 0x1000, 0x1000, 0x02), Some(Ok(0x04)));
         assert_eq!(query(base + 0x1000).unwrap().size, 0x1000);
         assert_eq!(protect(base, 0x2000, 0x02), Some(Err(487)));
-        assert_eq!(protect(base + 0x3000, 0x2000, 0x02), Some(Err(487)));
+        assert_eq!(protect(base + 0x3000, 0x2000, 0x02), Some(Err(87)));
         assert_eq!(decommit(base + 0x2000, 0x1000), Ok(()));
         assert_eq!(query(base + 0x2000).unwrap().state, MEM_RESERVE);
         assert_eq!(decommit(base + 0x1000, 0), Err(487));

@@ -350,6 +350,8 @@ mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_initonce_word;
+#[cfg(test)]
 mod tests_k32byhandle;
 #[cfg(test)]
 mod tests_k32byhandle2;
@@ -537,6 +539,22 @@ mod tests_vq;
 mod tests_w64_programs;
 #[cfg(test)]
 mod tests_w64_review1;
+#[cfg(all(test, feature = "x64"))]
+mod tests_w64_sizes;
+#[cfg(test)]
+mod tests_w64_sizes_r1;
+#[cfg(test)]
+mod tests_w64_sizes_r1_plain;
+#[cfg(test)]
+mod tests_w64_sizes_r2;
+#[cfg(test)]
+mod tests_w64_sizes_r3;
+#[cfg(test)]
+mod tests_w64_sizes_r4;
+#[cfg(test)]
+mod tests_w64_sizes_r5;
+#[cfg(all(test, feature = "x64"))]
+mod tests_w64_structs2;
 #[cfg(test)]
 mod tests_waits_tagged;
 #[cfg(all(test, feature = "x64"))]

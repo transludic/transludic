@@ -311,11 +311,61 @@ fn find_aligned(mappings: &runtime::Mappings, size: u64) -> Option<u32> {
 pub fn VirtualAlloc(
     ctx: &mut Context,
     lpAddress: Ptr<()>,
-    dwSize: u32,
+    #[size_t] dwSize: u32,
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
     flProtect: u32,         /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
+    // A 64-bit program's size past 4 GB (testdata/huge_sizes.w64.wine.txt "VirtualAlloc
+    // reserve huge: 0, last error 87", "commit", "max").
+    let size = crate::whole_size(ctx, 1, dwSize);
+    if ctx.cpu.long_mode() && dwSize == u32::MAX {
+        let error = refused_alloc_error(lpAddress.addr, _flAllocationType, flProtect, size);
+        kernel32::set_last_error(error);
+        return 0;
+    }
     virtual_alloc_ex(ctx, lpAddress, dwSize, _flAllocationType, flProtect, false)
+}
+
+/// A protection VirtualAlloc refuses at `addr`: one base protection, no write-copy
+/// (virtual.c test_VirtualAlloc_protection, 3773-3774); a commit inside a mapped view (not
+/// VirtualAlloc's memory) may ask for write-copy (virtual.c 4371-4378).
+// Wine: dlls/ntdll/unix/virtual.c allocate_virtual_memory (a new reservation refuses
+// VPROT_WRITECOPY) and set_protection (a commit refuses it only in a valloc view).
+fn alloc_protection(addr: u32, ty: u32, prot: u32) -> (bool, bool) {
+    let commit_in_view = addr != 0
+        && ty & super::vprot::MEM_RESERVE == 0
+        && super::vprot::query(addr).is_none()
+        && kernel32::mappings().find(addr).is_some();
+    let valid = if commit_in_view {
+        super::vprot::valid_mapped_protection(prot)
+    } else {
+        super::vprot::valid_protection(prot)
+    };
+    (valid, commit_in_view)
+}
+
+/// The error of an allocation of 4 GB or more: a bad protection and a type that neither reserves
+/// nor commits are ERROR_INVALID_PARAMETER (testdata/sizes_order.w64.wine.txt "VirtualAlloc big,
+/// protection 0: 0, last error 87"; sizes_last.w64.wine.txt "VirtualAlloc of 0x100000010, type
+/// 0x0: 0, last error 57"), and so is a range past the user address space, before a taken address
+/// ("0x7ffffffe0000, commit in a reservation: 0, last error 57", "0x100000010": 1e7); else the
+/// size answers.
+pub(super) fn refused_alloc_error(addr: u32, ty: u32, prot: u32, size: u64) -> u32 {
+    /// MEM_COMMIT, MEM_RESERVE, MEM_RESET, MEM_RESET_UNDO.
+    const TYPES: u32 = 0x1000 | 0x2000 | 0x8_0000 | 0x100_0000;
+    /// The end of a 64-bit program's addresses (GetSystemInfo's last one is 0x7ffffffeffff).
+    const USER_END: u64 = 0x7fff_ffff_0000;
+    if !alloc_protection(addr, ty, prot).0 || ty & TYPES == 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    if addr != 0 && u64::from(addr).saturating_add(size) > USER_END {
+        return 87;
+    }
+    let taken = addr != 0 && kernel32::mappings().find(addr).is_some();
+    if taken {
+        return 487; // ERROR_INVALID_ADDRESS
+    }
+    super::system::refused_size_error(size)
 }
 
 /// VirtualAlloc; with `new_only`, an address inside a mapping is ERROR_INVALID_ADDRESS instead
@@ -343,22 +393,9 @@ pub(crate) fn virtual_alloc_ex(
         kernel32::set_last_error(87);
         return 0;
     }
-    // One base protection, no write-copy (virtual.c test_VirtualAlloc_protection, 3773-3774):
-    // ERROR_INVALID_PARAMETER. A commit inside a mapped view (not VirtualAlloc's memory) may ask
-    // for write-copy (virtual.c 4371-4378). Wine: dlls/ntdll/unix/virtual.c
-    // allocate_virtual_memory (a new reservation refuses VPROT_WRITECOPY) and set_protection (a
-    // commit refuses it only in a valloc view).
-    let commit_in_view = lpAddress.addr != 0
-        && _flAllocationType & super::vprot::MEM_RESERVE == 0
-        && super::vprot::query(lpAddress.addr).is_none()
-        && kernel32::mappings().find(lpAddress.addr).is_some();
-    let valid = if commit_in_view {
-        super::vprot::valid_mapped_protection(flProtect)
-    } else {
-        super::vprot::valid_protection(flProtect)
-    };
+    let (valid, commit_in_view) = alloc_protection(lpAddress.addr, _flAllocationType, flProtect);
     if !valid {
-        kernel32::set_last_error(87);
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
     // A commit inside a view of a file: its pages are the file's, already committed
@@ -544,30 +581,50 @@ pub(crate) fn reserve_aligned(
 // STATUS_INVALID_PARAMETER: ERROR_INVALID_PARAMETER with nothing freed).
 #[win32_derive::dllexport(nolock)]
 pub fn VirtualFree(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     lpAddress: Ptr<()>,
-    _dwSize: u32,
+    #[size_t] _dwSize: u32,
     dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
+    let size = crate::whole_size(ctx, 1, _dwSize);
+    virtual_free(lpAddress.addr, size, dwFreeType)
+}
+
+/// VirtualFree's work on values, `size` whole. A decommit past the end of its allocation, or a
+/// release with a size, is ERROR_INVALID_PARAMETER; a decommit of free memory
+/// ERROR_INVALID_ADDRESS (testdata/sizes_more.w64.wine.txt "VirtualFree release low 16: 0,
+/// last error 87", "decommit of free memory low 16: 0, last error 487"; sizes_plain.wine.txt
+/// "VirtualFree release of 0x3000: 0, last error 87").
+pub(crate) fn virtual_free(addr: u32, size: u64, ty: u32) -> bool {
     const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
-    if dwFreeType == MEM_DECOMMIT {
+    if ty == MEM_DECOMMIT {
+        // A size whose range wraps the address space decommits as 0 does (testdata/
+        // huge_sizes.w64.wine.txt "VirtualFree decommit max: not 0").
+        let size = super::system::free_size(addr, size, ty);
+        let error = if super::vprot::query(addr).is_some() {
+            super::vprot::decommit(addr, size).err()
+        } else if kernel32::mappings().find(addr).is_none() {
+            Some(487) // ERROR_INVALID_ADDRESS
+        } else {
+            (size == u32::MAX).then_some(87)
+        };
         // The memory stays usable here; VirtualQuery reports the pages reserved.
-        if let Err(e) = super::vprot::decommit(lpAddress.addr, _dwSize) {
+        if let Some(e) = error {
             kernel32::set_last_error(e);
             return false;
         }
         return true;
     }
-    if dwFreeType != MEM_RELEASE {
+    if ty != MEM_RELEASE || size != 0 {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
     let mut k = kernel32::mappings();
-    let released = k.remove(lpAddress.addr, "VirtualAlloc");
+    let released = k.remove(addr, "VirtualAlloc");
     if released {
-        super::vprot::released(lpAddress.addr);
+        super::vprot::released(addr);
     }
     released
 }

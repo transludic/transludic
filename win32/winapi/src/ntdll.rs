@@ -100,7 +100,7 @@ pub fn NtQuerySection(
     handle: HANDLE,
     info_class: u32,
     info: u32,
-    len: u32,
+    #[size_t] len: u32,
     ret_len: u32,
 ) -> u32 {
     crate::kernel32::nt_query_section(ctx, handle, info_class, info, len, ret_len)

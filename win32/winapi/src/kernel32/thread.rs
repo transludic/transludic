@@ -824,7 +824,7 @@ pub fn CreateRemoteThread(
     ctx: &mut Context,
     hProcess: u32,
     lpThreadAttributes: Ptr<()>,
-    dwStackSize: u32,
+    #[size_t] dwStackSize: u32,
     lpStartAddress: Ptr<()>,
     lpParameter: Uptr,
     dwCreationFlags: u32,
@@ -845,16 +845,24 @@ pub fn CreateRemoteThread(
     )
 }
 
+// Wine: its recorded behaviour for a stack no memory holds (NULL, error 8).
 #[win32_derive::dllexport]
 pub fn CreateThread(
     ctx: &mut Context,
     _lpThreadAttributes: Ptr<()>,
-    _dwStackSize: u32,
+    #[size_t] dwStackSize: u32,
     lpStartAddress: Ptr<()>,
     lpParameter: Uptr,
     dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
+    // A 64-bit program's stack of 4 GB or more can't be had, and a refused thread's id is left
+    // as it was (testdata/sizes_order.w64.wine.txt "CreateThread, a stack of
+    // 0x7fff000000000010: 0, last error 8", "id 0x1234").
+    if ctx.cpu.long_mode() && dwStackSize == u32::MAX {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return HANDLE::null();
+    }
     // Wine: dlls/kernelbase/thread.c CreateRemoteThreadEx stores *id when id isn't NULL (a bad
     // pointer faults): checked before the thread exists, so a failed call starts none
     // (guest::bad_pointer).
