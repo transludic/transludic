@@ -94,7 +94,8 @@ fn fd_set_and_wsabuf_64() {
         let args = [udp.into(), BUF.into(), 2, COUNT.into(), 0, OV.into(), 0];
         assert_eq!(call_win64(&mut ctx, ws2_32::WSASend_win64, &args), 0);
         assert_eq!(ctx.memory.read::<u32>(COUNT), 6);
-        assert_eq!(ctx.memory.read::<u64>(OV), 0, "Internal");
+        // Internal's low half; the recording leaves the upper one, which isn't asserted.
+        assert_eq!(ctx.memory.read::<u32>(OV), 0, "Internal");
         assert_eq!(ctx.memory.read::<u64>(OV + 8), 6, "InternalHigh");
         assert_eq!(ctx.memory.read::<u64>(OV + 16), POISON, "Offset");
     });
@@ -134,5 +135,42 @@ fn out_pointers_64() {
         assert_eq!(ctx.memory.read::<u64>(OUT), u64::from(DATA) + 4);
         assert_eq!(ctx.memory.read::<u64>(OUT + 16), u64::from(DATA) + 36);
         assert_eq!(ctx.memory.read::<u32>(OUT + 8), 16);
+    });
+}
+
+/// Rows "WSAAsyncGetHostByName, 256 bytes: length 70; name +32, aliases +42, list +50, type 2,
+/// length 4, first address +66" and "40 bytes: error 10055, length 70".
+// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit)
+#[cfg(feature = "x64")]
+#[test]
+fn async_host_by_name_64() {
+    use crate::test_util::call_win64;
+    in_own_process(concat!(module_path!(), "::async_host_by_name_64"), || {
+        const MSG: u32 = 0x402;
+        let mut ctx = net_ctx();
+        assert_eq!(
+            call_win64(&mut ctx, WSAStartup_win64, &[0x202, BUF.into()]),
+            0
+        );
+        assert!(crate::guest::write_bytes(
+            &mut ctx.memory,
+            SET,
+            b"localhost\0"
+        ));
+        for (size, error) in [(256, 0u32), (40, 10055)] {
+            let args = [0x1234, MSG.into(), SET.into(), DATA.into(), size];
+            let h = call_win64(&mut ctx, WSAAsyncGetHostByName_win64, &args) as u32;
+            assert_ne!(h, 0);
+            assert_eq!(
+                crate::user32::take_input_message(&mut ctx),
+                Some((MSG, h, 70 | (error << 16)))
+            );
+        }
+        let at = |off: u32| u64::from(DATA + off);
+        assert_eq!(ctx.memory.read::<u64>(DATA), at(32), "h_name");
+        assert_eq!(ctx.memory.read::<u64>(DATA + 8), at(42), "h_aliases");
+        assert_eq!(ctx.memory.read::<[u16; 2]>(DATA + 16), [2, 4]);
+        assert_eq!(ctx.memory.read::<u64>(DATA + 24), at(50), "h_addr_list");
+        assert_eq!(ctx.memory.read::<u64>(DATA + 50), at(66), "first address");
     });
 }
