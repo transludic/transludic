@@ -22,6 +22,7 @@ png = { version = "0.17.16", default-features = false }
 runtime = { workspace = true }
 widestring = { workspace = true }
 win32-derive = { path = "../derive" }
+win32-iids = { path = "../iids" }
 zerocopy = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

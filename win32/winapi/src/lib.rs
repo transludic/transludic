@@ -83,7 +83,9 @@ pub mod hookbench;
 pub mod hooks;
 pub mod host_texture;
 pub mod idle;
-pub mod iids;
+// Generated COM IID/CLSID table, in its own crate (win32/iids) so edits to winapi don't
+// re-parse and re-check 10.6k lines of static GUID data.
+pub use win32_iids as iids;
 pub mod imm32;
 mod interp;
 pub mod kernel32;

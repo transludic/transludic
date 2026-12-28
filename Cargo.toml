@@ -37,6 +37,7 @@ members = [
   "tc",
   "win32/derive",
   "win32/extract",
+  "win32/iids",
   "win32/vk_host",
   "win32/vk_host/so",
   "win32/winapi",

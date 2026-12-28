@@ -1,5 +1,5 @@
-# win32/winapi/src/iids.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/iids.rs"
+# win32/iids/src/lib.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/iids/src/lib.rs"
 class = "wine-data/fact"
 scope = "file"
 functions = []

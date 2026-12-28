@@ -1319,6 +1319,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "win32-iids"
+version = "0.1.0"
+
+[[package]]
 name = "winapi"
 version = "0.1.0"
 dependencies = [
@@ -1339,6 +1343,7 @@ dependencies = [
  "ttf-parser",
  "widestring",
  "win32-derive",
+ "win32-iids",
  "zerocopy",
 ]
 
