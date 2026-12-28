@@ -674,20 +674,21 @@ impl Context {
 pub fn port_in(port: u16) -> u32 {
     match port {
         0x3da | 0x3ba => {
-            let in_frame = rdtsc() % 16_666_667; // ns
+            let in_frame = port_ns() % 16_666_667;
             if in_frame < 1_400_000 { 0x09 } else { 0x00 } // retrace, display disabled
         }
         _ => 0xffff_ffff,
     }
 }
 
-/// Time source for `rdtsc`, installed by the platform layer (nanoseconds, i.e. a 1 GHz TSC).
+/// Time source for `rdtsc` and `port_ns`, installed by the platform layer (nanoseconds).
 static TSC: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 
 /// The next rdtsc reads the clock (winapi: Sleep, waits, GetMessage, clock queries).
 #[inline]
 pub fn tsc_resync() {
     TSC_LAST.with(|c| c.set((0, c.get().1)));
+    PORT_LAST.with(|c| c.set((0, c.get().1)));
 }
 
 thread_local! {
@@ -725,24 +726,55 @@ thread_local! {
     static TSC_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// The clock is read on every 32nd call, and on the first after a wait or a clock query
-/// (winapi calls tsc_resync); calls in between advance 1 ns. So the counter stays monotonic, a wait between two reads (calibrating
-/// cycles per second against Sleep or QueryPerformanceCounter) is measured exactly, and
-/// straight-line code sees time pass slowly. Programs read the TSC constantly (UE1 brackets
-/// every stat-timed scope with it), and in a browser each clock read is a call out to
-/// performance.now(): ~6% of a Deus Ex frame.
+/// A clock's next state: (calls since the source was last read, the value returned last).
+/// The source is read on every 32nd call, and on the first after a wait or a clock query
+/// (winapi calls tsc_resync); calls in between advance the value by 1. So a counter stays
+/// monotonic, a wait between two reads (calibrating cycles per second against Sleep or
+/// QueryPerformanceCounter) is measured exactly, and straight-line code sees time pass slowly.
+/// Programs read the TSC constantly (UE1 brackets every stat-timed scope with it), and in a
+/// browser each clock read is a call out to performance.now(): ~6% of a Deus Ex frame.
+#[inline]
+fn next_reading((n, last): (u32, u64), source: impl FnOnce() -> u64) -> (u32, u64) {
+    let next = last.saturating_add(1);
+    let frozen = TSC_FROZEN.load(std::sync::atomic::Ordering::Relaxed);
+    let t = if n % 32 == 0 && !frozen {
+        source().max(next)
+    } else {
+        next
+    };
+    (n.wrapping_add(1), t)
+}
+
+/// The platform's time in nanoseconds; 0 before it is installed.
+#[inline]
+fn source_ns() -> u64 {
+    TSC.get().map_or(0, |f| f())
+}
+
+/// The time stamp counter.
 #[inline]
 pub fn rdtsc() -> u64 {
     TSC_LAST.with(|c| {
-        let (n, last) = c.get();
-        let frozen = TSC_FROZEN.load(std::sync::atomic::Ordering::Relaxed);
-        let t = if n % 32 == 0 && !frozen {
-            TSC.get().map_or(0, |f| f()).max(last + 1)
-        } else {
-            last + 1
-        };
-        c.set((n.wrapping_add(1), t));
-        t
+        let r = next_reading(c.get(), source_ns);
+        c.set(r);
+        r.1
+    })
+}
+
+thread_local! {
+    /// port_ns's state, as TSC_LAST.
+    static PORT_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The time in nanoseconds for the emulated ports, whatever rate rdtsc counts at. It goes on
+/// between two reads of the source as rdtsc does: a program that polls a port on a clock that
+/// stands still (THESEUS_VCLOCK, set_tsc_frozen) sees it change.
+#[inline]
+fn port_ns() -> u64 {
+    PORT_LAST.with(|c| {
+        let r = next_reading(c.get(), source_ns);
+        c.set(r);
+        r.1
     })
 }
 
@@ -753,8 +785,10 @@ pub fn tsc_state() -> (u32, u64) {
     TSC_LAST.with(|c| c.get())
 }
 
+/// (The ports' clock starts from the same state, so it too repeats from run to run.)
 pub fn set_tsc_state(v: (u32, u64)) {
     TSC_LAST.with(|c| c.set(v));
+    PORT_LAST.with(|c| c.set(v));
 }
 
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.
@@ -869,6 +903,8 @@ pub(crate) fn test_context() -> Context {
     )
 }
 
+#[cfg(test)]
+mod tests_clock;
 #[cfg(test)]
 mod tests_read_low;
 #[cfg(test)]
