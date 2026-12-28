@@ -77,6 +77,8 @@ mod tests_gamma_owners;
 #[cfg(test)]
 mod tests_gamma_ramp;
 #[cfg(test)]
+mod tests_paint_minimized;
+#[cfg(test)]
 mod tests_registry_mode;
 #[cfg(test)]
 mod window_tree_tests;

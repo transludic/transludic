@@ -212,6 +212,42 @@ fn is_visible_in(st: &super::State, hwnd: u32) -> bool {
     false
 }
 
+/// Whether the window, or a parent of it, is minimized. Such a window keeps no update region
+/// (InvalidateRect leaves GetUpdateRect FALSE); a minimized window that is visible still gets
+/// the one WM_PAINT of RDW_INTERNALPAINT, its children none. Recorded: the "paint." rows of
+/// testdata/user32_64_windows.wine.txt.
+fn is_minimized_in(ws: &super::Windows, hwnd: u32) -> bool {
+    let mut h = hwnd;
+    for _ in 0..64 {
+        let Some(w) = ws.windows.get(&h) else {
+            return false;
+        };
+        if w.style & WS_MINIMIZE != 0 {
+            return true;
+        }
+        if w.style & WS_CHILD == 0 {
+            return false;
+        }
+        h = w.parent;
+    }
+    false
+}
+
+fn is_minimized(hwnd: u32) -> bool {
+    is_minimized_in(&super::lock().windows, hwnd)
+}
+
+/// Whether a WM_PAINT is due for a window that is visible.
+fn paint_due_in(st: &super::State, hwnd: u32) -> bool {
+    st.windows.updates.get(&hwnd).is_some_and(|u| {
+        if is_minimized_in(&st.windows, hwnd) {
+            u.internal
+        } else {
+            u.needs_repaint()
+        }
+    })
+}
+
 /// server/window.c is_visible: the window and each ancestor are WS_VISIBLE (the legacy host
 /// window is always shown).
 fn is_visible(hwnd: u32) -> bool {
@@ -325,7 +361,14 @@ fn redraw_window_in(st: &mut super::State, hwnd: u32, area: Option<RECT>, mut fl
     };
     let area = area.map_or(client, |r| intersect(&r, &client));
     let mut u = st.windows.updates.get(&hwnd).copied().unwrap_or_default();
-    if flags & RDW_INVALIDATE != 0 {
+    let minimized = is_minimized_in(&st.windows, hwnd);
+    if minimized {
+        // No update region (one from before would outlast every ValidateRect, the client
+        // area being empty): only the internal paint below.
+        u.rect = RECT::default();
+        u.erase = false;
+        u.delayed_erase = false;
+    } else if flags & RDW_INVALIDATE != 0 {
         if !is_empty(&area) {
             u.rect = union(&u.rect, &area);
             if flags & RDW_ERASE != 0 {
@@ -353,7 +396,7 @@ fn redraw_window_in(st: &mut super::State, hwnd: u32, area: Option<RECT>, mut fl
     set_update_in(st, hwnd, u);
 
     let style = st.windows.windows.get(&hwnd).map_or(0, |w| w.style);
-    if flags & RDW_NOCHILDREN != 0 || style & WS_MINIMIZE != 0 {
+    if flags & RDW_NOCHILDREN != 0 || minimized {
         return;
     }
     if style & WS_CLIPCHILDREN != 0 && flags & RDW_ALLCHILDREN == 0 {
@@ -568,7 +611,7 @@ fn erase_now(ctx: &mut Context, hwnd: u32, flags: u32) {
         subtree(hwnd)
     };
     for h in windows {
-        if is_visible(h) && update_of(h).erase {
+        if is_visible(h) && !is_minimized(h) && update_of(h).erase {
             let need = send_erase(ctx, h, None);
             let mut u = update_of(h);
             u.delayed_erase = need && !is_empty(&u.rect);
@@ -589,7 +632,7 @@ fn update_now(ctx: &mut Context, hwnd: u32, flags: u32) {
         };
         let Some(h) = windows
             .into_iter()
-            .find(|&h| is_visible(h) && update_of(h).needs_repaint())
+            .find(|&h| is_visible(h) && paint_due_in(&super::lock(), h))
         else {
             break;
         };
@@ -652,12 +695,7 @@ fn find_repaint_in(st: &super::State, h: u32) -> Option<u32> {
     if !is_visible_in(st, h) {
         return None;
     }
-    if st
-        .windows
-        .updates
-        .get(&h)
-        .is_some_and(Update::needs_repaint)
-    {
+    if paint_due_in(st, h) {
         return Some(h);
     }
     if st.windows.windows.get(&h).map_or(0, |w| w.style) & WS_MINIMIZE != 0 {
@@ -745,6 +783,9 @@ pub fn get_update_rect(ctx: &mut Context, hwnd: u32, erase: bool) -> Option<(REC
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return None;
     };
+    if is_minimized(hwnd) {
+        return Some((RECT::default(), false));
+    }
     let rect = intersect(&update_of(hwnd).rect, &client);
     if erase && update_of(hwnd).erase {
         let need = send_erase(ctx, hwnd, None);
