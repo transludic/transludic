@@ -16,12 +16,14 @@ use crate::Uptr;
 use crate::guest;
 
 mod codec;
+mod draw;
 mod format;
 mod hbitmap;
 mod image;
 mod lock;
 mod stream;
 
+use draw::Graphics;
 use image::Bitmap;
 
 // GpStatus (gdiplustypes.h, Status).
@@ -54,12 +56,19 @@ pub const EXPORTS: &[&str] = &[
     "GdipGetImagePaletteSize",
     "GdipBitmapLockBits",
     "GdipBitmapUnlockBits",
+    "GdipGetImageGraphicsContext",
+    "GdipCreateFromHDC",
+    "GdipDeleteGraphics",
+    "GdipSetInterpolationMode",
+    "GdipDrawImageI",
+    "GdipDrawImageRectI",
     "GdiplusNotificationHook",
     "GdiplusNotificationUnhook",
 ];
 
 enum Object {
     Image(Box<Bitmap>),
+    Graphics(Graphics),
 }
 
 struct State {
@@ -110,8 +119,12 @@ fn with_image<T>(image: Uptr, f: impl FnOnce(&mut Bitmap) -> T) -> Option<T> {
 fn take_image(image: Uptr) -> Option<Box<Bitmap>> {
     let handle = u32::try_from(image.0).ok()?;
     let mut state = state();
+    if !matches!(state.objects.get(&handle), Some(Object::Image(_))) {
+        return None;
+    }
     match state.objects.remove(&handle)? {
         Object::Image(bitmap) => Some(bitmap),
+        Object::Graphics(_) => None,
     }
 }
 
@@ -341,4 +354,62 @@ pub fn GdipCreateBitmapFromHBITMAP(ctx: &mut Context, hbm: Uptr, hpal: Uptr, bit
         );
     }
     hbitmap::from_hbitmap(ctx, hbm, bitmap)
+}
+
+/// Recorded rows `graphics` of gdip22.c; indexed bitmaps have one (Wine:
+/// dlls/gdiplus/tests/graphics.c). 16-bit grey and ARGB1555 have none, as
+/// <https://learn.microsoft.com/en-us/windows/win32/api/gdiplusgraphics/nf-gdiplusgraphics-graphics-graphics(image)>
+/// says.
+#[win32_derive::dllexport]
+pub fn GdipGetImageGraphicsContext(ctx: &mut Context, image: Uptr, graphics: Uptr) -> u32 {
+    draw::from_image(ctx, image, graphics)
+}
+
+/// Recorded rows `HDC` of gdip22.c. faked!: metafile DCs are refused.
+#[win32_derive::dllexport]
+pub fn GdipCreateFromHDC(ctx: &mut Context, hdc: Uptr, graphics: Uptr) -> u32 {
+    draw::from_hdc(ctx, hdc, graphics)
+}
+
+/// Recorded rows `delete graphics` of gdip22.c.
+#[win32_derive::dllexport]
+pub fn GdipDeleteGraphics(ctx: &mut Context, graphics: Uptr) -> u32 {
+    let _ = ctx;
+    draw::delete(graphics)
+}
+
+/// Recorded rows `interpolation` of gdip22.c. faked!: the high quality modes filter as the plain
+/// ones do, without prefiltering.
+#[win32_derive::dllexport]
+pub fn GdipSetInterpolationMode(ctx: &mut Context, graphics: Uptr, mode: i32) -> u32 {
+    let _ = ctx;
+    if matches!(mode, 2 | 6 | 7) {
+        crate::faked::faked!(
+            kind: "differs",
+            "gdiplus",
+            "GdipSetInterpolationMode: high quality modes without prefiltering"
+        );
+    }
+    draw::set_interpolation(graphics, mode)
+}
+
+/// Recorded rows `draw` of gdip22.c. The picture keeps its size in inches:
+/// <https://learn.microsoft.com/en-us/windows/win32/gdiplus/-gdiplus-improving-performance-by-avoiding-automatic-scaling-use>.
+#[win32_derive::dllexport]
+pub fn GdipDrawImageI(ctx: &mut Context, graphics: Uptr, image: Uptr, x: i32, y: i32) -> u32 {
+    draw::draw(ctx, graphics, image, (x, y), None)
+}
+
+/// Recorded rows `draw` of gdip22.c.
+#[win32_derive::dllexport]
+pub fn GdipDrawImageRectI(
+    ctx: &mut Context,
+    graphics: Uptr,
+    image: Uptr,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> u32 {
+    draw::draw(ctx, graphics, image, (x, y), Some((width, height)))
 }

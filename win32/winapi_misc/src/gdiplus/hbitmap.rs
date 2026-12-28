@@ -35,10 +35,10 @@ pub fn write_header(
 }
 
 /// The blocks of the program's heap that the calls into gdi32 need.
-struct Blocks(Vec<u32>);
+pub struct Blocks(pub Vec<u32>);
 
 impl Blocks {
-    fn add(&mut self, ctx: &mut Context, bytes: u32) -> Option<u32> {
+    pub fn add(&mut self, ctx: &mut Context, bytes: u32) -> Option<u32> {
         let heap = crate::kernel32::GetProcessHeap(ctx);
         let flags = crate::kernel32::HEAP_FLAGS::empty();
         let block = crate::kernel32::HeapAlloc(ctx, heap, flags, bytes);
@@ -49,7 +49,7 @@ impl Blocks {
         guest::fill(&mut ctx.memory, block, bytes as usize, 0).then_some(block)
     }
 
-    fn free(self, ctx: &mut Context) {
+    pub fn free(self, ctx: &mut Context) {
         for block in self.0 {
             let heap = crate::kernel32::GetProcessHeap(ctx);
             crate::kernel32::HeapFree(ctx, heap, 0u32, crate::Ptr::new(block));
