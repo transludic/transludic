@@ -1,0 +1,15 @@
+# Vulkan on the host, for whoever needs it in the tree: opening the loader, one slot for each
+# command, instance and device rules, refusals (deusex-web plans/VULKAN.md, "Shared Host Vulkan
+# Core"). It takes host pointers and knows nothing of winapi, Context or guest memory; the Win64
+# exports of vulkan-1.dll sit on top of it. so/ exports the vk* names for native programs, to test it.
+[package]
+name = "vk_host"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc = "0.2"
+log = { workspace = true }
