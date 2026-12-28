@@ -404,6 +404,8 @@ mod tests_overlapped_x64;
 #[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]
+mod tests_pointers_x64;
+#[cfg(test)]
 mod tests_profile_wine;
 #[cfg(test)]
 mod tests_pseudo;
@@ -439,6 +441,8 @@ mod tests_startinfo_reserved2;
 mod tests_startup_child;
 #[cfg(test)]
 mod tests_startupinfo;
+#[cfg(test)]
+mod tests_structs_x64;
 #[cfg(test)]
 mod tests_suspend_own;
 #[cfg(test)]
@@ -484,6 +488,8 @@ mod tests_unc_short;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]
+mod tests_values_x64;
+#[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
 mod tests_view_races;
@@ -501,6 +507,14 @@ mod tests_volpath;
 mod tests_vprot;
 #[cfg(test)]
 mod tests_vq;
+#[cfg(test)]
+mod tests_w64_programs;
+#[cfg(test)]
+mod tests_w64_review1;
+#[cfg(test)]
+mod tests_waits_tagged;
+#[cfg(all(test, feature = "x64"))]
+mod tests_waits_tagged_x64;
 #[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]

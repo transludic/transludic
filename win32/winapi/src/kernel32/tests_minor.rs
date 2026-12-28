@@ -199,7 +199,7 @@ fn thread_failures_set_wines_errors() {
             init_state(0x40_0000, 0..0);
             let bad = crate::HANDLE::from_raw(0x1234);
             set_last_error(0xdeadbeef);
-            assert_eq!(QueueUserAPC(&mut ctx, 0x1000, bad, 0), 0);
+            assert_eq!(QueueUserAPC(&mut ctx, 0x1000, bad, crate::Uptr(0)), 0);
             assert_eq!(last_error(), 6);
             set_last_error(0xdeadbeef);
             assert!(!GetExitCodeThread(&mut ctx, bad, Ptr::new(0x2000)));

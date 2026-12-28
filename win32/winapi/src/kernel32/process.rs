@@ -573,7 +573,13 @@ pub fn DuplicateHandle(
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
-    let src = hSourceHandle;
+    // With its tag bits set, a handle duplicates as the handle without them.
+    let src = if hSourceHandle & 3 != 0 {
+        let tagged = crate::HANDLE::from_raw(hSourceHandle);
+        lock().objects.slot(tagged).to_raw()
+    } else {
+        hSourceHandle
+    };
     let (target, counted, added_in_lock) = if src == CURRENT_PROCESS_HANDLE {
         // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
         if lpTargetHandle == 0 {
@@ -585,7 +591,7 @@ pub fn DuplicateHandle(
             super::selfproc::map_access(dwDesiredAccess)
         };
         let dup = super::selfproc::open(access);
-        if !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes()) {
+        if !crate::guest::write_handle(ctx, lpTargetHandle, dup) {
             super::selfproc::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
@@ -606,9 +612,7 @@ pub fn DuplicateHandle(
             super::selfproc::map_access(dwDesiredAccess)
         };
         let dup = super::selfproc::open(access);
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes())
-        {
+        if lpTargetHandle != 0 && !crate::guest::write_handle(ctx, lpTargetHandle, dup) {
             super::selfproc::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
@@ -642,13 +646,7 @@ pub fn DuplicateHandle(
         dup
     } {
         // DUPLICATE_CLOSE_SOURCE closes the source.
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(
-                &mut ctx.memory,
-                lpTargetHandle,
-                &dup.to_raw().to_le_bytes(),
-            )
-        {
+        if lpTargetHandle != 0 && !crate::guest::write_handle(ctx, lpTargetHandle, dup.to_raw()) {
             kernel32::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
@@ -712,9 +710,7 @@ pub fn DuplicateHandle(
             }
         }
     };
-    if lpTargetHandle != 0
-        && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
-    {
+    if lpTargetHandle != 0 && !crate::guest::write_handle(ctx, lpTargetHandle, target) {
         if added_in_lock && dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
             if counted {
                 kernel32::close(crate::HANDLE::from_raw(target));
@@ -923,9 +919,10 @@ pub fn CreateProcessW(
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 
-/// STARTUPINFO.dwFlags (offset 44) has STARTF_USESTDHANDLES.
+/// STARTUPINFO.dwFlags (offset 44; 60 in a 64-bit program) has STARTF_USESTDHANDLES.
 fn uses_std_handles(ctx: &Context, startup: u32) -> bool {
-    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(44)) & STARTF_USESTDHANDLES != 0
+    let at = if ctx.cpu.long_mode() { 60 } else { 44 };
+    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(at)) & STARTF_USESTDHANDLES != 0
 }
 
 /// lpEnvironment's variables: ANSI, or UTF-16 with CREATE_UNICODE_ENVIRONMENT, up to the empty
@@ -954,18 +951,25 @@ fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String
 }
 
 fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    // PROCESS_INFORMATION: hProcess, hThread (HANDLEs), dwProcessId, dwThreadId (DWORDs).
+    let handle = crate::guest::ptr_size(ctx);
+    let ids = handle.wrapping_mul(2);
     // Wine: dlls/kernelbase/process.c CreateProcessInternalW zeroes PROCESS_INFORMATION up front.
     if info != 0 {
-        let _ = crate::guest::fill(&mut ctx.memory, info, 16, 0);
+        let _ = crate::guest::fill(&mut ctx.memory, info, ids.wrapping_add(8) as usize, 0);
     }
     match super::child::create_process(req) {
         Ok(started) => {
             if info != 0 {
-                ctx.memory.write::<u32>(info, started.process);
-                ctx.memory
-                    .write::<u32>(info.wrapping_add(4), started.thread);
-                ctx.memory.write::<u32>(info.wrapping_add(8), started.pid);
-                ctx.memory.write::<u32>(info.wrapping_add(12), started.tid);
+                let stored = crate::guest::write_handle(ctx, info, started.process)
+                    && crate::guest::write_handle(ctx, info.wrapping_add(handle), started.thread);
+                if stored {
+                    ctx.memory.write::<u32>(info.wrapping_add(ids), started.pid);
+                    ctx.memory
+                        .write::<u32>(info.wrapping_add(ids).wrapping_add(4), started.tid);
+                } else {
+                    crate::guest::bad_pointer("CreateProcess", info);
+                }
             }
             true
         }

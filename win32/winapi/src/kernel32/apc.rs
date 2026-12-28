@@ -9,7 +9,7 @@
 //! its maps with ReadFileEx and waits with SleepEx(…, TRUE)).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
-use crate::{HANDLE, kernel32::set_last_error};
+use crate::{HANDLE, Uptr, kernel32::set_last_error};
 use runtime::Context;
 use std::sync::Mutex;
 
@@ -18,12 +18,12 @@ pub const WAIT_IO_COMPLETION: u32 = 0xc0;
 struct Apc {
     thread_id: u32,
     func: u32,
-    args: Vec<u32>,
+    args: Vec<u64>,
 }
 
 static QUEUE: Mutex<Vec<Apc>> = Mutex::new(Vec::new());
 
-pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
+pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u64>) {
     QUEUE.lock().unwrap().push(Apc {
         thread_id,
         func,
@@ -65,7 +65,7 @@ pub fn run_apcs(ctx: &mut Context) -> bool {
         };
         let Some(apc) = next else { break };
         let f = ctx.indirect32(apc.func);
-        ctx.call_guest(f, &apc.args);
+        super::thread::call_with_values(ctx, f, &apc.args);
         ran = true;
     }
     ran
@@ -145,7 +145,7 @@ pub fn ReadFileEx(
         queue(
             ctx.thread_id,
             lpCompletionRoutine,
-            vec![error, total as u32, lpOverlapped],
+            vec![error.into(), u64::from(total as u32), lpOverlapped.into()],
         );
     }
     set_last_error(0);
@@ -173,7 +173,7 @@ pub(crate) fn thread_has_ended(ctx: &Context, h: HANDLE) -> bool {
 
 // Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
 #[win32_derive::dllexport(nolock)]
-pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
+pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: Uptr) -> u32 {
     let Some(tid) = thread_of(ctx, hThread) else {
         log::warn!("QueueUserAPC({hThread:?}): not a thread");
         // Wine: NtQueueApcThread on a handle that isn't a thread: ERROR_INVALID_HANDLE (1081).
@@ -187,7 +187,7 @@ pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32
         set_last_error(31);
         return 0;
     }
-    queue(tid, pfnAPC, vec![dwData]);
+    queue(tid, pfnAPC, vec![dwData.0]);
     1
 }
 

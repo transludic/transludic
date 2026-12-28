@@ -180,7 +180,16 @@ fn complete(ctx: &mut Context, p: &Pending, status: u32, bytes: u32, error: u32)
         return;
     }
     if p.routine != 0 {
-        crate::kernel32::queue(p.thread_id, p.routine, vec![error, bytes, p.overlapped, 0]);
+        crate::kernel32::queue(
+            p.thread_id,
+            p.routine,
+            vec![
+                u64::from(error),
+                u64::from(bytes),
+                u64::from(p.overlapped),
+                0,
+            ],
+        );
     } else if let Some(event) = p
         .overlapped
         .checked_add(16)

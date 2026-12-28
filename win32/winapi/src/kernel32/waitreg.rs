@@ -13,7 +13,8 @@ use std::sync::{
 use runtime::Context;
 
 use crate::{
-    HANDLE, Ptr,
+    HANDLE, Ptr, Uptr,
+    guest::{read_ptr, write_handle, write_ptr},
     kernel32::{Object, lock, set_last_error},
 };
 
@@ -104,6 +105,8 @@ struct WaitState {
     /// A callback was granted (the wait was satisfied or timed out before any cancel) and
     /// hasn't returned.
     running: bool,
+    /// UnregisterWaitEx's completion event, to signal as the running callback returns (0: none).
+    completion: u32,
 }
 
 impl Wait {
@@ -150,7 +153,7 @@ pub fn RegisterWaitForSingleObjectEx(
     ctx: &mut Context,
     hObject: HANDLE,
     Callback: u32,
-    Context_: u32,
+    Context_: Uptr,
     dwMilliseconds: u32,
     dwFlags: u32,
 ) -> HANDLE {
@@ -185,7 +188,7 @@ pub fn RegisterWaitForSingleObject(
     phNewWaitObject: Ptr<u32>,
     hObject: HANDLE,
     Callback: u32,
-    Context_: u32,
+    Context_: Uptr,
     dwMilliseconds: u32,
     dwFlags: u32,
 ) -> bool {
@@ -210,7 +213,7 @@ fn register_wait(
     ctx: &mut Context,
     hObject: HANDLE,
     Callback: u32,
-    Context_: u32,
+    Context_: Uptr,
     dwMilliseconds: u32,
     dwFlags: u32,
     out: Option<u32>,
@@ -276,16 +279,9 @@ fn register_wait(
     // put back if the thread doesn't start. A NULL out, where Wine faults, is ERROR_NOACCESS.
     let mut saved = None;
     if let Some(out) = out {
-        let old =
-            crate::guest::user_bytes(&ctx.memory, out, 4).and_then(|b| <[u8; 4]>::try_from(b).ok());
-        match old {
-            Some(old)
-                if crate::guest::write_user(
-                    &mut ctx.memory,
-                    out,
-                    &cancel.to_raw().to_le_bytes(),
-                ) =>
-            {
+        // (A HANDLE: 8 bytes in a 64-bit program.)
+        match read_ptr(ctx, out) {
+            Some(old) if write_handle(ctx, out, cancel.to_raw()) => {
                 saved = Some((out, old));
             }
             _ => {
@@ -365,8 +361,17 @@ fn register_wait(
                 }
             };
             let f = ctx.indirect32(Callback);
-            ctx.call_guest(f, &[Context_, fired]);
-            w.state().running = false;
+            super::thread::call_with_values(ctx, f, &[Context_.0, fired.into()]);
+            let completion = {
+                let mut s = w.state();
+                s.running = false;
+                std::mem::take(&mut s.completion)
+            };
+            if completion != 0 {
+                super::SetEvent(ctx, HANDLE::from_raw(completion));
+            }
+            // (UnregisterWaitEx may be waiting for this.)
+            crate::gil::signal();
             if once {
                 break;
             }
@@ -386,7 +391,7 @@ fn register_wait(
         // object, and `out` is as it was.
         waits().retain(|(k, _)| *k != cancel.to_raw());
         if let Some((out, old)) = saved {
-            crate::guest::write_user(&mut ctx.memory, out, &old);
+            write_ptr(ctx, out, old);
         }
         super::event::close(cancel);
         super::event::close(cancel);
@@ -433,6 +438,12 @@ pub(super) fn registered() -> usize {
 // ERROR_INVALID_HANDLE; from the callback: TRUE)
 #[win32_derive::dllexport]
 pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
+    unregister(ctx, WaitHandle, 0)
+}
+
+/// UnregisterWait, leaving `completion` (an event, 0 none) to the wait thread if a callback is
+/// running: the thread signals it as the callback returns.
+fn unregister(ctx: &mut Context, WaitHandle: u32, completion: u32) -> bool {
     let Some(wait) = find(WaitHandle) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
@@ -445,6 +456,9 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
     let was_running = {
         let mut s = wait.state();
         s.cancelled = true;
+        if s.running {
+            s.completion = completion;
+        }
         s.running
     };
     // (The thread's own reference keeps the event while it runs.)
@@ -456,4 +470,39 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
         return false;
     }
     true
+}
+
+/// UnregisterWaitEx: as UnregisterWait with a NULL completion event. With INVALID_HANDLE_VALUE
+/// it waits for a callback running on another thread, and is then TRUE. An event is signalled
+/// once no callback runs: at once (TRUE), or as the running one returns (FALSE with
+/// ERROR_IO_PENDING on another thread).
+// Wine's test dlls/ntdll/tests/threadpool.c (RtlDeregisterWaitEx with NULL, INVALID_HANDLE_VALUE
+// and an event, before the wait expired, after it and while the callback runs).
+#[win32_derive::dllexport]
+pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32) -> bool {
+    let Some(wait) = find(WaitHandle) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    // A TRUE leaves the last error as it was (w64_review1_wine_probe.txt), whatever failed on
+    // the way: the unregistering with its callback running, a CompletionEvent that is no event.
+    let before = super::last_error();
+    if CompletionEvent == u32::MAX {
+        // Not done: a callback runs on another thread.
+        if !unregister(ctx, WaitHandle, 0) && crate::gil::threaded() {
+            let _ = crate::gil::wait_until(None, || (!wait.state().running).then_some(()), || None);
+        }
+        set_last_error(before);
+        return true;
+    }
+    let done = unregister(ctx, WaitHandle, CompletionEvent);
+    // (Read after unregistering: a callback that already returned took no event with it.)
+    let pending = wait.state().completion != 0;
+    if CompletionEvent != 0 && !pending && done {
+        super::SetEvent(ctx, HANDLE::from_raw(CompletionEvent));
+    }
+    if done {
+        set_last_error(before);
+    }
+    done
 }

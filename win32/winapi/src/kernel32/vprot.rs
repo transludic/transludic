@@ -245,6 +245,25 @@ pub fn query(addr: u32) -> Option<Info> {
 // Wine: dlls/ntdll/unix/virtual.c virtual_check_buffer_for_read/_write (each page touched; a
 // fault is FALSE; NULL is FALSE, size 0 TRUE); on x86 PAGE_EXECUTE (0x10) is readable.
 pub fn range_allows(addr: u32, len: u32, write: bool) -> bool {
+    let kind = if write { Access::Write } else { Access::Read };
+    pages_allow(addr, len, kind)
+}
+
+/// Whether WriteProcessMemory may write all of [addr, addr + len): as range_allows, and an
+/// executable page too, writable or not (Microsoft's WriteProcessMemory page; the recording in
+/// w64_review1_wine_probe.txt).
+pub fn range_patchable(addr: u32, len: u32) -> bool {
+    pages_allow(addr, len, Access::Patch)
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    Read,
+    Write,
+    Patch,
+}
+
+fn pages_allow(addr: u32, len: u32, kind: Access) -> bool {
     if len == 0 {
         return true;
     }
@@ -254,10 +273,10 @@ pub fn range_allows(addr: u32, len: u32, write: bool) -> bool {
     let end = u64::from(addr).saturating_add(u64::from(len));
     let allows = |p: u16| {
         let base = p & 0xff;
-        let ok = if write {
-            matches!(base, 0x04 | 0x08 | 0x40 | 0x80)
-        } else {
-            matches!(base, 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80)
+        let ok = match kind {
+            Access::Write => matches!(base, 0x04 | 0x08 | 0x40 | 0x80),
+            Access::Read => matches!(base, 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80),
+            Access::Patch => matches!(base, 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80),
         };
         if ok && p & 0x100 != 0 {
             crate::faked::faked!(

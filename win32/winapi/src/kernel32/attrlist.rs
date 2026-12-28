@@ -5,7 +5,8 @@
 //!
 //! The list is the caller's memory, laid out as Wine's struct _PROC_THREAD_ATTRIBUTE_LIST,
 //! which Wine's tests check field by field (dlls/kernel32/tests/process.c
-//! test_ProcThreadAttributeList): in a 32-bit process
+//! test_ProcThreadAttributeList; a 64-bit program gets the same layout here, its handles and
+//! pointers being 32-bit numbers inside): in a 32-bit process
 //!   +0 mask (one bit per attribute number in the list), +4 size (the slots), +8 count (used),
 //!   +12 pad, +16 unk (DWORD_PTR), +20 the entries, each { attr, size, value } (12 bytes).
 //! CreateProcess checks a PROC_THREAD_ATTRIBUTE_PARENT_PROCESS handle as Wine's does; every
@@ -40,8 +41,8 @@ const DESKTOP_APP_POLICY: u32 = 0x0002_0012;
 const PSEUDOCONSOLE: u32 = 0x0002_0016;
 const MACHINE_TYPE: u32 = 0x0002_0019;
 
-/// FIELD_OFFSET(struct _PROC_THREAD_ATTRIBUTE_LIST, attrs[count]), in SIZE_T arithmetic as
-/// Wine computes it (a 32-bit SIZE_T wraps).
+/// FIELD_OFFSET(struct _PROC_THREAD_ATTRIBUTE_LIST, attrs[count]), in a 32-bit SIZE_T as
+/// Wine computes it (it wraps).
 fn needed(count: u32) -> u32 {
     HEADER.wrapping_add(count.wrapping_mul(ENTRY))
 }
@@ -56,7 +57,7 @@ fn put(buf: &mut [u8], at: usize, v: u32) {
 }
 
 // provenance: wine-informed dlls/kernelbase/process.c InitializeProcThreadAttributeList
-/// InitializeProcThreadAttributeList: *lpSize is set to the bytes a list of dwAttributeCount
+/// InitializeProcThreadAttributeList: *lpSize (a SIZE_T, 8 bytes for a 64-bit caller) is set to the bytes a list of dwAttributeCount
 /// slots takes, always; with a list at least that long, the list is emptied (mask, count and
 /// unk 0, size the slots) and TRUE; else ERROR_INSUFFICIENT_BUFFER. dwFlags is ignored, as
 /// Wine does.
@@ -70,8 +71,14 @@ pub fn InitializeProcThreadAttributeList(
     lpSize: u32,
 ) -> bool {
     let _ = dwFlags;
-    let need = needed(dwAttributeCount);
-    let have = ctx.memory.read::<u32>(lpSize);
+    let need = if ctx.cpu.long_mode() {
+        // Not wrapped: the SIZE_T holds it.
+        u64::from(HEADER)
+            .saturating_add(u64::from(dwAttributeCount).saturating_mul(u64::from(ENTRY)))
+    } else {
+        u64::from(needed(dwAttributeCount))
+    };
+    let have = crate::guest::read_ptr(ctx, lpSize).unwrap_or(0);
     let ok = lpAttributeList != 0 && have >= need;
     if ok {
         let mut header = [0u8; HEADER as usize];
@@ -88,26 +95,27 @@ pub fn InitializeProcThreadAttributeList(
     } else {
         crate::last_error::set_last_error(ERROR_INSUFFICIENT_BUFFER);
     }
-    if !crate::guest::write_user(&mut ctx.memory, lpSize, &need.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, lpSize, need) {
         crate::guest::bad_pointer("InitializeProcThreadAttributeList", lpSize);
     }
     ok
 }
 
-/// The size an attribute's value must have (validate_proc_thread_attribute), 32-bit sizes:
-/// HANDLE, HPCON, ULONG and DWORD 4; PROCESSOR_NUMBER 4; GROUP_AFFINITY 12; USHORT 2. An
-/// attribute Wine doesn't know is ERROR_NOT_SUPPORTED.
+/// The size an attribute's value must have (validate_proc_thread_attribute), by the caller's
+/// width: HANDLE and HPCON a pointer's; ULONG, DWORD and PROCESSOR_NUMBER 4; GROUP_AFFINITY 12,
+/// or 16 with its 8-byte KAFFINITY (mingw's winnt.h); USHORT 2. An attribute Wine doesn't know
+/// is ERROR_NOT_SUPPORTED.
 // Wine: dlls/kernelbase/process.c validate_proc_thread_attribute
-fn validate(attr: u32, size: u32) -> u32 {
+fn validate(attr: u32, size: u64, pointer: u64) -> u32 {
     let ok = match attr {
-        PARENT_PROCESS | EXTENDED_FLAGS | IDEAL_PROCESSOR | PSEUDOCONSOLE | DESKTOP_APP_POLICY => {
-            size == 4
-        }
-        HANDLE_LIST | JOB_LIST => size & 3 == 0,
+        PARENT_PROCESS | PSEUDOCONSOLE => size == pointer,
+        EXTENDED_FLAGS | IDEAL_PROCESSOR | DESKTOP_APP_POLICY => size == 4,
+        // (`pointer` is 4 or 8, a power of two.)
+        HANDLE_LIST | JOB_LIST => size & pointer.wrapping_sub(1) == 0,
         CHILD_PROCESS_POLICY => size == 4 || size == 8,
         MITIGATION_POLICY => size == 4 || size == 8 || size == 16,
         MACHINE_TYPE => size == 2,
-        GROUP_AFFINITY => size == 12,
+        GROUP_AFFINITY => size == if pointer == 8 { 16 } else { 12 },
         _ => {
             log::warn!(
                 "UpdateProcThreadAttribute: attribute {attr:#x} isn't one Wine handles: ERROR_NOT_SUPPORTED"
@@ -132,7 +140,7 @@ pub fn UpdateProcThreadAttribute(
     dwFlags: u32,
     Attribute: u32,
     lpValue: u32,
-    cbSize: u32,
+    cbSize: crate::Uptr,
     lpPreviousValue: u32,
     lpReturnSize: u32,
 ) -> bool {
@@ -145,7 +153,13 @@ pub fn UpdateProcThreadAttribute(
         crate::last_error::set_last_error(ERROR_GEN_FAILURE);
         return false;
     }
-    let err = validate(Attribute, cbSize);
+    let pointer = u64::from(crate::guest::ptr_size(ctx));
+    let err = validate(Attribute, cbSize.0, pointer);
+    // The entry keeps 32 bits of the size: a list of 4 GB or more is refused, not cut.
+    let (err, cbSize) = match u32::try_from(cbSize.0) {
+        Ok(size) => (err, size),
+        Err(_) => (if err != 0 { err } else { ERROR_BAD_LENGTH }, 0),
+    };
     if err != 0 {
         crate::last_error::set_last_error(err);
         return false;
@@ -187,8 +201,9 @@ pub fn DeleteProcThreadAttributeList(ctx: &mut Context, lpAttributeList: u32) {
 }
 
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-/// STARTUPINFOEX.lpAttributeList, after the 68-byte STARTUPINFO.
+/// STARTUPINFOEX.lpAttributeList, after the STARTUPINFO: 68 bytes, 104 in a 64-bit program.
 const STARTUPINFOEX_ATTRIBUTE_LIST: u32 = 68;
+const STARTUPINFOEX_ATTRIBUTE_LIST64: u32 = 104;
 
 /// CreateProcess's look at STARTUPINFOEX's attribute list (with EXTENDED_STARTUPINFO_PRESENT):
 /// a PROC_THREAD_ATTRIBUTE_PARENT_PROCESS handle that is NULL or isn't a process fails the
@@ -200,9 +215,12 @@ pub(super) fn check_extended(ctx: &Context, flags: u32, startup: u32) -> Result<
     if flags & EXTENDED_STARTUPINFO_PRESENT == 0 || startup == 0 {
         return Ok(());
     }
-    let list = ctx
-        .memory
-        .read::<u32>(startup.wrapping_add(STARTUPINFOEX_ATTRIBUTE_LIST));
+    let at = if ctx.cpu.long_mode() {
+        STARTUPINFOEX_ATTRIBUTE_LIST64
+    } else {
+        STARTUPINFOEX_ATTRIBUTE_LIST
+    };
+    let list = ctx.memory.read::<u32>(startup.wrapping_add(at));
     if list == 0 {
         return Ok(());
     }

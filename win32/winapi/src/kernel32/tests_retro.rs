@@ -173,7 +173,7 @@ fn create_thread_fails_when_the_host_cannot_spawn() {
                     Ptr::new(0),
                     0,
                     Ptr::new(0x1100),
-                    Ptr::new(0),
+                    crate::Uptr(0),
                     flags,
                     Ptr::new(0x2000),
                 );
@@ -183,7 +183,7 @@ fn create_thread_fails_when_the_host_cannot_spawn() {
             }
             assert_eq!(lock().objects.iter().count(), objects_before);
             assert_eq!(
-                crate::msvcrt::_beginthreadex(&mut ctx, 0, 0, 0x1100, 0, 0, 0),
+                crate::msvcrt::_beginthreadex(&mut ctx, 0, 0, 0x1100, crate::Uptr(0), 0, 0),
                 0
             );
         },

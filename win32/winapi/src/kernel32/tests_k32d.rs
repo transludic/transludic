@@ -154,7 +154,7 @@ fn signalled_wait_does_not_starve_others() {
                 Ptr::new(WAIT_SLOT),
                 handle,
                 crate::test_util::CALLBACK_2,
-                done.to_raw(),
+                done.to_raw().into(),
                 u32::MAX,
                 0,
             ));
@@ -194,7 +194,7 @@ fn granted_callback_survives_unregister() {
                 ctx,
                 handle,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8,
             );
@@ -235,7 +235,7 @@ fn file_and_console_waits_are_faked() {
                     ctx,
                     h,
                     crate::test_util::CALLBACK_2,
-                    complete.to_raw(),
+                    complete.to_raw().into(),
                     0,
                     8,
                 );
@@ -280,7 +280,7 @@ fn registration_holds_its_object() {
                 ctx,
                 handle,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0,
             );
@@ -344,7 +344,7 @@ fn unregister_from_the_callback() {
                     Ptr::new(WAIT_SLOT),
                     handle,
                     crate::test_util::CALLBACK_2,
-                    complete.to_raw(),
+                    complete.to_raw().into(),
                     u32::MAX,
                     8 | 4,
                 ));
@@ -393,7 +393,7 @@ fn unregister_does_not_wait_for_the_wait_thread() {
                 ctx,
                 never,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0,
             );
@@ -457,7 +457,7 @@ fn wait_without_synchronize_only_times_out() {
                 ctx,
                 opened,
                 crate::test_util::CALLBACK_2,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 200,
                 8, // WT_EXECUTEONLYONCE
             );

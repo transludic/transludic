@@ -60,7 +60,7 @@ fn apc_to_an_ended_thread_is_refused() {
             thread_ended(h, 77, 0);
             set_last_error(0xdeadbeef);
             assert_eq!(
-                QueueUserAPC(&mut ctx, crate::test_util::CALLBACK_1, h, 5),
+                QueueUserAPC(&mut ctx, crate::test_util::CALLBACK_1, h, crate::Uptr(5)),
                 0
             );
             assert_eq!(last_error(), 31);

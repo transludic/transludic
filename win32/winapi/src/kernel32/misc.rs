@@ -162,9 +162,7 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
     // Wine: dlls/kernel32/kernel_main.c copy_startup_info, stored as dlls/kernelbase/process.c
     // GetStartupInfoW stores *info (a bad pointer faults: guest::bad_pointer; the function
     // returns nothing).
-    let (info, len) = super::startinfo::startup_info(ctx, false);
-    let info = info.get(..len).unwrap_or(&info);
-    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo.addr, info) {
+    if !super::startinfo::store_startup_info(ctx, lpStartupInfo.addr, false) {
         crate::guest::bad_pointer("GetStartupInfoA", lpStartupInfo.addr);
     }
 }

@@ -375,7 +375,11 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
     if req.routine != 0 {
         // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
         let error = super::file::status_to_error(status);
-        super::apc::queue(req.thread_id, req.routine, vec![error, bytes, req.ov]);
+        super::apc::queue(
+            req.thread_id,
+            req.routine,
+            vec![error.into(), bytes.into(), req.ov.into()],
+        );
         return;
     }
     if req.event != 0 {

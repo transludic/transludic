@@ -3,8 +3,10 @@
 //! on its way from a CreateProcess to the child (startinfo.rs, issue 2737).
 //!
 //! Its layout (Wine: dlls/msvcrt/file.c msvcrt_create_io_inherit_block): a 32-bit count, that
-//! many flag bytes (0x01 open, 0x08 pipe, 0x40 device, 0x80 text), then that many 32-bit
-//! handles. A parent's _spawn*, system() and _popen build one for every CreateProcess; the
+//! many flag bytes (0x01 open, 0x08 pipe, 0x40 device, 0x80 text), then that many handles of
+//! the pointer's size (8 bytes in a 64-bit program's block; w64_review1_wine_probe.txt). The
+//! width is that of the program reading the block: the parent's when CreateProcess takes it,
+//! the child's when its runtime starts. A parent's _spawn*, system() and _popen build one for every CreateProcess; the
 //! child's C runtime reads it at its start, through GetStartupInfo, and opens descriptor i on
 //! handle i.
 //!
@@ -49,10 +51,6 @@ const INVALID_HANDLE_VALUE: u32 = u32::MAX;
 /// The C runtimes' handle of a descriptor without a console (Wine: dlls/msvcrt/file.c
 /// MSVCRT_NO_CONSOLE).
 const NO_CONSOLE: u32 = -2i32 as u32;
-/// Zero bytes kept after the child's copy of a block, so that a handle its end cuts short reads
-/// as the bytes that are there and zeros (what `descriptors` reads), not as what the heap holds
-/// next.
-const TAIL: usize = 3;
 /// The token of no block.
 const NONE: &str = "-";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -77,19 +75,20 @@ fn count(block: &[u8]) -> u32 {
 }
 
 /// (flags, handle) of each descriptor a runtime's start can take from `block` whose handle
-/// starts inside the block: descriptor i's flags are the byte at 4 + i, its handle the four
-/// bytes at 4 + count + 4 * i (cut short by the block's end, the rest reads as zeros).
+/// starts inside the block: descriptor i's flags are the byte at 4 + i, its handle the `width`
+/// bytes at 4 + count + width * i (cut short by the block's end, the rest reads as zeros). Of
+/// an 8-byte handle the low half is taken: handles are 32-bit numbers here.
 // provenance: wine-informed dlls/msvcrt/file.c msvcrt_create_io_inherit_block
 // Wine: dlls/msvcrt/file.c msvcrt_create_io_inherit_block (the layout), msvcrt_init_io (at most
 // MSVCRT_MAX_FILES descriptors)
-fn descriptors(block: &[u8]) -> Vec<(u8, u32)> {
+fn descriptors(block: &[u8], width: usize) -> Vec<(u8, u32)> {
     let count = count(block);
     let Ok(handles_at) = usize::try_from(count).map(|n| n.saturating_add(4)) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for i in 0..usize::try_from(count.min(MAX_FDS)).unwrap_or(0) {
-        let Some(handle) = u32_at(block, handles_at.saturating_add(i.saturating_mul(4))) else {
+        let Some(handle) = u32_at(block, handles_at.saturating_add(i.saturating_mul(width))) else {
             break;
         };
         let flags = block.get(i.saturating_add(4)).copied().unwrap_or(0);
@@ -132,7 +131,7 @@ pub(super) fn read(ctx: &Context, cb: u16, block: u32) -> Option<Vec<u8>> {
         return None;
     };
     let bytes = bytes.to_vec();
-    if descriptors(&bytes)
+    if descriptors(&bytes, crate::guest::ptr_size(ctx) as usize)
         .iter()
         .any(|&(flags, h)| flags & FOPEN != 0 && !same_in_a_child(h))
     {
@@ -257,15 +256,19 @@ pub(super) fn adopt(ctx: &mut Context, block: &[u8]) -> (u16, u32) {
         Ok(cb) if cb != 0 => cb,
         _ => return (0, 0),
     };
+    let width = crate::guest::ptr_size(ctx) as usize;
     let claimed = match usize::try_from(count(block)) {
         Ok(n) if n <= MAX_BLOCK => {
-            let handles = n.min(MAX_FDS as usize).saturating_mul(4);
+            let handles = n.min(MAX_FDS as usize).saturating_mul(width);
             n.saturating_add(4).saturating_add(handles)
         }
         _ => 0,
     };
     let mut image = block.to_vec();
-    image.resize(block.len().max(claimed).saturating_add(TAIL), 0);
+    // Zeros after it, so that a handle the block's end cuts short reads as the bytes that are
+    // there and zeros (what `descriptors` reads), not as what the heap holds next.
+    let tail = width.saturating_sub(1);
+    image.resize(block.len().max(claimed).saturating_add(tail), 0);
     let addr = u32::try_from(image.len())
         .ok()
         .and_then(|len| lock().process_heap.try_alloc(&mut ctx.memory, len))
@@ -278,6 +281,6 @@ pub(super) fn adopt(ctx: &mut Context, block: &[u8]) -> (u16, u32) {
         );
         return (0, 0);
     };
-    keep_out(descriptors(block).into_iter().map(|(_, h)| h));
+    keep_out(descriptors(block, width).into_iter().map(|(_, h)| h));
     (cb, addr)
 }

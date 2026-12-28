@@ -62,6 +62,19 @@ const SIZE: usize = 68;
 /// Where the standard handles start in a STARTUPINFO (GetStartupInfoW stores none without
 /// STARTF_USESTDHANDLES).
 const STD_AT: usize = 56;
+/// sizeof(STARTUPINFOA) and sizeof(STARTUPINFOW) on x64, and where hStdInput is there (the
+/// pointers and handles are 8 bytes; offsets from mingw's processthreadsapi.h declaration).
+const SIZE64: usize = 104;
+const STD_AT64: usize = 80;
+/// lpReserved, lpDesktop, lpTitle and lpReserved2: (x86 offset, x64 offset).
+const POINTERS: [(usize, usize); 4] = [(4, 8), (8, 16), (12, 24), (52, 72)];
+/// hStdInput, hStdOutput and hStdError: (x86 offset, x64 offset).
+const HANDLES: [(usize, usize); 3] = [(56, 80), (60, 88), (64, 96)];
+/// The nine DWORDs from dwX to wShowWindow and cbReserved2 are together in both layouts, from
+/// these offsets.
+const DWORDS: usize = 9;
+const DWORDS_AT: usize = 16;
+const DWORDS_AT64: usize = 32;
 /// A string read from the parent's STARTUPINFO is cut after this many units.
 const MAX_UNITS: u32 = 0x8000;
 /// The bits of VAR's console mask: hStdInput, hStdOutput, hStdError is a console handle.
@@ -126,6 +139,50 @@ fn read_u32(b: &[u8], at: usize) -> u32 {
         .and_then(|s| s.try_into().ok())
         .map(u32::from_le_bytes)
         .unwrap_or(0)
+}
+
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
+    if let Some(dst) = out.get_mut(at..at.saturating_add(bytes.len())) {
+        dst.copy_from_slice(bytes);
+    }
+}
+
+/// An x86 STARTUPINFO's fields in the x64 layout.
+fn widen(s: &[u8; SIZE]) -> [u8; SIZE64] {
+    let mut out = [0u8; SIZE64];
+    put(&mut out, 0, &(SIZE64 as u32).to_le_bytes());
+    for (from, to) in POINTERS {
+        put(&mut out, to, &u64::from(read_u32(s, from)).to_le_bytes());
+    }
+    for i in 0..DWORDS {
+        let at = i.saturating_mul(4);
+        let value = read_u32(s, DWORDS_AT.saturating_add(at));
+        put(
+            &mut out,
+            DWORDS_AT64.saturating_add(at),
+            &value.to_le_bytes(),
+        );
+    }
+    for (from, to) in HANDLES {
+        let h = crate::guest::handle64(read_u32(s, from));
+        put(&mut out, to, &h.to_le_bytes());
+    }
+    out
+}
+
+/// An x64 STARTUPINFO's fields in the x86 layout: the low half of each pointer and handle.
+fn narrow(s: &[u8]) -> [u8; SIZE] {
+    let mut out = [0u8; SIZE];
+    put(&mut out, 0, &(SIZE as u32).to_le_bytes());
+    for (to, from) in POINTERS.into_iter().chain(HANDLES) {
+        put(&mut out, to, &read_u32(s, from).to_le_bytes());
+    }
+    for i in 0..DWORDS {
+        let at = i.saturating_mul(4);
+        let value = read_u32(s, DWORDS_AT64.saturating_add(at));
+        put(&mut out, DWORDS_AT.saturating_add(at), &value.to_le_bytes());
+    }
+    out
 }
 
 /// A NUL-terminated string at `p` (ANSI, or UTF-16 with `wide`), as UTF-16; None for NULL.
@@ -246,8 +303,9 @@ pub(super) fn encode(
     flags: u32,
     inherit: bool,
 ) -> String {
-    let raw = crate::guest::bytes(&ctx.memory, startup, SIZE)
-        .map(<[u8]>::to_vec)
+    let long = ctx.cpu.long_mode();
+    let raw = crate::guest::bytes(&ctx.memory, startup, if long { SIZE64 } else { SIZE })
+        .map(|b| if long { narrow(b).to_vec() } else { b.to_vec() })
         .unwrap_or_else(|| vec![0; SIZE]);
     let mut numbers = [0u32; 8];
     for (i, n) in numbers.iter_mut().enumerate() {
@@ -585,6 +643,20 @@ fn copy_string(ctx: &mut Context, s: &Option<Vec<u16>>, wide: bool) -> u32 {
     addr
 }
 
+/// GetStartupInfoA's (`wide` false) or GetStartupInfoW's store at the program's `at`, in the
+/// program's layout (startup_info); false if it isn't guest memory.
+pub(super) fn store_startup_info(ctx: &mut Context, at: u32, wide: bool) -> bool {
+    let (info, len) = startup_info(ctx, wide);
+    if !ctx.cpu.long_mode() {
+        let info = info.get(..len).unwrap_or(&info);
+        return crate::guest::write_bytes(&mut ctx.memory, at, info);
+    }
+    let info64 = widen(&info);
+    let len = if len == SIZE { SIZE64 } else { STD_AT64 };
+    let info64 = info64.get(..len).unwrap_or(&info64);
+    crate::guest::write_bytes(&mut ctx.memory, at, info64)
+}
+
 /// What GetStartupInfoA (`wide` false) or GetStartupInfoW stores, and how many bytes of it: all
 /// 68, but GetStartupInfoW leaves the handles alone without STARTF_USESTDHANDLES, where
 /// GetStartupInfoA reports INVALID_HANDLE_VALUE. cbReserved2 and lpReserved2 are the C runtime's
@@ -594,7 +666,7 @@ fn copy_string(ctx: &mut Context, s: &Option<Vec<u16>>, wide: bool) -> u32 {
 // provenance: wine-informed dlls/kernel32/kernel_main.c copy_startup_info
 // Wine: dlls/kernel32/kernel_main.c copy_startup_info (GetStartupInfoA's copy) and
 // dlls/kernelbase/process.c GetStartupInfoW
-pub(super) fn startup_info(ctx: &mut Context, wide: bool) -> ([u8; SIZE], usize) {
+fn startup_info(ctx: &mut Context, wide: bool) -> ([u8; SIZE], usize) {
     if wide && let Some(out) = from_params(ctx) {
         return out;
     }

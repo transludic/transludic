@@ -8,6 +8,9 @@ use runtime::Context;
 
 /// sizeof(PROCESS_MEMORY_COUNTERS) for a 32-bit program: cb, PageFaultCount, then eight SIZE_Ts.
 pub const PROCESS_MEMORY_COUNTERS_SIZE: u32 = 40;
+/// The same for a 64-bit program: the SIZE_Ts are 8 bytes, from offset 8 (mingw's psapi.h
+/// declaration).
+pub const PROCESS_MEMORY_COUNTERS_SIZE64: u32 = 72;
 
 /// K32GetProcessMemoryInfo. Wine: dlls/kernelbase/debug.c K32GetProcessMemoryInfo: a `cb`
 /// under sizeof(PROCESS_MEMORY_COUNTERS) is ERROR_INSUFFICIENT_BUFFER before the handle is
@@ -22,7 +25,13 @@ pub fn K32GetProcessMemoryInfo(
     ppsmemCounters: u32,
     cb: u32,
 ) -> bool {
-    if cb < PROCESS_MEMORY_COUNTERS_SIZE {
+    let long = ctx.cpu.long_mode();
+    let counters = if long {
+        PROCESS_MEMORY_COUNTERS_SIZE64
+    } else {
+        PROCESS_MEMORY_COUNTERS_SIZE
+    };
+    if cb < counters {
         super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }
@@ -46,19 +55,14 @@ pub fn K32GetProcessMemoryInfo(
     // cb, PageFaultCount, PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage,
     // QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage,
     // PeakPagefileUsage.
-    let vals = [
-        PROCESS_MEMORY_COUNTERS_SIZE,
-        0,
-        size,
-        size,
-        0,
-        0,
-        0,
-        0,
-        size,
-        size,
-    ];
-    let out: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let vals = [size, size, 0, 0, 0, 0, size, size];
+    let mut out: Vec<u8> = [counters, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    for v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+        if long {
+            out.extend_from_slice(&[0u8; 4]); // a SIZE_T's upper half
+        }
+    }
     match crate::guest::user_bytes_mut(&mut ctx.memory, ppsmemCounters, out.len()) {
         Some(buf) => buf.iter_mut().zip(out).for_each(|(d, s)| *d = s),
         None => {
@@ -151,12 +155,13 @@ pub fn K32EnumProcessModules(
         return false;
     }
     let modules = super::dll::module_list(ctx);
-    let total_bytes = (modules.len() as u32).saturating_mul(4);
-    let cap = (cb >> 2) as usize;
+    let size = crate::guest::ptr_size(ctx); // sizeof(HMODULE)
+    let total_bytes = (modules.len() as u32).saturating_mul(size);
+    let cap = cb.checked_div(size).unwrap_or(0) as usize;
     let count = modules.len().min(cap);
     for (i, &(base, _, _)) in modules.iter().take(count).enumerate() {
-        let dst = lphModule.wrapping_add((i as u32).wrapping_mul(4));
-        if !crate::guest::write_user(&mut ctx.memory, dst, &base.to_le_bytes()) {
+        let dst = lphModule.wrapping_add((i as u32).wrapping_mul(size));
+        if !crate::guest::write_ptr(ctx, dst, u64::from(base)) {
             crate::guest::bad_pointer("EnumProcessModules", dst);
             super::set_last_error(ERROR_NOACCESS);
             return false;
