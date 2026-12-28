@@ -30,6 +30,13 @@ pub const READ_SET: u32 = 0x10000;
 pub const WRITE_SET: u32 = 0x11000;
 pub const EXCEPT_SET: u32 = 0x12000;
 pub const TIMEVAL: u32 = 0x13000;
+/// The vectored calls' WSABUF array, buffers, count and flags, and the text they send.
+pub const VEC: u32 = 0x20000;
+pub const B1: u32 = 0x20100;
+pub const B2: u32 = 0x20200;
+pub const COUNT: u32 = 0x20300;
+pub const FLAGS: u32 = 0x20304;
+pub const SRC: u32 = 0x20400;
 /// 8 MB, all zero.
 pub const HUGE: u32 = 0x10_0000;
 pub const HUGE_LEN: usize = 8 << 20;
@@ -172,6 +179,22 @@ impl Probe {
         }
         assert_eq!(p.long(), long, "a 64-bit recording needs the x64 build");
         p
+    }
+
+    /// The WSABUF array at VEC: {len, buf}, the pointer aligned to its width.
+    pub fn wsabufs(&mut self, bufs: &[(u32, u32)]) -> u32 {
+        let stride: u32 = if self.long() { 16 } else { 8 };
+        for (i, &(buf, len)) in bufs.iter().enumerate() {
+            let at = VEC + i as u32 * stride;
+            fill(&mut self.ctx, at, stride as usize, 0);
+            wr(&mut self.ctx, at, &len.to_le_bytes());
+            wr(&mut self.ctx, at + stride / 2, &buf.to_le_bytes());
+        }
+        VEC
+    }
+
+    pub fn word(&self, at: u32) -> u32 {
+        u32::from_le_bytes(rd(&self.ctx, at, 4).try_into().unwrap())
     }
 
     pub fn long(&self) -> bool {

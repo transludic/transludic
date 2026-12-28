@@ -664,14 +664,11 @@ pub fn WSASocketW(
     #[cfg(all(unix, not(target_family = "wasm")))]
     if net::sock::on() {
         const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
-        if lpProtocolInfo != 0 {
-            crate::faked::faked!(
-                "ws2_32",
-                "WSASocket from a WSAPROTOCOL_INFO: WSAEOPNOTSUPP (Windows makes a socket from it)"
-            );
-            return fail_with(net::errors::WSAEOPNOTSUPP);
-        }
         let inherit = dwFlags & WSA_FLAG_NO_HANDLE_INHERIT == 0;
+        if lpProtocolInfo != 0 {
+            return net::wsa::socket_from_info(_ctx, af, ty, protocol, lpProtocolInfo, inherit)
+                as i32;
+        }
         return net::sock::create(af, ty, protocol, inherit) as i32;
     }
     fail_with(WSANOTINITIALISED)
@@ -692,6 +689,26 @@ pub fn WSASend(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSASend with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        return net::wsa::send(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesSent,
+            dwFlags,
+            None,
+        );
+    }
     if crate::wsock32::null() {
         return null_net::send(
             _ctx,
@@ -724,6 +741,26 @@ pub fn WSARecv(
 ) -> i32 {
     if dwBufferCount == 0 {
         return fail_with(WSAEINVAL);
+    }
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSARecv with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        return net::wsa::recv(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesRecvd,
+            lpFlags,
+            None,
+        );
     }
     if crate::wsock32::null() {
         return null_net::recv(_ctx, s, dwBufferCount, lpOverlapped, lpCompletionRoutine);
@@ -823,6 +860,30 @@ pub fn WSARecvFrom(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSARecvFrom with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        if dwBufferCount == 0 {
+            return fail_with(WSAEINVAL);
+        }
+        let from = (lpFrom != 0).then_some((lpFrom, lpFromlen));
+        return net::wsa::recv(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesRecvd,
+            lpFlags,
+            from,
+        );
+    }
     if crate::wsock32::null() {
         if dwBufferCount == 0 {
             return fail_with(WSAEINVAL);
@@ -849,6 +910,27 @@ pub fn WSASendTo(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSASendTo with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        let to = (lpTo != 0).then_some((lpTo, iTolen as u32));
+        return net::wsa::send(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesSent,
+            dwFlags,
+            to,
+        );
+    }
     if crate::wsock32::null() {
         return null_net::send(
             _ctx,
@@ -861,6 +943,76 @@ pub fn WSASendTo(
         );
     }
     not_a_socket()
+}
+
+/// WSAAccept: accept, asking the program's condition function about the connection first.
+#[win32_derive::dllexport]
+pub fn WSAAccept(
+    ctx: &mut Context,
+    s: u32,
+    addr: u32,
+    addrlen: u32,
+    lpfnCondition: u32,
+    dwCallbackData: u32,
+) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() && lpfnCondition != 0 {
+        return net::wsa::accept(ctx, s, addr, addrlen, lpfnCondition, dwCallbackData) as i32;
+    }
+    accept(ctx, s, addr, addrlen)
+}
+
+/// WSAConnect: connect. TCP carries no data with a connect, so the caller's and callee's
+/// buffers and the quality of service are not used (sock_tcp: it succeeds with them).
+#[win32_derive::dllexport]
+pub fn WSAConnect(
+    ctx: &mut Context,
+    s: u32,
+    name: u32,
+    namelen: i32,
+    lpCallerData: u32,
+    lpCalleeData: u32,
+    lpSQOS: u32,
+    lpGQOS: u32,
+) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() && (lpCallerData != 0 || lpCalleeData != 0 || lpSQOS | lpGQOS != 0) {
+        crate::faked::faked!(
+            "ws2_32",
+            "WSAConnect's connect data and quality of service: ignored"
+        );
+    }
+    connect(ctx, s, name, namelen)
+}
+
+fn duplicate(ctx: &mut Context, s: u32, process: u32, info: u32, wide: bool) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::wsa::duplicate(ctx, s, process, info, wide);
+    }
+    not_a_socket()
+}
+
+/// WSADuplicateSocketA: what WSASocket needs to share socket `s` (within this process).
+#[win32_derive::dllexport]
+pub fn WSADuplicateSocketA(
+    ctx: &mut Context,
+    s: u32,
+    dwProcessId: u32,
+    lpProtocolInfo: u32,
+) -> i32 {
+    duplicate(ctx, s, dwProcessId, lpProtocolInfo, false)
+}
+
+/// WSADuplicateSocketW: WSADuplicateSocketA with a WSAPROTOCOL_INFOW.
+#[win32_derive::dllexport]
+pub fn WSADuplicateSocketW(
+    ctx: &mut Context,
+    s: u32,
+    dwProcessId: u32,
+    lpProtocolInfo: u32,
+) -> i32 {
+    duplicate(ctx, s, dwProcessId, lpProtocolInfo, true)
 }
 
 /// inet_addr: an IPv4 address in dotted form ("a.b.c.d", or "a.b.c" with c a 16-bit part,

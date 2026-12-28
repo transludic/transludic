@@ -4,7 +4,11 @@
 use super::tests_net_replay::*;
 use super::tests_net_util::*;
 use crate::test_util::in_own_process_with_env;
+use crate::test_util::{CALLBACK_8, ON_CALLBACK};
 use crate::ws2_32;
+use runtime::Context;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const INVALID: u32 = !0;
@@ -635,6 +639,258 @@ fn timeouts(p: &mut Probe) {
     p.close(a);
 }
 
+/// WSASend's and WSARecv's row: the result, the count, the flags and `show` bytes of `buf`.
+fn wsa_row(p: &mut Probe, name: &str, (r, e): (i32, u32), flags: u32, buf: u32, show: usize) {
+    let n = p.word(COUNT);
+    let mut row = format!("{name}: ret {r} err {e} n {n:08x} flags {flags:08x}");
+    if show != 0 {
+        row += &format!(" buf {}", hex(&rd(&p.ctx, buf, show)));
+    }
+    p.push(row);
+}
+
+fn vectored(p: &mut Probe) {
+    let (c, a) = p.pair();
+    wr(&mut p.ctx, SRC, b"abcde");
+    let v = p.wsabufs(&[(SRC, 2), (0, 0), (SRC + 2, 3)]);
+    for (name, bufs, count) in [
+        ("WSASend 2+0+3", v, 3),
+        ("WSASend count 0", v, 0),
+        ("WSASend NULL buffers count 0", 0, 0),
+    ] {
+        fill(&mut p.ctx, COUNT, 4, 0xcc);
+        let r = p.call(|x| ws2_32::WSASend(x, c, bufs, count, COUNT, 0, 0, 0));
+        wsa_row(p, name, r, 0, 0, 0);
+    }
+    p.row("WSASend NULL count", |x| {
+        ws2_32::WSASend(x, c, v, 1, 0, 0, 0, 0)
+    });
+    p.wait_read(a, GUARD);
+    sleep(100);
+    p.nonblock(a, 1);
+    let v = p.wsabufs(&[(B1, 3), (B2, 5)]);
+    // Receive into `count` buffers with `flags`, both buffers filled with cc first.
+    let receive = |p: &mut Probe, count: u32, flags: u32| {
+        fill(&mut p.ctx, B1, 3, 0xcc);
+        fill(&mut p.ctx, B2, 5, 0xcc);
+        fill(&mut p.ctx, COUNT, 4, 0xcc);
+        wr(&mut p.ctx, FLAGS, &flags.to_le_bytes());
+        p.call(|x| ws2_32::WSARecv(x, a, v, count, COUNT, FLAGS, 0, 0))
+    };
+    let r = receive(p, 2, MSG_PEEK as u32);
+    let flags = p.word(FLAGS);
+    wsa_row(p, "WSARecv peek 3+5", r, flags, B2, 5);
+    let r = receive(p, 2, 0);
+    let flags = p.word(FLAGS);
+    wsa_row(p, "WSARecv 3+5", r, flags, B1, 3);
+    let second = hex(&rd(&p.ctx, B2, 5));
+    p.push(format!("WSARecv 3+5: second buf {second}"));
+    for (name, count, flags) in [
+        ("WSARecv non-blocking, empty", 2, 0),
+        ("WSARecv count 0", 0, 0),
+        ("WSARecv MSG_PARTIAL", 1, 0x8000),
+    ] {
+        let r = receive(p, count, flags);
+        let flags = p.word(FLAGS);
+        wsa_row(p, name, r, flags, 0, 0);
+    }
+    wr(&mut p.ctx, FLAGS, &0u32.to_le_bytes());
+    let r = p.call(|x| ws2_32::WSARecv(x, a, v, 1, 0, FLAGS, 0, 0));
+    wr(&mut p.ctx, COUNT, &0u32.to_le_bytes());
+    let flags = p.word(FLAGS);
+    wsa_row(p, "WSARecv NULL count", r, flags, 0, 0);
+    p.close(c);
+    p.wait_read(a, GUARD);
+    let r = receive(p, 2, 0);
+    let flags = p.word(FLAGS);
+    wsa_row(p, "WSARecv peer closed", r, flags, 0, 0);
+    p.close(a);
+}
+
+/// What the condition function was given.
+#[derive(Default)]
+struct Cond {
+    verdict: u32,
+    calls: u32,
+    cookie: u32,
+    id_len: u32,
+    callee_len: u32,
+    data_null: bool,
+    callee_data_len: i32,
+}
+
+const CF_ACCEPT: u32 = 0;
+const CALLER: u32 = 0x20500;
+const CALLEE: u32 = 0x20600;
+
+/// Make CALLBACK_8 the condition function, noting its arguments in the returned value.
+fn condition() -> Rc<RefCell<Cond>> {
+    let cond = Rc::new(RefCell::new(Cond::default()));
+    let seen = cond.clone();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _, a| {
+            // The first five arguments come with the callback, the others are on the stack.
+            let esp = ctx.cpu.regs.esp;
+            let stack = |ctx: &Context, i: u32| ctx.memory.read::<u32>(esp + 4 + 4 * i);
+            let [id, data, _, _, callee] = a;
+            let buf = |ctx: &Context, at: u32| match at {
+                0 => (0, 0),
+                at => (ctx.memory.read::<u32>(at), ctx.memory.read::<u32>(at + 4)),
+            };
+            let callee_data = stack(ctx, 5);
+            let mut cond = seen.borrow_mut();
+            cond.calls += 1;
+            cond.cookie = stack(ctx, 7);
+            let (id_len, id_buf) = buf(ctx, id);
+            let (callee_len, callee_buf) = buf(ctx, callee);
+            cond.id_len = id_len;
+            cond.callee_len = callee_len;
+            let (data_len, data_buf) = buf(ctx, data);
+            cond.data_null = data_len == 0 || data_buf == 0;
+            cond.callee_data_len = match callee_data {
+                0 => -1,
+                at => buf(ctx, at).0 as i32,
+            };
+            for (from, len, to) in [(id_buf, id_len, CALLER), (callee_buf, callee_len, CALLEE)] {
+                if from != 0 && len >= 16 {
+                    let bytes = rd(ctx, from, 16);
+                    wr(ctx, to, &bytes);
+                }
+            }
+            ctx.cpu.regs.eax = cond.verdict;
+        }))
+    });
+    cond
+}
+
+fn wsa_accept_case(p: &mut Probe, cond: &RefCell<Cond>, name: &str, l: u32, verdict: u32) {
+    let lport = p.port_of(l);
+    let c = p.tcp();
+    let to = p.lo(lport);
+    assert_eq!(ws2_32::connect(&mut p.ctx, c, to, 16), 0);
+    let cport = p.port_of(c);
+    assert_eq!(p.wait_read(l, GUARD), 1);
+    *cond.borrow_mut() = Cond {
+        verdict,
+        ..Cond::default()
+    };
+    fill(&mut p.ctx, CALLER, 16, 0);
+    fill(&mut p.ctx, CALLEE, 16, 0);
+    fill(&mut p.ctx, OUT, 16, 0xcc);
+    wr(&mut p.ctx, LEN, &16u32.to_le_bytes());
+    let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, OUT, LEN, CALLBACK_8, 77));
+    let len = p.word(LEN);
+    let row = {
+        let c = cond.borrow();
+        format!(
+            "{name}: {} err {e} calls {} cookie {} id {} callee {} nodata {} calleedata {} len {len}{}",
+            kind(a),
+            c.calls,
+            c.cookie,
+            c.id_len,
+            c.callee_len,
+            i32::from(c.data_null),
+            c.callee_data_len,
+            addr_text(&p.ctx, OUT, cport)
+        )
+    };
+    p.push(row);
+    let row = format!(
+        "{name}: caller{} callee{}",
+        addr_text(&p.ctx, CALLER, cport),
+        addr_text(&p.ctx, CALLEE, lport)
+    );
+    p.push(row);
+    p.nonblock(c, 1);
+    if a == -1 {
+        p.wait_read(c, 500);
+        p.recv_row(&format!("{name}: client recv"), c, 4, 0, 1);
+        p.nonblock(l, 1);
+        cond.borrow_mut().calls = 0;
+        cond.borrow_mut().verdict = CF_ACCEPT;
+        let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, 0, 0, CALLBACK_8, 78));
+        let calls = cond.borrow().calls;
+        p.push(format!(
+            "{name}: WSAAccept after it: {} err {e} calls {calls}",
+            kind(a)
+        ));
+        p.nonblock(l, 0);
+        if a != -1 {
+            p.close(a as u32);
+        }
+    } else {
+        p.close(a as u32);
+    }
+    p.close(c);
+}
+
+fn wsa_connects(p: &mut Probe) {
+    let (l, port) = p.listener();
+    let cond = condition();
+    // The test callback reads the 32-bit convention's stack.
+    if !p.long() {
+        for (name, verdict) in [
+            ("WSAAccept CF_ACCEPT", CF_ACCEPT),
+            ("WSAAccept CF_REJECT", 1),
+            ("WSAAccept CF_DEFER", 2),
+            ("WSAAccept verdict 5", 5),
+        ] {
+            wsa_accept_case(p, &cond, name, l, verdict);
+        }
+    }
+    p.nonblock(l, 1);
+    cond.borrow_mut().calls = 0;
+    let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, 0, 0, CALLBACK_8, 1));
+    let calls = cond.borrow().calls;
+    p.push(format!(
+        "WSAAccept nobody: {} err {e} calls {calls}",
+        kind(a)
+    ));
+    p.nonblock(l, 0);
+    let c = p.tcp();
+    let to = p.lo(port);
+    assert_eq!(ws2_32::connect(&mut p.ctx, c, to, 16), 0);
+    p.wait_read(l, GUARD);
+    let a = p.socket_row("WSAAccept no condition", |x| {
+        ws2_32::WSAAccept(x, l, 0, 0, 0, 0)
+    });
+    p.close(a);
+    p.close(c);
+
+    let connect = |p: &mut Probe, name: &str, s: u32, at: u32, caller: u32, callee: u32| {
+        p.row(name, |x| {
+            ws2_32::WSAConnect(x, s, at, 16, caller, callee, 0, 0)
+        });
+    };
+    let c = p.tcp();
+    let to = p.lo(port);
+    connect(p, "WSAConnect", c, to, 0, 0);
+    connect(p, "WSAConnect again", c, to, 0, 0);
+    p.close(c);
+    wr(&mut p.ctx, SRC, b"abc");
+    for (name, len, is_caller) in [
+        ("WSAConnect with caller data", 3, true),
+        ("WSAConnect with empty callee buffer", 0, false),
+    ] {
+        let c = p.tcp();
+        let v = p.wsabufs(&[(SRC, len)]);
+        let (caller, callee) = if is_caller { (v, 0) } else { (0, v) };
+        connect(p, name, c, to, caller, callee);
+        p.close(c);
+    }
+    let c = p.tcp();
+    p.nonblock(c, 1);
+    connect(p, "WSAConnect non-blocking", c, to, 0, 0);
+    p.close(c);
+    let (refuser, dead) = p.bound(true);
+    let c = p.tcp();
+    let to = p.lo(dead);
+    connect(p, "WSAConnect refused", c, to, 0, 0);
+    p.close(c);
+    p.close(refuser);
+    p.close(l);
+}
+
 fn amount(r: i32) -> &'static str {
     match r {
         -1 => "-1",
@@ -734,16 +990,29 @@ fn large(p: &mut Probe) {
 }
 
 const SKIP: &[&str] = &[
-    // WSASend, WSARecv, WSAConnect and WSAAccept: turn 3.
-    "WSASend",
-    "WSARecv",
-    "WSAAccept",
-    "WSAConnect",
     // How much a non-blocking send takes at once is the host's buffers': Linux takes a part.
     "non-blocking send of 8 MB",
 ];
 
 const DIFFERS: &[(&str, &str)] = &[
+    // The recorded callee data length is memory nobody wrote (it differs between the two
+    // recordings); ours passes an empty buffer.
+    (
+        "WSAAccept CF_ACCEPT: socket",
+        "WSAAccept CF_ACCEPT: socket err 0 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 0 len 16 family 0002 port same addr 7f000001 zero 0",
+    ),
+    (
+        "WSAAccept CF_REJECT: invalid",
+        "WSAAccept CF_REJECT: invalid err 10061 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 0 len 16 family 0002 port same addr 7f000001 zero 0",
+    ),
+    (
+        "WSAAccept CF_DEFER: invalid",
+        "WSAAccept CF_DEFER: invalid err 11002 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 0 len 16 family 0002 port same addr 7f000001 zero 0",
+    ),
+    (
+        "WSAAccept verdict 5: invalid",
+        "WSAAccept verdict 5: invalid err 10038 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 0 len 16 family 0002 port same addr 7f000001 zero 0",
+    ),
     // Microsoft: recv, MSG_WAITALL waits for the full length, and is WSAEOPNOTSUPP on a
     // non-blocking socket or with MSG_PEEK.
     (
@@ -802,11 +1071,18 @@ fn replay(long: bool, recording: &str) {
     recv_flags(&mut p);
     send_flags(&mut p);
     timeouts(&mut p);
+    vectored(&mut p);
+    wsa_connects(&mut p);
     large(&mut p);
     p.listener();
     let to = p.lo([0, 0]);
     bind_try(&mut p, "bind namelen -1", to, -1);
-    p.compare(recording, SKIP, DIFFERS);
+    let mut skip = SKIP.to_vec();
+    if long {
+        // The test's condition function is 32-bit code.
+        skip.extend(["WSAAccept CF", "WSAAccept verdict"]);
+    }
+    p.compare(recording, &skip, DIFFERS);
 }
 
 #[test]

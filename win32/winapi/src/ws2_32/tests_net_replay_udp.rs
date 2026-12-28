@@ -450,12 +450,68 @@ fn last(p: &mut Probe) {
     p.close(s);
 }
 
+fn vectored(p: &mut Probe) {
+    let (r, rport) = p.bound(false);
+    let (s, sport) = p.bound(false);
+    p.nonblock(r, 1);
+    wr(&mut p.ctx, SRC, b"abcdef");
+    let to = p.lo(rport);
+    let v = p.wsabufs(&[(SRC, 2), (SRC + 2, 4)]);
+    // Send `count` buffers to `to`; the row with the count of bytes sent.
+    let send = |p: &mut Probe, name: &str, count: u32, to: u32, tolen: i32| {
+        fill(&mut p.ctx, COUNT, 4, 0xcc);
+        let (ret, e) = p.call(|x| ws2_32::WSASendTo(x, s, v, count, COUNT, 0, to, tolen, 0, 0));
+        let n = p.word(COUNT);
+        p.push(format!("{name}: ret {ret} err {e} n {n:08x}"));
+    };
+    send(p, "WSASendTo 2+4", 2, to, 16);
+    p.row("WSASendTo NULL count", |x| {
+        ws2_32::WSASendTo(x, s, v, 2, 0, 0, to, 16, 0, 0)
+    });
+    send(p, "WSASendTo count 0", 0, to, 16);
+    send(p, "WSASendTo no address, unconnected", 2, 0, 0);
+    sleep(100);
+    while ws2_32::recv(&mut p.ctx, r, BUF, 64, 0) >= 0 {}
+    for (i, name) in [
+        "WSARecvFrom 3+5 of 6",
+        "WSARecvFrom 3 of 6",
+        "WSARecvFrom nothing there",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i < 2 {
+            p.sendto(s, b"abcdef", rport);
+            p.wait_read(r, GUARD);
+        }
+        let v = p.wsabufs(&[(B1, 3), (B2, 5)]);
+        fill(&mut p.ctx, B1, 3, 0xcc);
+        fill(&mut p.ctx, B2, 5, 0xcc);
+        fill(&mut p.ctx, OUT, 16, 0xcc);
+        wr(&mut p.ctx, LEN, &16u32.to_le_bytes());
+        fill(&mut p.ctx, COUNT, 4, 0xcc);
+        wr(&mut p.ctx, FLAGS, &0u32.to_le_bytes());
+        let count = if i == 1 { 1 } else { 2 };
+        let (ret, e) =
+            p.call(|x| ws2_32::WSARecvFrom(x, r, v, count, COUNT, FLAGS, OUT, LEN, 0, 0));
+        let row = format!(
+            "{name}: ret {ret} err {e} n {:08x} flags {:08x} buf {}{} len {}{}",
+            p.word(COUNT),
+            p.word(FLAGS),
+            hex(&rd(&p.ctx, B1, 3)),
+            hex(&rd(&p.ctx, B2, 5)),
+            p.word(LEN),
+            addr_text(&p.ctx, OUT, sport)
+        );
+        p.push(row);
+    }
+    p.close(r);
+    p.close(s);
+}
+
 const SKIP: &[&str] = &[
     // Ours answers at once (below), so nothing is left blocked.
     "recvfrom unbound blocking: still",
-    // WSASendTo and WSARecvFrom: turn 3.
-    "WSASendTo",
-    "WSARecvFrom",
 ];
 
 const DIFFERS: &[(&str, &str)] = &[
@@ -538,6 +594,7 @@ fn replay(long: bool, recording: &str) {
     closed_port(&mut p);
     sizes(&mut p);
     broadcasts(&mut p);
+    vectored(&mut p);
     last(&mut p);
     p.compare(recording, SKIP, DIFFERS);
 }

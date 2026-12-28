@@ -80,6 +80,10 @@ pub struct State {
     pub port_reset: bool,
     pub oob_inline: bool,
     pub opts: super::options::Opts,
+    /// A listener's connection WSAAccept's condition put off (CF_DEFER): the next accept's.
+    pub deferred: Option<(HostSocket, SocketAddr)>,
+    /// One its condition answered with no verdict: held open, never offered again.
+    pub orphan: Option<HostSocket>,
     /// When the connection was made (SO_CONNECT_TIME).
     pub connected_at: Option<std::time::Instant>,
 }
@@ -246,9 +250,18 @@ pub fn close_all(_ctx: &mut Context) {
 /// The last handle of `sock` is gone (kernel32 calls this, holding no lock). Blocked calls are
 /// woken to find `closing`; a blocked send stays blocked and keeps the host socket (sock_life).
 pub fn teardown(sock: &Arc<Socket>) {
+    // A socket WSASocket made a second handle for lives while one is left.
+    if crate::kernel32::socket_handles()
+        .into_iter()
+        .any(|h| crate::kernel32::socket_of(h).is_some_and(|other| Arc::ptr_eq(&other, sock)))
+    {
+        return;
+    }
     let (wake, host) = {
         let mut s = sock.lock();
         s.closing = true;
+        s.deferred = None;
+        s.orphan = None;
         let wake: Vec<HANDLE> = s
             .waiters
             .iter()

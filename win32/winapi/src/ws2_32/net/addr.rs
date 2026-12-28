@@ -17,8 +17,8 @@ pub fn bytes_at<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
         .unwrap_or([0; N])
 }
 
-const LEN_V4: u32 = 16;
-const LEN_V6: u32 = 28;
+pub const LEN_V4: u32 = 16;
+pub const LEN_V6: u32 = 28;
 
 /// How far the program's sockets reach (THESEUS_NET).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

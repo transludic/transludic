@@ -127,7 +127,25 @@ fn nothing_leaves_the_machine() {
             outside(&mut ctx);
             assert_eq!(ws2_32::connect(&mut ctx, t, ADDR, 16), -1);
             assert_eq!(error(&mut ctx), WSAENETUNREACH);
-            for s in [u, t] {
+            // The WSA forms take addresses too: one WSABUF of one byte of BUF.
+            const WSABUF: u32 = BUF + 0x40;
+            const SENT: u32 = BUF + 0x60;
+            assert!(crate::guest::write_user(
+                &mut ctx.memory,
+                WSABUF,
+                &[1u32.to_le_bytes(), BUF.to_le_bytes()].concat()
+            ));
+            assert_eq!(
+                ws2_32::WSASendTo(&mut ctx, u, WSABUF, 1, SENT, 0, ADDR, 16, 0, 0),
+                -1
+            );
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            assert_eq!(ws2_32::WSAConnect(&mut ctx, u, ADDR, 16, 0, 0, 0, 0), -1);
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            let w = tcp(&mut ctx);
+            assert_eq!(ws2_32::WSAConnect(&mut ctx, w, ADDR, 16, 0, 0, 0, 0), -1);
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            for s in [u, t, w] {
                 assert_eq!(ws2_32::closesocket(&mut ctx, s), 0);
             }
         }

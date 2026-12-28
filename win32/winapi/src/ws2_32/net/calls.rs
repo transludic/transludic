@@ -7,6 +7,7 @@ use super::errors::*;
 use super::sock::{self, Socket, State, Tcp, done, fail};
 use super::sys::{self, Want};
 use super::wait::{Waiting, Woke};
+use super::wsa::Bufs;
 use super::{tcp, udp, wait};
 use runtime::Context;
 use std::sync::Arc;
@@ -374,16 +375,16 @@ pub fn accept(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> u32 {
 pub fn send(ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
-        Some(sock) if sock.stream => ret(tcp::send(ctx, &sock, buf, len, flags)),
-        Some(sock) => ret(udp::send_to(ctx, &sock, buf, len, flags, None)),
+        Some(sock) if sock.stream => ret(tcp::send(ctx, &sock, Bufs::One(buf, len), flags)),
+        Some(sock) => ret(udp::send_to(ctx, &sock, Bufs::One(buf, len), flags, None)),
     }
 }
 
 pub fn recv(ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
-        Some(sock) if sock.stream => ret(tcp::recv(ctx, &sock, buf, len, flags)),
-        Some(sock) => ret(udp::recv_from(ctx, &sock, buf, len, flags, None)),
+        Some(sock) if sock.stream => ret(tcp::recv(ctx, &sock, Bufs::One(buf, len), flags)),
+        Some(sock) => ret(udp::recv_from(ctx, &sock, Bufs::One(buf, len), flags, None)),
     }
 }
 
@@ -399,10 +400,10 @@ pub fn sendto(
 ) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
-        Some(sock) if sock.stream => ret(tcp::send(ctx, &sock, buf, len, flags)),
+        Some(sock) if sock.stream => ret(tcp::send(ctx, &sock, Bufs::One(buf, len), flags)),
         Some(sock) => {
             let to = (to != 0).then_some((to, tolen as u32));
-            ret(udp::send_to(ctx, &sock, buf, len, flags, to))
+            ret(udp::send_to(ctx, &sock, Bufs::One(buf, len), flags, to))
         }
     }
 }
@@ -419,10 +420,10 @@ pub fn recvfrom(
 ) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
-        Some(sock) if sock.stream => ret(tcp::recv(ctx, &sock, buf, len, flags)),
+        Some(sock) if sock.stream => ret(tcp::recv(ctx, &sock, Bufs::One(buf, len), flags)),
         Some(sock) => {
             let from = (from != 0).then_some((from, fromlen));
-            ret(udp::recv_from(ctx, &sock, buf, len, flags, from))
+            ret(udp::recv_from(ctx, &sock, Bufs::One(buf, len), flags, from))
         }
     }
 }

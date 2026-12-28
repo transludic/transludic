@@ -129,6 +129,10 @@ fn now(sock: &Socket, s: &mut State, sets: [bool; 3]) -> [bool; 3] {
             Tcp::Listening | Tcp::Connected => {}
         }
     }
+    // A connection WSAAccept put off is not in the host's queue any more.
+    if s.deferred.is_some() {
+        return [true, false, false];
+    }
     let want = Want {
         read: true,
         write: true,

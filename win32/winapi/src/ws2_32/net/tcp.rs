@@ -8,6 +8,7 @@ use super::calls::{
 use super::errors::*;
 use super::sock::{self, Socket, State, Tcp, done};
 use super::sys::{self, HostSocket, Want};
+use super::wsa::Bufs;
 use runtime::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +24,8 @@ const WRITE: Want = Want {
     write: true,
     except: false,
 };
+/// The most one call copies through a buffer of its own.
+const SCRATCH: u32 = 0x1_0000;
 const EXCEPT: Want = Want {
     read: false,
     write: false,
@@ -166,6 +169,20 @@ pub fn listen(sock: &Arc<Socket>, backlog: i32) -> Result<i32, u32> {
 }
 
 pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) -> Result<u32, u32> {
+    let before = crate::last_error::read_last_error(ctx);
+    let (host, from, waited) = take_pending(ctx, sock)?;
+    // An accept that had to wait leaves 0, one that did not leaves the error as it was
+    // (sock_tcp).
+    crate::kernel32::set_last_error(if waited { 0 } else { before });
+    finish_accept(ctx, sock, host, from, addr, addrlen)
+}
+
+/// Take the next connection off a listener, waiting for one if it blocks: the one WSAAccept
+/// deferred, or the host's. The last value: it had to wait.
+pub fn take_pending(
+    ctx: &mut Context,
+    sock: &Arc<Socket>,
+) -> Result<(HostSocket, SocketAddr, bool), u32> {
     // SO_RCVTIMEO doesn't end an accept (sock_tcp).
     let how = Blocking {
         timeout: NO_TIMEOUT,
@@ -173,11 +190,13 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
         send: false,
         nonblocking_fails: true,
     };
-    let before = crate::last_error::read_last_error(ctx);
     let mut waited = false;
-    let (host, from): (HostSocket, SocketAddr) = block(ctx, sock, how, |_, s| {
+    let (host, from) = block(ctx, sock, how, |_, s| {
         if s.tcp != Tcp::Listening {
             return Err(WSAEINVAL);
+        }
+        if let Some(pair) = s.deferred.take() {
+            return Ok(Step::Done(pair));
         }
         let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
         match host.accept() {
@@ -189,6 +208,33 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
             Err(e) => Err(from_errno(e)),
         }
     })?;
+    Ok((host, from, waited))
+}
+
+/// CF_DEFER: the connection is the next one again; whoever waits on the listener looks.
+pub fn defer(sock: &Arc<Socket>, host: HostSocket, from: SocketAddr) {
+    let wake: Vec<crate::HANDLE> = {
+        let mut s = sock.lock();
+        if s.closing {
+            return;
+        }
+        s.deferred = Some((host, from));
+        s.waiters.iter().map(|w| w.event).collect()
+    };
+    for event in wake {
+        crate::kernel32::signal_event(event);
+    }
+}
+
+/// The socket of a connection taken off `sock`, its address written for the program.
+pub fn finish_accept(
+    ctx: &mut Context,
+    sock: &Arc<Socket>,
+    host: HostSocket,
+    from: SocketAddr,
+    addr: u32,
+    addrlen: u32,
+) -> Result<u32, u32> {
     let new = Socket::new(sock.v6, true, host);
     let inherited = {
         let s = sock.lock();
@@ -227,9 +273,6 @@ pub fn accept(ctx: &mut Context, sock: &Arc<Socket>, addr: u32, addrlen: u32) ->
     }
     let handle = crate::kernel32::add_socket(new).to_raw();
     crate::kernel32::handle_inherits(handle, true);
-    // An accept that had to wait leaves 0, one that did not leaves the error as it was
-    // (sock_tcp).
-    crate::kernel32::set_last_error(if waited { 0 } else { before });
     // The connection is taken before the address is written: a bad length loses it (sock_tcp).
     if addr != 0 && addrlen != 0 {
         if let Err(e) = addr::write(ctx, addr, addrlen, &from) {
@@ -256,13 +299,7 @@ fn transfer_error(s: &mut State, errno: i32) -> u32 {
     from_errno(errno)
 }
 
-pub fn send(
-    ctx: &mut Context,
-    sock: &Arc<Socket>,
-    buf: u32,
-    len: i32,
-    flags: i32,
-) -> Result<i32, u32> {
+pub fn send(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Result<i32, u32> {
     let how = Blocking {
         timeout: |s| s.sndtimeo,
         closed: WSAENOTSOCK,
@@ -270,7 +307,9 @@ pub fn send(
         nonblocking_fails: true,
     };
     let oob = flags & MSG_OOB != 0;
-    let mut sent = 0usize;
+    let mut sent = 0u32;
+    // Where the next byte comes from: a buffer and an offset in it.
+    let (mut index, mut offset) = (0u32, 0u32);
     let n = block(ctx, sock, how, |ctx, s| {
         settle(sock, s);
         if let Some(e) = unconnected(s) {
@@ -285,38 +324,45 @@ pub fn send(
         if s.reset {
             return Err(WSAECONNRESET);
         }
-        let len = usize::try_from(len).map_err(|_| WSAEFAULT)?;
-        if !crate::kernel32::vprot::range_allows(buf, len as u32, false) {
-            return Err(WSAEFAULT);
-        }
-        let bytes = crate::guest::user_bytes(&ctx.memory, buf, len).ok_or(WSAEFAULT)?;
-        if len == 0 {
-            return Ok(Step::Done(0));
-        }
-        let host = s.host.clone().ok_or(WSAENOTSOCK)?;
-        match host.send(bytes.get(sent..).unwrap_or_default(), oob) {
-            Ok(n) => {
-                sent = sent.saturating_add(n);
-                if sent >= len || s.nonblocking {
-                    Ok(Step::Done(sent))
-                } else {
-                    Ok(Step::Wait(WRITE))
-                }
+        bufs.check(ctx, false)?;
+        while let Some((at, len)) = bufs.get(ctx, index)? {
+            if offset >= len {
+                (index, offset) = (index.saturating_add(1), 0);
+                continue;
             }
-            Err(libc::EAGAIN) => Ok(Step::Wait(WRITE)),
-            Err(e) => Err(transfer_error(s, e)),
+            let rest = len.saturating_sub(offset) as usize;
+            let bytes = crate::guest::user_bytes(&ctx.memory, at.saturating_add(offset), rest)
+                .ok_or(WSAEFAULT)?;
+            let host = s.host.clone().ok_or(WSAENOTSOCK)?;
+            match host.send(bytes, oob) {
+                Ok(n) => {
+                    let n = u32::try_from(n).unwrap_or(u32::MAX);
+                    sent = sent.saturating_add(n);
+                    offset = offset.saturating_add(n);
+                    if offset < len {
+                        return Ok(if s.nonblocking {
+                            Step::Done(sent)
+                        } else {
+                            Step::Wait(WRITE)
+                        });
+                    }
+                }
+                Err(libc::EAGAIN) => {
+                    return Ok(if s.nonblocking && sent != 0 {
+                        Step::Done(sent)
+                    } else {
+                        Step::Wait(WRITE)
+                    });
+                }
+                Err(e) => return Err(transfer_error(s, e)),
+            }
         }
+        Ok(Step::Done(sent))
     })?;
     Ok(done(n as i32))
 }
 
-pub fn recv(
-    ctx: &mut Context,
-    sock: &Arc<Socket>,
-    buf: u32,
-    len: i32,
-    flags: i32,
-) -> Result<i32, u32> {
+pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Result<i32, u32> {
     let how = Blocking {
         timeout: |s| s.rcvtimeo,
         closed: WSAEINVAL,
@@ -326,13 +372,15 @@ pub fn recv(
     check_flags(flags)?;
     let oob = flags & MSG_OOB != 0;
     let peek = flags & MSG_PEEK != 0;
-    // MSG_WAITALL: until the buffer is full, the connection closes or the wait is ended
+    // MSG_WAITALL: until the buffers are full, the connection closes or the wait is ended
     // (Microsoft: recv, which also gives the combinations it is refused with).
     let all = flags & MSG_WAITALL != 0;
     if all && flags & (MSG_OOB | MSG_PEEK | MSG_PARTIAL) != 0 {
         return Err(WSAEOPNOTSUPP);
     }
     let mut got = 0u32;
+    // Where the next byte goes: a buffer and an offset in it.
+    let (mut index, mut offset) = (0u32, 0u32);
     let mut first = true;
     let n = block(ctx, sock, how, |ctx, s| {
         // shutdown(SD_RECEIVE) refuses calls that start after it, not one blocked already
@@ -355,37 +403,65 @@ pub fn recv(
         if s.reset {
             return Err(WSAECONNRESET);
         }
-        let len = u32::try_from(len).map_err(|_| WSAEFAULT)?;
-        // What is left of the buffer.
-        let (at, room) = (buf.saturating_add(got), len.saturating_sub(got));
-        if !crate::kernel32::vprot::range_allows(at, room, true) {
-            return Err(WSAEFAULT);
-        }
-        let into =
-            crate::guest::user_bytes_mut(&mut ctx.memory, at, room as usize).ok_or(WSAEFAULT)?;
+        let total = bufs.check(ctx, true)?;
         if oob && s.oob_inline {
             return Err(WSAEINVAL);
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         // A receive of nothing still waits for something to be there.
-        let taken = if len == 0 {
-            host.recv(&mut [0u8; 1], true, oob).map(|_| 0)
-        } else {
-            host.recv(into, peek, oob).map(|r| r.len)
-        };
-        match taken {
-            Ok(n) => {
-                got = got.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
-                if all && n != 0 && got < len {
-                    Ok(Step::Wait(more))
-                } else {
-                    Ok(Step::Done(got))
+        if total == 0 {
+            return match host.recv(&mut [0u8; 1], true, oob) {
+                Ok(_) => Ok(Step::Done(0)),
+                Err(libc::EAGAIN) => Ok(Step::Wait(more)),
+                Err(libc::EINVAL) if oob => Ok(Step::Wait(more)),
+                Err(e) => Err(transfer_error(s, e)),
+            };
+        }
+        // A peek starts from the first byte each time, so it can't fill buffer by buffer.
+        if peek && matches!(bufs, Bufs::Array { .. }) {
+            let mut scratch = vec![0; total.min(SCRATCH) as usize];
+            return match host.recv(&mut scratch, true, oob) {
+                Ok(r) => {
+                    let data = scratch.get(..r.len).unwrap_or(&scratch);
+                    bufs.scatter(ctx, data)?;
+                    Ok(Step::Done(u32::try_from(data.len()).unwrap_or(u32::MAX)))
                 }
+                Err(libc::EAGAIN) => Ok(Step::Wait(more)),
+                Err(e) => Err(transfer_error(s, e)),
+            };
+        }
+        while let Some((at, len)) = bufs.get(ctx, index)? {
+            if offset >= len {
+                (index, offset) = (index.saturating_add(1), 0);
+                continue;
             }
-            Err(libc::EAGAIN) => Ok(Step::Wait(more)),
-            // The host's answer when no out-of-band byte is there.
-            Err(libc::EINVAL) if oob => Ok(Step::Wait(more)),
-            Err(e) => Err(transfer_error(s, e)),
+            let room = len.saturating_sub(offset) as usize;
+            let into =
+                crate::guest::user_bytes_mut(&mut ctx.memory, at.saturating_add(offset), room)
+                    .ok_or(WSAEFAULT)?;
+            match host.recv(into, peek, oob) {
+                Ok(r) => {
+                    let n = u32::try_from(r.len).unwrap_or(u32::MAX);
+                    got = got.saturating_add(n);
+                    offset = offset.saturating_add(n);
+                    // The other end has closed.
+                    if n == 0 {
+                        return Ok(Step::Done(got));
+                    }
+                    if peek || offset < len {
+                        break;
+                    }
+                }
+                Err(libc::EAGAIN) => break,
+                // The host's answer when no out-of-band byte is there.
+                Err(libc::EINVAL) if oob => break,
+                Err(e) => return Err(transfer_error(s, e)),
+            }
+        }
+        if got != 0 && (!all || got >= total) {
+            Ok(Step::Done(got))
+        } else {
+            Ok(Step::Wait(more))
         }
     });
     match n {

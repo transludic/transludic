@@ -8,6 +8,7 @@ use crate::{HANDLE, Ptr, kernel32, ws2_32};
 
 const INVALID: u32 = !0;
 const BOGUS: u32 = 0x7ff0;
+const INFO: u32 = 0x20700;
 
 fn event(p: &mut Probe) -> u32 {
     kernel32::CreateEventA(&mut p.ctx, Ptr::new(0), true, false, Ptr::new(0)).to_raw()
@@ -51,6 +52,14 @@ fn kinds(p: &mut Probe) {
             ws2_32::socket(c, af, ty, protocol)
         });
         if s != INVALID {
+            // SO_PROTOCOL_INFOA's address family, socket type and protocol.
+            wr(&mut p.ctx, LEN, &372u32.to_le_bytes());
+            fill(&mut p.ctx, INFO, 372, 0);
+            if ws2_32::getsockopt(&mut p.ctx, s, SOL_SOCKET, 0x2004, INFO, LEN) == 0 {
+                let (af, ty, protocol) = (p.word(INFO + 76), p.word(INFO + 88), p.word(INFO + 92));
+                let row = p.rows.pop().unwrap_or_default();
+                p.push(format!("{row} info af {af} type {ty} proto {protocol}"));
+            }
             p.close(s);
         }
     }
@@ -117,6 +126,26 @@ fn handles(p: &mut Probe) {
     p.recv_row("peer recv after duplicate send", a, 4, 0, 4);
     p.row("closesocket the duplicate", |x| ws2_32::closesocket(x, dup));
     p.close(a);
+    let s = p.tcp();
+    let me = kernel32::GetCurrentProcessId(&mut p.ctx);
+    let r = p.row("WSADuplicateSocketA own process", |c| {
+        ws2_32::WSADuplicateSocketA(c, s, me, INFO)
+    });
+    if r == 0 {
+        let dup = p.socket_row("WSASocketA from the protocol info", |c| {
+            ws2_32::WSASocketA(c, -1, -1, -1, INFO, 0, 0)
+        });
+        if dup != INVALID {
+            p.close(dup);
+        }
+    }
+    p.row("WSADuplicateSocketA process 0", |c| {
+        ws2_32::WSADuplicateSocketA(c, s, 0, INFO)
+    });
+    p.row("WSADuplicateSocketA bad socket", |c| {
+        ws2_32::WSADuplicateSocketA(c, BOGUS, me, INFO)
+    });
+    p.close(s);
 }
 
 /// A blocked recv on `s`.
@@ -537,9 +566,6 @@ const SKIP: &[&str] = &[
     // ReadFile and WriteFile on a socket: step 3.
     "WriteFile on",
     "ReadFile on",
-    // Duplication through a WSAPROTOCOL_INFO: turn 3.
-    "WSADuplicateSocketA",
-    "WSASocketA from the protocol info",
 ];
 
 const DIFFERS: &[(&str, &str)] = &[
@@ -590,13 +616,11 @@ fn replay(long: bool, recording: &str) {
     closes_seen_by_peer(&mut p);
     states(&mut p);
     cleanup(&mut p);
-    // The probe's SO_PROTOCOL_INFO of each new socket: turn 3.
-    let recording: String = recording
-        .lines()
-        .map(|l| l.split(" info af").next().unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join("\n");
-    p.compare(&recording, SKIP, DIFFERS);
+    let me = kernel32::GetCurrentProcessId(&mut p.ctx);
+    p.row("WSADuplicateSocketA NULL info", |c| {
+        ws2_32::WSADuplicateSocketA(c, BOGUS, me, 0)
+    });
+    p.compare(recording, SKIP, DIFFERS);
 }
 
 #[test]

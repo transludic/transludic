@@ -7,6 +7,7 @@ use super::errors::*;
 use super::options::MAX_DATAGRAM;
 use super::sock::{Socket, State, done};
 use super::sys::Want;
+use super::wsa::Bufs;
 use runtime::Context;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -85,8 +86,7 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
 pub fn send_to(
     ctx: &mut Context,
     sock: &Arc<Socket>,
-    buf: u32,
-    len: i32,
+    bufs: Bufs,
     flags: i32,
     to: Option<(u32, u32)>,
 ) -> Result<i32, u32> {
@@ -103,13 +103,11 @@ pub fn send_to(
         if s.shut_send {
             return Err(WSAESHUTDOWN);
         }
-        let len = u32::try_from(len).map_err(|_| WSAEFAULT)?;
+        let len = bufs.total(ctx)?;
         if len > MAX_DATAGRAM {
             return Err(WSAEMSGSIZE);
         }
-        if !crate::kernel32::vprot::range_allows(buf, len, false) {
-            return Err(WSAEFAULT);
-        }
+        bufs.check(ctx, false)?;
         let at = match to {
             Some((name, namelen)) => {
                 let to = addr::read(ctx, name, namelen, sock.v6, WSAEINVAL)?;
@@ -125,7 +123,9 @@ pub fn send_to(
                 addr::route(reach(), Use::Connect, peer, true)?
             }
         };
-        let bytes = crate::guest::user_bytes(&ctx.memory, buf, len as usize).ok_or(WSAEFAULT)?;
+        // One datagram of all the buffers, which is no larger than the largest one.
+        let mut bytes = Vec::with_capacity(len as usize);
+        bufs.gather(ctx, &mut bytes, MAX_DATAGRAM as usize)?;
         implicit_bind(sock, s)?;
         // Port 0 goes nowhere (sock_udp).
         if at.port() == 0 {
@@ -133,7 +133,7 @@ pub fn send_to(
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         for _ in 0..REPORTS {
-            match host.send_to(bytes, &at) {
+            match host.send_to(&bytes, &at) {
                 Ok(n) => return Ok(Step::Done(n)),
                 Err(libc::EAGAIN) => return Ok(Step::Wait(WRITE)),
                 // An earlier send's report, not this one's failure.
@@ -153,8 +153,7 @@ pub fn send_to(
 pub fn recv_from(
     ctx: &mut Context,
     sock: &Arc<Socket>,
-    buf: u32,
-    len: i32,
+    bufs: Bufs,
     flags: i32,
     from: Option<(u32, u32)>,
 ) -> Result<i32, u32> {
@@ -183,22 +182,33 @@ pub fn recv_from(
             return Err(WSAESHUTDOWN);
         }
         // The pointers are checked before a datagram is taken (sock_udp: "after NULL buffer").
-        let len = u32::try_from(len).map_err(|_| WSAEFAULT)?;
-        if !crate::kernel32::vprot::range_allows(buf, len, true) {
-            return Err(WSAEFAULT);
-        }
+        let len = bufs.check(ctx, true)?;
         if let Some((_, fromlen)) = from {
             addr::read_len(ctx, fromlen)?;
         }
         if std::mem::take(&mut s.port_reset) && s.connreset {
             return Err(WSAECONNRESET);
         }
-        let into =
-            crate::guest::user_bytes_mut(&mut ctx.memory, buf, len as usize).ok_or(WSAEFAULT)?;
+        // One buffer is received into; several are filled from a datagram taken whole.
+        let mut scratch = Vec::new();
+        let into = match bufs {
+            Bufs::One(at, _) => {
+                crate::guest::user_bytes_mut(&mut ctx.memory, at, len as usize).ok_or(WSAEFAULT)?
+            }
+            Bufs::Array { .. } => {
+                scratch.resize(len.min(0x1_0000) as usize, 0);
+                &mut scratch[..]
+            }
+        };
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         for _ in 0..REPORTS {
             match host.recv(into, peek, false) {
-                Ok(r) => return Ok(Step::Done((r.len, r.truncated, r.from))),
+                Ok(r) => {
+                    if let Bufs::Array { .. } = bufs {
+                        bufs.scatter(ctx, scratch.get(..r.len).unwrap_or(&scratch))?;
+                    }
+                    return Ok(Step::Done((r.len, r.truncated, r.from)));
+                }
                 // A report left in the queue would keep poll answering for ever.
                 Err(libc::EAGAIN) => {
                     if host.drain_port_errors() == libc::ECONNREFUSED && s.connreset {

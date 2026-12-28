@@ -7,6 +7,7 @@ use super::calls;
 use super::errors::*;
 use super::sock::{self, Socket, State, fail};
 use super::tcp;
+use super::wsa;
 use runtime::Context;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -570,6 +571,17 @@ fn get(
     let room = addr::read_len(ctx, len)?;
     if value == 0 {
         return Err(WSAEFAULT);
+    }
+    // SO_PROTOCOL_INFOA and W.
+    if level == SOL_SOCKET && matches!(name, 0x2004 | 0x2005) {
+        let info = wsa::protocol_info(sock.v6, sock.stream, 0, name == 0x2005);
+        if usize::try_from(room).map_or(true, |n| n < info.len()) {
+            give_len(ctx, len, info.len() as u32);
+            return Err(WSAEFAULT);
+        }
+        give(ctx, value, &info)?;
+        give_len(ctx, len, info.len() as u32);
+        return Ok(false);
     }
     let opt = match find(sock.stream, level, name, false) {
         Ok(opt) => opt,
