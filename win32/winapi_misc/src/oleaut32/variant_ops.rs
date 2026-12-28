@@ -760,20 +760,22 @@ fn var_to_bstr(
         return Err(DISP_E_TYPEMISMATCH);
     }
 
+    // Two VARIANTs: 16 bytes each, in a 64-bit program 24, which VariantCopy writes whole.
+    let variant: u32 = if ctx.cpu.long_mode() { 24 } else { 16 };
     let Some(tmp) = crate::kernel32::lock()
         .process_heap
-        .try_alloc(&mut ctx.memory, 32)
+        .try_alloc(&mut ctx.memory, variant.saturating_mul(2))
     else {
         return Err(E_OUTOFMEMORY);
     };
     let tmp_src = tmp;
-    let tmp_dst = tmp.wrapping_add(16);
+    let tmp_dst = tmp.wrapping_add(variant);
     let mut clean_src = *raw;
     let [v0, v1] = vt.to_le_bytes();
     clean_src[0] = v0;
     clean_src[1] = v1;
+    crate::guest::fill(&mut ctx.memory, tmp, variant.saturating_mul(2) as usize, 0);
     crate::guest::write_user(&mut ctx.memory, tmp_src, &clean_src);
-    crate::guest::write_user(&mut ctx.memory, tmp_dst, &[0u8; 16]);
 
     let hr = VariantChangeTypeEx(ctx, tmp_dst, tmp_src, lcid, flags, VT_BSTR);
     let out_bstr = rd32(ctx, tmp_dst.wrapping_add(8)).unwrap_or(0);

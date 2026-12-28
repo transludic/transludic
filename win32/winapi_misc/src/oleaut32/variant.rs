@@ -999,6 +999,25 @@ pub fn VariantChangeTypeEx(
     commit_dest(ctx, pvargDest, make_var(vt, payload), |_| {})
 }
 
+/// A 64-bit program's VARIANT changed to the type it already has, into another VARIANT, is a
+/// VariantCopy of all its 24 bytes, with no temporary of VariantChangeTypeEx's 16. None for
+/// every other call.
+pub(super) fn change_to_same_type(
+    ctx: &mut Context,
+    pvargDest: u32,
+    pvargSrc: u32,
+    vt: u16,
+) -> Option<u32> {
+    if !ctx.cpu.long_mode() || pvargDest == pvargSrc {
+        return None;
+    }
+    let held = crate::guest::user_bytes(&ctx.memory, pvargSrc, 24)?
+        .get(..2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)?;
+    (held == vt).then(|| super::ordinal10(ctx, pvargDest, pvargSrc))
+}
+
 /// VariantChangeTypeEx by ordinal (147).
 // Wine: dlls/oleaut32/oleaut32.spec 147 VariantChangeTypeEx
 #[win32_derive::dllexport]
@@ -1010,5 +1029,8 @@ pub fn ordinal147(
     wFlags: u16,
     vt: u16,
 ) -> u32 {
+    if let Some(hr) = change_to_same_type(ctx, pvargDest, pvargSrc, vt) {
+        return hr;
+    }
     VariantChangeTypeEx(ctx, pvargDest, pvargSrc, lcid, wFlags, vt)
 }
