@@ -72,7 +72,10 @@ impl Probe {
             wide,
             lines: Vec::new(),
         };
-        probe.ctx.cpu.long_mode = wide;
+        #[cfg(feature = "x64")]
+        {
+            probe.ctx.cpu.long_mode = wide;
+        }
         let key: Vec<u8> = (0..32u8)
             .map(|i| i.wrapping_mul(11).wrapping_add(1))
             .collect();
