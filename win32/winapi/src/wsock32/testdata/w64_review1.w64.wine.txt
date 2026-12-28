@@ -1,0 +1,29 @@
+# wine: wine-12.0-rc1
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 00006FCAB5160000: builtin
+# mswsock: build_module Loaded L"C:\\windows\\system32\\mswsock.dll" at 00006FCAB4B10000: builtin
+WSAStartup 2.2: 0, iMaxSockets 0, iMaxUdpDg 0, lpVendorInfo kept
+WSAStartup 1.1: 0, iMaxSockets 32767, iMaxUdpDg 65467, lpVendorInfo kept
+set {100, INVALID_SOCKET, 500000200}
+  is 100 set: 1
+  is 100000100 set: 0
+  is INVALID_SOCKET set: 1
+  is ffffffff set: 0
+  is 200 set: 0
+  is 500000200 set: 1
+WSASend: 0
+sent: Internal cccccccc 0, InternalHigh 0 3, Offset cccccccc cccccccc
+WSARecv: -1, error 997
+receive pending: Internal cccccccc 103, InternalHigh cccccccc cccccccc, Offset cccccccc cccccccc
+receive after closesocket: Internal cccccccc 8000000a, InternalHigh 0 0, Offset cccccccc cccccccc
+AcceptEx: 0, error 997, received 0
+accept pending: Internal 0 103, InternalHigh 0 0, Offset cccccccc cccccccc
+WSAIoctl function pointer, 0 bytes: 0, error 0, returned 8, written
+WSAIoctl function pointer, 4 bytes: 0, error 0, returned 8, written
+WSAIoctl function pointer, 7 bytes: 0, error 0, returned 8, written
+WSAIoctl function pointer, 8 bytes: 0, error 0, returned 8, written
+WSAIoctl function pointer, 16 bytes: 0, error 0, returned 8, written
+WSAAsyncGetHostByName, 256 bytes: 1
+  handle the same 1, error 0, length 70
+  name +32, aliases +42, list +50, type 2, length 4, first address +66
+WSAAsyncGetHostByName, 40 bytes: 1
+  handle the same 1, error 10055, length 70

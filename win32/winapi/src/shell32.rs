@@ -1253,6 +1253,9 @@ mod browse_tests;
 #[cfg(test)]
 mod tests_w64;
 
+#[cfg(test)]
+mod tests_w64_review1;
+
 /// Tag placed inside `SHITEMID::abID` by `SHGetSpecialFolderLocation` so `SHGetPathFromIDList*`
 /// can decode the file-system path cleanly while still being a valid `ITEMIDLIST` terminated by a
 /// zero `cb` word and freed via `IMalloc::Free` / `CoTaskMemFree`.

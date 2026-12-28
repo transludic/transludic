@@ -63,6 +63,10 @@ mod tests_safearray_record;
 #[path = "oleaut32/tests_w64.rs"]
 mod tests_w64;
 
+#[cfg(test)]
+#[path = "oleaut32/tests_w64_review1.rs"]
+mod tests_w64_review1;
+
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
 /// 1121: it was a no-op, so every BSTR leaked.

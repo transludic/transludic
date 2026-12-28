@@ -54,6 +54,10 @@ mod tests_imagelist_propsheet;
 mod tests_imagelist_extra;
 
 #[cfg(test)]
+#[path = "comctl32/tests_w64_review1.rs"]
+mod tests_w64_review1;
+
+#[cfg(test)]
 #[path = "comctl32/tests_drag_colour.rs"]
 mod tests_drag_colour;
 
