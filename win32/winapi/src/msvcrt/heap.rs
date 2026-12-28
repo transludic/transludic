@@ -8,13 +8,38 @@ use crate::{Uptr, kernel32};
 
 /// Allocate `size` bytes, 16-byte aligned; 0 (errno ENOMEM) if the heap can't.
 pub(super) fn alloc(ctx: &mut Context, size: u32) -> u32 {
+    alloc_or(ctx, size, |ctx| {
+        super::set_errno(ctx, super::ENOMEM);
+        // 64-bit msvcrt also leaves the heap's error (testdata/huge_sizes.w64.wine.txt
+        // "malloc huge: 0, last error 8, errno 12").
+        if ctx.cpu.long_mode() {
+            kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
+    })
+}
+
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+/// What calloc and realloc leave when the heap can't give the block. A 64-bit program gets the
+/// heap's error alone, errno unchanged (testdata/huge_sizes.w64.wine.txt "calloc 1 huge: 0,
+/// last error 8, errno 0", "realloc huge: 0, last error 8, errno 0"); a 32-bit one errno.
+fn no_block(ctx: &mut Context) {
+    if ctx.cpu.long_mode() {
+        kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    } else {
+        super::set_errno(ctx, super::ENOMEM);
+    }
+}
+
+#[inline(always)]
+fn alloc_or(ctx: &mut Context, size: u32, failed: fn(&mut Context)) -> u32 {
     let raw = size.checked_add(16).and_then(|total| {
         kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, total)
     });
     let Some(raw) = raw else {
-        super::set_errno(ctx, super::ENOMEM);
+        failed(ctx);
         return 0;
     };
     // The heap's blocks are 8-byte aligned: 8 or 16 bytes of room before the aligned address.
@@ -100,19 +125,29 @@ pub fn _aligned_realloc(ctx: &mut Context, p: u32, size: Uptr, alignment: Uptr) 
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn malloc(ctx: &mut Context, size: u32) -> u32 {
+pub fn malloc(ctx: &mut Context, #[size_t] size: u32) -> u32 {
     alloc(ctx, size)
 }
 
 // Wine: dlls/msvcrt/heap.c calloc: count * size overflowing is NULL with ENOMEM; otherwise a
 // HEAP_ZERO_MEMORY block, NULL when the heap can't give one.
 #[win32_derive::dllexport(cdecl)]
-pub fn calloc(ctx: &mut Context, count: u32, size: u32) -> u32 {
+pub fn calloc(ctx: &mut Context, #[size_t] count: u32, #[size_t] size: u32) -> u32 {
     let Some(total) = count.checked_mul(size) else {
-        super::set_errno(ctx, super::ENOMEM);
+        // A 64-bit product that doesn't wrap is only too large for the heap (the recording's
+        // "calloc 1 huge"); one that does is refused with errno ("calloc whose product wraps").
+        if ctx.cpu.long_mode()
+            && crate::win64_arg(ctx, 0)
+                .checked_mul(crate::win64_arg(ctx, 1))
+                .is_some()
+        {
+            kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        } else {
+            super::set_errno(ctx, super::ENOMEM);
+        }
         return 0;
     };
-    let p = alloc(ctx, total);
+    let p = alloc_or(ctx, total, no_block);
     // (alloc's block is the heap's, guest memory: a range outside it is a heap bug, failed as
     // a full heap.)
     if p != 0 && !crate::guest::fill(&mut ctx.memory, p, total as usize, 0) {
@@ -147,7 +182,7 @@ pub fn _get_heap_handle(ctx: &mut Context) -> u32 {
 
 /// msvcrt: realloc(p, 0) frees p and returns NULL.
 #[win32_derive::dllexport(cdecl)]
-pub fn realloc(ctx: &mut Context, p: u32, size: u32) -> u32 {
+pub fn realloc(ctx: &mut Context, p: u32, #[size_t] size: u32) -> u32 {
     if p == 0 {
         return alloc(ctx, size);
     }
@@ -156,7 +191,7 @@ pub fn realloc(ctx: &mut Context, p: u32, size: u32) -> u32 {
         return 0;
     }
     let old = size_of(ctx, p);
-    let q = alloc(ctx, size);
+    let q = alloc_or(ctx, size, no_block);
     if q != 0 {
         let n = old.min(size) as usize;
         ctx.memory

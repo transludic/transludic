@@ -184,7 +184,13 @@ impl Sorter<'_> {
 
 // provenance: other-BSD-3-Clause lib/libc/stdlib/qsort.c [qsort] (BSD-3-Clause)
 #[win32_derive::dllexport(cdecl)]
-pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
+pub fn qsort(
+    ctx: &mut Context,
+    base: u32,
+    #[size_t(nothing)] nmemb: u32,
+    #[size_t(nothing)] size: u32,
+    compar: u32,
+) {
     if size == 0 {
         return;
     }
@@ -202,7 +208,14 @@ pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
 // Wine: dlls/msvcrt/misc.c bsearch (bsearch_s: probes min + (max - min) / 2; EINVAL and NULL
 // for a zero size or a NULL comparator).
 #[win32_derive::dllexport(cdecl)]
-pub fn bsearch(ctx: &mut Context, key: u32, base: u32, nmemb: u32, size: u32, compar: u32) -> u32 {
+pub fn bsearch(
+    ctx: &mut Context,
+    key: u32,
+    base: u32,
+    #[size_t(nothing)] nmemb: u32,
+    #[size_t(nothing)] size: u32,
+    compar: u32,
+) -> u32 {
     if size == 0 || compar == 0 {
         super::set_errno(ctx, super::EINVAL);
         return 0;

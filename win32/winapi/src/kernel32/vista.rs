@@ -806,7 +806,18 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
 
 // Wine: dlls/kernelbase/memory.c VirtualLock
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
+pub fn VirtualLock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
+    // A 64-bit program's size past 4 GB: ERROR_ACCESS_DENIED, unless the range wraps the
+    // address space, which 64-bit Wine accepts (testdata/huge_sizes.w64.wine.txt
+    // "VirtualLock huge: 0, last error 5", "VirtualLock max: not 0").
+    if ctx.cpu.long_mode()
+        && dwSize == u32::MAX
+        && !super::system::wraps(lpAddress, crate::win64_arg(ctx, 1))
+    {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    crate::faked::faked!("kernel32", "VirtualLock succeeds without locking anything");
     true
 }
 // Wine: dlls/kernelbase/memory.c VirtualUnlock
@@ -821,7 +832,7 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 /// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
 // Wine: dlls/kernelbase/memory.c LocalAlloc
 #[win32_derive::dllexport(nolock)]
-pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
+pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, #[size_t] uBytes: u32) -> u32 {
     super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
 
@@ -2577,6 +2588,16 @@ fn map_view(
     made
 }
 
+/// A 64-bit program's view of 4 GB or more: ERROR_ACCESS_DENIED, as for any view longer than
+/// its mapping (testdata/huge_sizes.w64.wine.txt "MapViewOfFile huge: 0, last error 5", "max").
+fn too_long_to_map(ctx: &Context, size: u32) -> bool {
+    let too_long = ctx.cpu.long_mode() && size == u32::MAX;
+    if too_long {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+    }
+    too_long
+}
+
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
 #[win32_derive::dllexport(nolock)]
 pub fn MapViewOfFile(
@@ -2585,8 +2606,11 @@ pub fn MapViewOfFile(
     dwDesiredAccess: u32,
     dwFileOffsetHigh: u32,
     dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
+    #[size_t] dwNumberOfBytesToMap: u32,
 ) -> u32 {
+    if too_long_to_map(ctx, dwNumberOfBytesToMap) {
+        return 0;
+    }
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     map_view(
         ctx,
@@ -2607,9 +2631,12 @@ pub fn MapViewOfFileEx(
     dwDesiredAccess: u32,
     dwFileOffsetHigh: u32,
     dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
+    #[size_t] dwNumberOfBytesToMap: u32,
     lpBaseAddress: u32,
 ) -> u32 {
+    if too_long_to_map(ctx, dwNumberOfBytesToMap) {
+        return 0;
+    }
     if lpBaseAddress != 0 && lpBaseAddress & 0xffff != 0 {
         set_last_error(1132); // ERROR_MAPPED_ALIGNMENT
         return 0;
@@ -2932,7 +2959,11 @@ fn show_in_other_views(
 // provenance: wine-informed dlls/kernelbase/memory.c FlushViewOfFile
 // Wine: dlls/kernelbase/memory.c FlushViewOfFile; dlls/ntdll/unix/virtual.c NtFlushVirtualMemory
 #[win32_derive::dllexport(nolock)]
-pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToFlush: u32) -> bool {
+pub fn FlushViewOfFile(
+    ctx: &mut Context,
+    lpBaseAddress: u32,
+    #[size_t] dwNumberOfBytesToFlush: u32,
+) -> bool {
     const ERROR_WRITE_FAULT: u32 = 29;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const GUEST_PAGE: u64 = 0x1000;
@@ -3193,9 +3224,7 @@ pub(crate) fn nt_query_section(
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if ret_len != 0 {
-                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &16u32.to_le_bytes());
-            }
+            write_return_length(ctx, ret_len, 16);
             STATUS_SUCCESS
         }
         1 => {
@@ -3241,12 +3270,21 @@ pub(crate) fn nt_query_section(
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if ret_len != 0 {
-                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &48u32.to_le_bytes());
-            }
+            write_return_length(ctx, ret_len, 48);
             STATUS_SUCCESS
         }
         _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// NtQuerySection's PSIZE_T: 8 bytes in a 64-bit program.
+fn write_return_length(ctx: &mut Context, ret_len: u32, value: u64) {
+    if ret_len == 0 {
+        return;
+    }
+    let width = crate::guest::ptr_size(ctx) as usize;
+    if let Some(bytes) = value.to_le_bytes().get(..width) {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, bytes);
     }
 }
 
@@ -3288,18 +3326,24 @@ pub(crate) fn nt_map_view_of_section(
     if zero_bits > 21 {
         return STATUS_INVALID_PARAMETER_4;
     }
-    let Some(mut req_base) = crate::guest::bytes(&ctx.memory, base_addr_ptr, 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-    else {
+    // PVOID* and PSIZE_T: 8 bytes each in a 64-bit program.
+    let width = crate::guest::ptr_size(ctx) as usize;
+    let read = |at: u32| -> Option<u64> {
+        let mut value = [0u8; 8];
+        value
+            .get_mut(..width)?
+            .copy_from_slice(crate::guest::bytes(&ctx.memory, at, width)?);
+        Some(u64::from_le_bytes(value))
+    };
+    let (Some(base), Some(size)) = (read(base_addr_ptr), read(view_size_ptr)) else {
         return STATUS_ACCESS_VIOLATION;
     };
-    let Some(req_size) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-    else {
-        return STATUS_ACCESS_VIOLATION;
+    // Nothing is mapped above 4 GB.
+    let Ok(mut req_base) = u32::try_from(base) else {
+        return STATUS_CONFLICTING_ADDRESSES;
     };
+    // A view of 4 GB or more is longer than any mapping.
+    let req_size = u32::try_from(size).unwrap_or(u32::MAX);
     if zero_bits != 0 && req_base != 0 && (req_base >> (32u32.saturating_sub(zero_bits))) != 0 {
         return STATUS_INVALID_PARAMETER_4;
     }
@@ -3362,9 +3406,13 @@ pub(crate) fn nt_map_view_of_section(
         };
     }
 
-    if !crate::guest::write_bytes(&mut ctx.memory, base_addr_ptr, &addr.to_le_bytes())
-        || !crate::guest::write_bytes(&mut ctx.memory, view_size_ptr, &mapped_len.to_le_bytes())
-    {
+    let mut write = |at: u32, value: u32| {
+        u64::from(value)
+            .to_le_bytes()
+            .get(..width)
+            .is_some_and(|b| crate::guest::write_bytes(&mut ctx.memory, at, b))
+    };
+    if !write(base_addr_ptr, addr) || !write(view_size_ptr, mapped_len) {
         UnmapViewOfFile(ctx, addr);
         return STATUS_ACCESS_VIOLATION;
     }

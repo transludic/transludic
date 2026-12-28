@@ -305,10 +305,16 @@ fn find_aligned(mappings: &runtime::Mappings, size: u64) -> Option<u32> {
 pub fn VirtualAlloc(
     ctx: &mut Context,
     lpAddress: Ptr<()>,
-    dwSize: u32,
+    #[size_t] dwSize: u32,
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
     flProtect: u32,         /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
+    // A 64-bit program's size past 4 GB (testdata/huge_sizes.w64.wine.txt "VirtualAlloc
+    // reserve huge: 0, last error 87", "commit", "max").
+    if ctx.cpu.long_mode() && dwSize == u32::MAX {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     virtual_alloc_ex(ctx, lpAddress, dwSize, _flAllocationType, flProtect, false)
 }
 
@@ -538,14 +544,24 @@ pub(crate) fn reserve_aligned(
 // STATUS_INVALID_PARAMETER: ERROR_INVALID_PARAMETER with nothing freed).
 #[win32_derive::dllexport(nolock)]
 pub fn VirtualFree(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     lpAddress: Ptr<()>,
-    _dwSize: u32,
+    #[size_t] mut _dwSize: u32,
     dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
     const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
     if dwFreeType == MEM_DECOMMIT {
+        // A 64-bit program's size past 4 GB is ERROR_INVALID_PARAMETER, but one whose range
+        // wraps the address space decommits as a size of 0 does (testdata/
+        // huge_sizes.w64.wine.txt "VirtualFree decommit huge: 0, last error 87", "max: not 0").
+        if ctx.cpu.long_mode() && _dwSize == u32::MAX {
+            if !super::system::wraps(lpAddress.addr, crate::win64_arg(ctx, 1)) {
+                kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+                return false;
+            }
+            _dwSize = 0;
+        }
         // The memory stays usable here; VirtualQuery reports the pages reserved.
         if let Err(e) = super::vprot::decommit(lpAddress.addr, _dwSize) {
             kernel32::set_last_error(e);

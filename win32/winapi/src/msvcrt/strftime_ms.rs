@@ -440,7 +440,7 @@ pub(super) fn strftime_any(
 // Wine: dlls/msvcrt/time.c strftime (strftime_helper with no time data: the locale's); in
 // msvcrt.dll and msvcr71 Microsoft's (tools/wineprobe/msvcrt_ms, issue 0735).
 #[win32_derive::dllexport(cdecl)]
-pub fn strftime(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32) -> u32 {
+pub fn strftime(ctx: &mut Context, str: u32, #[size_t] max: u32, format: u32, tm: u32) -> u32 {
     strftime_any(ctx, str, max, format, tm, 0)
 }
 
@@ -452,7 +452,7 @@ pub fn strftime(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32) -> 
 pub fn _Strftime(
     ctx: &mut Context,
     str: u32,
-    max: u32,
+    #[size_t] max: u32,
     format: u32,
     tm: u32,
     time_data: u32,

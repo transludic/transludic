@@ -42,7 +42,7 @@ pub fn strlen(ctx: &mut Context, s: u32) -> u32 {
 
 // Wine: dlls/msvcrt/string.c strnlen
 #[win32_derive::dllexport(cdecl)]
-pub fn strnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
+pub fn strnlen(ctx: &mut Context, s: u32, #[size_t] max: u32) -> u32 {
     let start = runtime::fold(s) as usize;
     let Some(rest) = ctx.memory.bytes.get(start..) else {
         return 0;
@@ -66,7 +66,7 @@ pub fn strcpy(ctx: &mut Context, dst: u32, src: u32) -> u32 {
 /// Copies at most n bytes and pads with NULs to n; no terminator if src is that long.
 // Wine: dlls/msvcrt/string.c strncpy
 #[win32_derive::dllexport(cdecl)]
-pub fn strncpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn strncpy(ctx: &mut Context, dst: u32, src: u32, #[size_t(nothing)] n: u32) -> u32 {
     let len = strnlen(ctx, src, n);
     copy(ctx, dst, src, len);
     let rem = n.saturating_sub(len) as usize;
@@ -92,7 +92,7 @@ pub fn strcat(ctx: &mut Context, dst: u32, src: u32) -> u32 {
 
 // Wine: dlls/msvcrt/string.c strncat
 #[win32_derive::dllexport(cdecl)]
-pub fn strncat(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn strncat(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 {
     let end = dst.wrapping_add(strlen_at(ctx, dst));
     let len = strnlen(ctx, src, n);
     copy(ctx, end, src, len);
@@ -113,7 +113,7 @@ pub fn strcmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn strncmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+pub fn strncmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     // Wine: dlls/msvcrt/string.c strncmp: msvcrt.dll (_MSVCR_VER 0) returns the difference of the
     // first differing bytes, unsigned (tools/wineprobe/msvcrt_batch2: "abc" against "ABD" is 32);
     // msvcr70/71 and msvcr110 on return -1/0/1.
@@ -148,7 +148,7 @@ pub fn _stricmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn _strnicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+pub fn _strnicmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     icmp(cstr(ctx, a), cstr(ctx, b), n as usize)
 }
 
@@ -254,20 +254,20 @@ pub fn strtok(ctx: &mut Context, s: u32, delim: u32) -> u32 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn memcpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn memcpy(ctx: &mut Context, dst: u32, src: u32, #[size_t(nothing)] n: u32) -> u32 {
     copy(ctx, dst, src, n);
     dst
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn memmove(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn memmove(ctx: &mut Context, dst: u32, src: u32, #[size_t(nothing)] n: u32) -> u32 {
     copy(ctx, dst, src, n);
     dst
 }
 
 // Wine: dlls/msvcrt/string.c memset
 #[win32_derive::dllexport(cdecl)]
-pub fn memset(ctx: &mut Context, dst: u32, c: i32, n: u32) -> u32 {
+pub fn memset(ctx: &mut Context, dst: u32, c: i32, #[size_t(nothing)] n: u32) -> u32 {
     let start = runtime::fold(dst) as usize;
     if let Some(rest) = ctx.memory.bytes.get_mut(start..) {
         let fill = (n as usize).min(rest.len());
@@ -280,7 +280,7 @@ pub fn memset(ctx: &mut Context, dst: u32, c: i32, n: u32) -> u32 {
 
 // Wine: dlls/msvcrt/string.c memcmp
 #[win32_derive::dllexport(cdecl)]
-pub fn memcmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+pub fn memcmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     if n == 0 {
         return 0;
     }
@@ -312,7 +312,7 @@ pub fn memcmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
 
 // Wine: dlls/msvcrt/string.c memchr
 #[win32_derive::dllexport(cdecl)]
-pub fn memchr(ctx: &mut Context, s: u32, c: i32, n: u32) -> u32 {
+pub fn memchr(ctx: &mut Context, s: u32, c: i32, #[size_t] n: u32) -> u32 {
     let rest = ctx
         .memory
         .bytes
@@ -829,7 +829,7 @@ pub fn wcscmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 
 /// The C locale's multibyte characters are bytes.
 #[win32_derive::dllexport(cdecl)]
-pub fn mbstowcs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn mbstowcs(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 {
     let s = cstr(ctx, src).to_vec();
     if dst == 0 {
         return s.len() as u32;
@@ -846,7 +846,7 @@ pub fn mbstowcs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
 
 /// Characters above U+00FF have no C-locale byte: -1 (EILSEQ).
 #[win32_derive::dllexport(cdecl)]
-pub fn wcstombs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn wcstombs(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 {
     let s = wstr(ctx, src);
     if s.iter().any(|&c| c > 0xff) {
         set_errno(ctx, 42); // EILSEQ
@@ -1003,7 +1003,7 @@ pub fn _strrev(ctx: &mut Context, s: u32) -> u32 {
 /// differing lowercased bytes.
 // Wine: dlls/msvcrt/string.c _memicmp (_memicmp_l): NULL with n != 0 is _NLSCMPERROR, EINVAL.
 #[win32_derive::dllexport(cdecl)]
-pub fn _memicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+pub fn _memicmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     if n == 0 {
         return 0;
     }
@@ -1159,7 +1159,7 @@ pub fn _mbsicmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 // Wine: dlls/msvcrt/mbcs.c mbtowc (_mbtowc_l): n 0 or NULL str is 0; the NUL stores 0 and is 0;
 // the C locale's character is the byte, zero-extended (lc_codepage 0).
 #[win32_derive::dllexport(cdecl)]
-pub fn mbtowc(ctx: &mut Context, dst: u32, s: u32, n: u32) -> i32 {
+pub fn mbtowc(ctx: &mut Context, dst: u32, s: u32, #[size_t] n: u32) -> i32 {
     if s == 0 || n == 0 {
         return 0;
     }

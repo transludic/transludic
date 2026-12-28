@@ -726,14 +726,19 @@ fn remote(pid: u32, kind: u32, words: &[u32]) -> [u32; 3] {
     }
 }
 
-/// The u32 at a program's pointer, or None (where Windows faults).
+/// The PVOID or SIZE_T at a program's pointer, or None (where Windows faults). A 64-bit
+/// program's value past 4 GB is u32::MAX: no address or size that large can be had here.
 fn read_user(ctx: &Context, at: u32) -> Option<u32> {
-    let b = crate::guest::user_bytes(&ctx.memory, at, 4)?;
-    Some(u32::from_le_bytes(b.try_into().ok()?))
+    let v = crate::guest::read_ptr(ctx, at)?;
+    Some(u32::try_from(v).unwrap_or(u32::MAX))
 }
 
 fn write_user(ctx: &mut Context, at: u32, v: u32) {
-    let _ = crate::guest::write_user(&mut ctx.memory, at, &v.to_le_bytes());
+    let size = crate::guest::ptr_size(ctx) as usize;
+    let bytes = u64::from(v).to_le_bytes();
+    if let Some(bytes) = bytes.get(..size) {
+        let _ = crate::guest::write_user(&mut ctx.memory, at, bytes);
+    }
 }
 
 /// ntdll NtAllocateVirtualMemory: in this process or a child's (the request runs there, with

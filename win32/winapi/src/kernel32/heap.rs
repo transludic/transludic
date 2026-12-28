@@ -390,7 +390,12 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 // ERROR_INVALID_HANDLE (Windows and Wine read through it and crash).
 #[win32_derive::dllexport(nolock)]
 #[inline(always)]
-pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
+pub fn HeapAlloc(
+    ctx: &mut Context,
+    hHeap: HANDLE,
+    dwFlags: HEAP_FLAGS,
+    #[size_t] dwBytes: u32,
+) -> u32 {
     let Some(heap) = lock_for_op(
         ctx.thread_id,
         hHeap,
@@ -406,9 +411,24 @@ pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes:
 pub fn HeapCreate(
     ctx: &mut Context,
     flOptions: u32, /* HEAP_FLAGS */
-    dwInitialSize: u32,
-    dwMaximumSize: u32,
+    #[size_t] mut dwInitialSize: u32,
+    #[size_t] mut dwMaximumSize: u32,
 ) -> HANDLE {
+    // A 64-bit program's sizes past 4 GB (u32::MAX here) give a normal heap: 64-bit Wine
+    // reserves less than asked and succeeds (testdata/huge_sizes.w64.wine.txt "HeapCreate
+    // initial huge: not 0", "HeapCreate maximum max: not 0").
+    if ctx.cpu.long_mode() && (dwInitialSize == u32::MAX || dwMaximumSize == u32::MAX) {
+        for size in [&mut dwInitialSize, &mut dwMaximumSize] {
+            if *size == u32::MAX {
+                *size = 0;
+            }
+        }
+        crate::faked::hit_dyn(
+            "differs",
+            "kernel32",
+            "HeapCreate: a size of 4 GB or more gives a normal heap's reservation",
+        );
+    }
     // Of the flags only HEAP_CREATE_ENABLE_EXECUTE changes anything (the protection VirtualQuery
     // reports); HEAP_NO_SERIALIZE and HEAP_GENERATE_EXCEPTIONS don't.
     // The heap grows as needed (heap.rs), so its first segment needn't be large.
@@ -801,7 +821,7 @@ pub fn HeapReAlloc(
     hHeap: HANDLE,
     dwFlags: HEAP_FLAGS,
     lpMem: Ptr<()>,
-    dwBytes: u32,
+    #[size_t] dwBytes: u32,
 ) -> u32 {
     // Wine: dlls/ntdll/heap.c RtlReAllocateHeap / kernel32 tests heap.c 260: NULL on a valid
     // heap returns NULL with NO_ERROR (0); an invalid heap handle sets ERROR_INVALID_HANDLE.
@@ -881,7 +901,7 @@ win32flags! {
 // one a handle (a 0-byte one discarded). A size the heap can't give: NULL with
 // ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c).
 #[win32_derive::dllexport(nolock)]
-pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
+pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, #[size_t] dwBytes: u32) -> u32 {
     super::hlocal::global_alloc(ctx, uFlags.bits(), dwBytes)
 }
 
@@ -907,7 +927,7 @@ pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
 /// move, its handle stays. Size 0 discards an unlocked moveable block.
 // Wine: dlls/kernel32/heap.c GlobalReAlloc -> dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport(nolock)]
-pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
+pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, #[size_t] dwBytes: u32, uFlags: GMEM) -> u32 {
     super::hlocal::global_realloc(ctx, hMem, dwBytes, uFlags.bits())
 }
 
@@ -1720,7 +1740,7 @@ pub fn HeapSetInformation(
     HeapHandle: HANDLE,
     HeapInformationClass: u32,
     HeapInformation: u32,
-    HeapInformationLength: u32,
+    #[size_t] HeapInformationLength: u32,
 ) -> bool {
     if heap_information_absent("HeapSetInformation") {
         return false;

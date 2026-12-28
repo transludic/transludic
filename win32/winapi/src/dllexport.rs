@@ -109,6 +109,44 @@ pub fn win64_home(ctx: &mut runtime::Context) -> u32 {
     sp
 }
 
+/// A 64-bit caller's SIZE_T for an argument marked `#[size_t]` (win32-derive): the value, or
+/// `u32::MAX` if it doesn't fit, which no guest block can hold.
+#[cfg(feature = "x64")]
+#[inline]
+pub fn size32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// `#[size_t(nothing)]`: the length of a copy, fill or sort. One of 4 GB or more can't be
+/// valid memory, so nothing is done (Windows faults).
+#[cfg(feature = "x64")]
+#[inline]
+pub fn size32_or_nothing(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or_else(|_| {
+        crate::faked::hit_dyn(
+            "differs",
+            "msvcrt",
+            "a copy, fill or sort of 4 GB or more does nothing (Windows faults)",
+        );
+        0
+    })
+}
+
+/// The whole 8-byte slot of argument `k` (from 0) of the running Win64 builtin, for a failure
+/// path that must tell values apart that `#[size_t]` made the same. Only for long mode.
+pub fn win64_arg(ctx: &runtime::Context, k: u32) -> u64 {
+    #[cfg(feature = "x64")]
+    {
+        let at = (ctx.cpu64.regs.rsp as u32).wrapping_add(8u32.wrapping_add(8 * k));
+        ctx.memory.read::<u64>(at)
+    }
+    #[cfg(not(feature = "x64"))]
+    {
+        let _ = (ctx, k);
+        0
+    }
+}
+
 impl From<u32> for ABIReturn {
     fn from(value: u32) -> Self {
         Self(Value::Bits32(value))

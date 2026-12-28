@@ -1238,8 +1238,14 @@ pub fn GetProcessWorkingSetSize(
     lpMinimum: u32,
     lpMaximum: u32,
 ) -> bool {
-    ctx.memory.write::<u32>(lpMinimum, 200 << 10);
-    ctx.memory.write::<u32>(lpMaximum, 1380 << 10);
+    // PSIZE_T: 8 bytes each for a 64-bit program.
+    if ctx.cpu.long_mode() {
+        crate::guest::write_ptr(ctx, lpMinimum, 200 << 10);
+        crate::guest::write_ptr(ctx, lpMaximum, 1380 << 10);
+    } else {
+        ctx.memory.write::<u32>(lpMinimum, 200 << 10);
+        ctx.memory.write::<u32>(lpMaximum, 1380 << 10);
+    }
     true
 }
 

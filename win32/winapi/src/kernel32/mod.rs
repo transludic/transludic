@@ -516,6 +516,8 @@ mod tests_w64_programs;
 #[cfg(test)]
 mod tests_w64_review1;
 #[cfg(all(test, feature = "x64"))]
+mod tests_w64_sizes;
+#[cfg(all(test, feature = "x64"))]
 mod tests_w64_structs2;
 #[cfg(test)]
 mod tests_waits_tagged;

@@ -16,7 +16,12 @@ const ERROR_BAD_LENGTH: u32 = 24;
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
 // Wine: dlls/kernelbase/memory.c VirtualQueryEx, ntdll/unix/virtual.c get_basic_memory_info
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: u32) -> u32 {
+pub fn VirtualQuery(
+    ctx: &mut Context,
+    lpAddress: u32,
+    lpBuffer: u32,
+    #[size_t] dwLength: u32,
+) -> u32 {
     let mbi = own_region(ctx, lpAddress);
     write_mbi(ctx, &mbi, lpBuffer, dwLength)
 }
@@ -33,7 +38,7 @@ pub fn VirtualQueryEx(
     hProcess: u32,
     lpAddress: u32,
     lpBuffer: u32,
-    dwLength: u32,
+    #[size_t] dwLength: u32,
 ) -> u32 {
     const ERROR_INVALID_HANDLE: u32 = 6;
     const ERROR_ACCESS_DENIED: u32 = 5;
@@ -84,10 +89,15 @@ pub fn VirtualAllocEx(
     ctx: &mut Context,
     hProcess: u32,
     lpAddress: u32,
-    dwSize: u32,
+    #[size_t] dwSize: u32,
     flAllocationType: u32,
     flProtect: u32,
 ) -> u32 {
+    // As VirtualAlloc.
+    if ctx.cpu.long_mode() && dwSize == u32::MAX {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let [status, base, _] = super::xproc::allocate(
         ctx,
         hProcess,
@@ -113,7 +123,7 @@ pub fn VirtualFreeEx(
     ctx: &mut Context,
     hProcess: u32,
     lpAddress: u32,
-    dwSize: u32,
+    #[size_t] dwSize: u32,
     dwFreeType: u32,
 ) -> bool {
     const MEM_RELEASE: u32 = 0x8000;
@@ -127,6 +137,12 @@ pub fn VirtualFreeEx(
         return false;
     }
     true
+}
+
+/// A 64-bit program's range of `len` bytes at `addr`, rounded out to pages, passes the end
+/// of the address space.
+pub(super) fn wraps(addr: u32, len: u64) -> bool {
+    len.checked_add(u64::from(addr & 0xfff) + 0xfff).is_none()
 }
 
 /// VirtualQuery's answer for `lpAddress` in this process.
@@ -475,7 +491,7 @@ pub(super) fn image_section(mem: &runtime::Memory, base: u32, rva: u32) -> Optio
 pub fn VirtualProtect(
     ctx: &mut Context,
     lpAddress: u32,
-    dwSize: u32,
+    #[size_t] dwSize: u32,
     mut flNewProtect: u32,
     lpflOldProtect: u32,
 ) -> bool {
@@ -496,6 +512,25 @@ pub fn VirtualProtect(
     if !valid {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
+    }
+    // A 64-bit program's size past 4 GB is ERROR_INVALID_PARAMETER; one whose range wraps the
+    // address space succeeds (testdata/huge_sizes.w64.wine.txt "VirtualProtect huge: 0, last
+    // error 87", "VirtualProtect max: not 0").
+    if ctx.cpu.long_mode() && dwSize == u32::MAX {
+        if !wraps(lpAddress, crate::win64_arg(ctx, 1)) {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return false;
+        }
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "VirtualProtect of a range that wraps the address space changes nothing"
+        );
+        if !no_old {
+            let old = own_region(ctx, lpAddress).protect;
+            old_ptr.write(&mut ctx.memory, old);
+        }
+        return true;
     }
     let old = match super::vprot::protect(lpAddress, dwSize, flNewProtect) {
         Some(Ok(old)) => old,
