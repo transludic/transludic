@@ -37,3 +37,55 @@ fn bad_section_fails_the_load() {
         );
     }
 }
+
+/// Issue 3645: --layout's image of a module follows the same rules (check_fixture_sections). It
+/// copied the file's start into a .bss with a raw size and file offset 0, as Watcom's linker
+/// writes it (nocturne.exe: 0x29af800 bytes, more than the file has), or panicked.
+#[test]
+fn layout_image_has_the_sections_as_the_loader_maps_them() {
+    let image = |f: &[u8]| {
+        let exe::Parse::PE(pe) = exe::parse(f).unwrap() else {
+            panic!("not a PE file");
+        };
+        crate::layout::map_image(f, &pe)
+    };
+    let check = |f: &[u8]| {
+        let img = image(f).unwrap();
+        check_fixture_sections(&|va, len| img[va as usize..][..len].to_vec());
+    };
+    let mut f = pe_with_flagged_sections();
+    check(&f);
+    // .bss, the second section, with more raw data than the file has.
+    let bss = 0x40 + 24 + 0xe0 + 40;
+    assert_eq!(&f[bss..bss + 4], b".bss");
+    f[bss + 16..bss + 20].copy_from_slice(&0x29a_f800u32.to_le_bytes());
+    check(&f);
+    for name in BAD_SECTIONS {
+        let e = image(&pe_with_bad_section(name))
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the image was read"));
+        assert!(format!("{e:#}").contains(name), "{name}: {e:#}");
+    }
+}
+
+/// Issue 3633: a DLL without a code section and without an entry point (only resources or data)
+/// is refused with a message that names its sections; tc panicked on it.
+#[test]
+fn file_without_code_is_refused() {
+    let mut f = pe_with_flagged_sections();
+    let set = |f: &mut Vec<u8>, at: usize, v: u32| f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    // .text, the third section, is initialized data; AddressOfEntryPoint is 0; a DLL.
+    let text = 0x40 + 24 + 0xe0 + 2 * 40;
+    assert_eq!(&f[text..text + 5], b".text");
+    set(&mut f, text + 36, 0x4000_0040);
+    set(&mut f, 0x40 + 24 + 16, 0);
+    f[0x40 + 22..0x40 + 24].copy_from_slice(&0x2103u16.to_le_bytes());
+    let e = load_exe_at(&mut Memory::default(), f, None, None)
+        .err()
+        .expect("a file without code loaded");
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("marked as code") && e.contains(".rdata, .bss, .text, .big, .odd, .tail"),
+        "{e}"
+    );
+}

@@ -330,6 +330,9 @@ pub fn MessageBoxA(
     // Programs show fatal errors this way (UE1's appError, the C runtime's): a failure for
     // test runs (crash.rs).
     crate::crash::report_fatal(&caption, &text);
+    if hidden_by_vulkan() {
+        return 0;
+    }
     if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
         let caption = (lpCaption.addr != 0).then_some(caption.as_str());
         return super::dialog_wine::message_box(
@@ -343,6 +346,26 @@ pub fn MessageBoxA(
         );
     }
     message_box_answer(_uType)
+}
+
+/// Whether a player would have to answer a box that can't be seen: the dialogs are drawn with the
+/// window's 2D content, which a live Vulkan surface covers. The box then fails (0, as Microsoft
+/// documents for one that can't be shown) instead of waiting forever; its text is in the log.
+/// Boxes that THESEUS_DIALOG_AUTO or a run without a player answers go on as ever.
+fn hidden_by_vulkan() -> bool {
+    #[cfg(target_family = "wasm")]
+    return false;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let hidden = super::dialog_modal::drawn() && super::vulkan::surface_in_use();
+        if hidden {
+            crate::faked::faked!(
+                "user32",
+                "MessageBox while Vulkan draws in the window: not shown, returns 0 (issue 3575)"
+            );
+        }
+        hidden
+    }
 }
 
 /// MessageBox's answer with no dialog shown: its default button, as pressing Enter at once
@@ -464,6 +487,9 @@ pub fn MessageBoxW(
     };
     log::warn!("MessageBoxW: {caption} / {text}");
     crate::crash::report_fatal(&caption, &text);
+    if hidden_by_vulkan() {
+        return 0;
+    }
     if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
         let caption = (lpCaption.addr != 0).then_some(caption.as_str());
         return super::dialog_wine::message_box(

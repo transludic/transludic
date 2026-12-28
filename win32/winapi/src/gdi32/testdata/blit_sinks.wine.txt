@@ -1,0 +1,33 @@
+# Drawing into a DIB section's compatible bitmap, <call>_<its depth>: the answer and GetPixel of the first three pixels; CopyImage of the section. Not every row of the run is listed.
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B2B0000: builtin
+like_4: size=84 bpp=4 height=1
+bitblt_4: ret=1 0000ff 00ff00 ff0000
+stretchdibits_4: ret=1 0000ff 00ff00 ff0000
+setdibitstodevice_4: ret=1 0000ff 00ff00 ff0000
+transparentblt_4: ret=1 0000ff 000000 ff0000
+alphablend_4: ret=1 0000ff 00ff00 ff0000
+copyimage_4: size=24 bpp=32 0000ff 00ff00 ff0000
+copyimage_sized_4: size=24 bpp=32 w=8
+like_8: size=84 bpp=8 height=1
+bitblt_8: ret=1 0000ff 00ff00 ff0000
+stretchdibits_8: ret=1 0000ff 00ff00 ff0000
+setdibitstodevice_8: ret=1 0000ff 00ff00 ff0000
+setdibits_8: ret=1 0000ff 00ff00 ff0000
+alphablend_8: ret=1 0000ff 00ff00 ff0000
+copyimage_8: size=24 bpp=32 0000ff 00ff00 ff0000
+copyimage_sized_8: size=24 bpp=32 w=8
+like_16: size=84 bpp=16 height=1
+bitblt_16: ret=1 0000ff 00ff00 ff0000
+stretchdibits_16: ret=1 0000ff 00ff00 ff0000
+setdibits_16: ret=1 0000ff 00ff00 ff0000
+transparentblt_16: ret=1 0000ff 000000 ff0000
+alphablend_16: ret=1 0000ff 00ff00 ff0000
+copyimage_16: size=24 bpp=32 0000ff 00ff00 ff0000
+like_24: size=84 bpp=24 height=1
+bitblt_24: ret=1 0000ff 00ff00 ff0000
+setdibitstodevice_24: ret=1 0000ff 00ff00 ff0000
+setdibits_24: ret=1 0000ff 00ff00 ff0000
+transparentblt_24: ret=1 0000ff 000000 ff0000
+gradient_24: ret=1 0000ff 0000ff 0000ff
+copyimage_sized_24: size=24 bpp=32 w=8

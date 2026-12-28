@@ -608,6 +608,11 @@ fn present(ctx: &mut Context, dlgs: &[u32]) {
     for &dlg in dlgs {
         draw_dialog(ctx, hdc, &sc, dlg);
     }
+    // What they say, for the log if nobody can see them (vulkan.rs note_2d).
+    let said = match super::uses_vulkan() {
+        true => spoken(dlgs),
+        false => String::new(),
+    };
     crate::gdi32::lock().release_dc(hdc);
     {
         if let Some(bytes) = ctx.memory.bytes.get(o..o.wrapping_add(l)) {
@@ -629,6 +634,7 @@ fn present(ctx: &mut Context, dlgs: &[u32]) {
                     surface.set_pixels(bytes, w.wrapping_mul(4));
                     win.host.render(surface);
                 }
+                super::vulkan::note_2d(win, Some(&said));
             }
         }
     }
@@ -710,6 +716,16 @@ fn text(
     crate::gdi32::SetBkMode(ctx, hdc, TRANSPARENT);
     put_rect(ctx, sc, r);
     super::DrawTextW(ctx, hdc, sc.text, n as i32, sc.rect, format);
+}
+
+/// The texts of the dialogs and their controls.
+fn spoken(dlgs: &[u32]) -> String {
+    let all = dlgs
+        .iter()
+        .flat_map(|&d| std::iter::once(d).chain(controls(d)));
+    let texts = all.map(|w| String::from_utf16_lossy(&window_text(w)));
+    let texts: Vec<String> = texts.filter(|t| !t.trim().is_empty()).collect();
+    texts.join(" / ")
 }
 
 fn window_text(hwnd: u32) -> Vec<u16> {

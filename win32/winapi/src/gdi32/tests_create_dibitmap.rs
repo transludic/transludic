@@ -4,8 +4,8 @@
 
 use crate::{
     gdi32::{
-        self, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBitmap, DeleteDC, DeleteObject,
-        GetDIBits, GetObjectW, HDC, SelectObject,
+        self, CreateBitmap, CreateCompatibleDC, CreateDIBitmap, DeleteDC, DeleteObject, GetDIBits,
+        GetObjectW, HDC, SelectObject,
     },
     kernel32,
 };
@@ -63,7 +63,7 @@ fn create_dibitmap_honors_dc_depth_and_cbm_init() {
             }
 
             // Selecting a 32-bit bitmap into memdc -> 32 bpp DDBs.
-            let color_bm = CreateCompatibleBitmap(ctx, memdc, 10, 10);
+            let color_bm = CreateBitmap(ctx, 10, 10, 1, 32, 0);
             let old_bm = SelectObject(ctx, memdc, color_bm);
             for req in [32u16, 16, 1] {
                 write_bmih(ctx, bmih, 10, 10, req);

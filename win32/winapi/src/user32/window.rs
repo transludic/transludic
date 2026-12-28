@@ -205,6 +205,7 @@ impl Window {
             .get_or_insert_with(|| self.host.create_surface(self.width, self.height));
         surface.set_pixels(pixels, stride);
         self.host.render(surface);
+        super::vulkan::note_2d(self, None);
         crate::idle::progress(crate::idle::Progress::Frame);
     }
 }
@@ -349,6 +350,7 @@ pub fn host_window_present_surface(
     let surf = screen.get_or_insert_with(|| w.host.create_surface(width, height));
     send(surf);
     w.host.render(surf);
+    super::vulkan::note_2d(w, None);
 }
 
 /// Render an existing `host::Surface` to the host window.
@@ -356,6 +358,7 @@ pub fn host_window_render_surface(texture: &mut host::Surface) {
     let mut st = lock();
     let Some(w) = st.window.as_mut() else { return };
     w.host.render(texture);
+    super::vulkan::note_2d(w, None);
 }
 
 /// The screen when THESEUS_SCREEN doesn't set one: 1024x768, a desktop of the games' era and
@@ -393,9 +396,19 @@ fn screen_env() -> Option<(u32, u32)> {
 /// It is the current (and registry) display mode SDL reads (EnumDisplaySettings), the screen
 /// GetSystemMetrics reports, and the mode a fullscreen DirectDraw game's restore returns to. The
 /// host canvas follows the program's window or its DirectDraw mode, not this. A page can pass
-/// the device's size with `?env.THESEUS_SCREEN=` (or `auto`).
+/// the device's size with `?env.THESEUS_SCREEN=` (or `auto`). In a program that uses Vulkan the
+/// screen is the host's display (vulkan.rs), which its fullscreen window covers.
 pub fn screen() -> (u32, u32) {
-    screen_env().unwrap_or(SCREEN_DEFAULT)
+    if let Some(set) = screen_env() {
+        return set;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if super::uses_vulkan()
+        && let Some(d) = host::display()
+    {
+        return (d.width, d.height);
+    }
+    SCREEN_DEFAULT
 }
 
 /// The size of a window made on the single-window path without one (CW_USEDEFAULT): the screen
@@ -723,6 +736,9 @@ impl State {
             guest_size: None,
             mode_canvas: false,
         });
+        if let Some(window) = self.window.as_mut() {
+            super::vulkan::frame_in(window, &self.windows);
+        }
         // Shown, so exposed: painted first thing (a hidden table window waits for ShowWindow,
         // as paint.rs's visibility has it).
         super::paint::invalidate_all_in(self, hwnd.to_raw());
@@ -2210,6 +2226,7 @@ fn host_size_in(
     w: u32,
     h: u32,
 ) {
+    super::vulkan::frame_in(window, windows);
     let (w, h) = canvas_size_in(window, windows, w, h);
     if w == 0 || h == 0 {
         log::warn!(

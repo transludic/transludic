@@ -1566,6 +1566,7 @@ fn cbt_destroy_allowed(ctx: &mut Context, hwnd: u32) -> bool {
 /// remove_thread_hooks).
 pub(crate) fn thread_ended(ctx: &mut Context, tid: u32) {
     super::hooks::thread_ended(tid);
+    super::extra::close_clipboard_of(ctx, tid);
     for hwnd in windows_with(tid, |w| w.tid) {
         forget_window(ctx, hwnd);
     }
@@ -2429,6 +2430,7 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
         return;
     };
     host.hwnd = HWND::from_raw(hwnd);
+    super::vulkan::frame_in(host, windows);
     let (w, h) = (
         rect.right.wrapping_sub(rect.left).max(1) as u32,
         rect.bottom.wrapping_sub(rect.top).max(1) as u32,
