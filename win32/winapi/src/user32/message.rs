@@ -159,10 +159,10 @@ pub(super) struct DinputNotify {
 impl DinputNotify {
     pub(super) fn fire(self) {
         if self.kbd {
-            crate::dinput::notify(crate::dinput::DeviceKind::Keyboard);
+            crate::hooks::dinput_notify(true);
         }
         if self.mouse {
-            crate::dinput::notify(crate::dinput::DeviceKind::Mouse);
+            crate::hooks::dinput_notify(false);
         }
     }
 }

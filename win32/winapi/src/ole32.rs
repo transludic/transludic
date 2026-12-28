@@ -573,6 +573,9 @@ const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
 const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
 const CLSID_WBEMLOCATOR: u128 = 0x4590f811_1d3a_11d0_891f_00aa004b2e24;
+const CLSID_DIRECTPLAY: u128 = 0xd1eb6d20_8923_11d0_9d97_00a0c90a43cb;
+const CLSID_DIRECTPLAYLOBBY: u128 = 0x2fe8f810_b2a5_11d0_a787_0000f803abfc;
+const CLSID_SHELLLINK: u128 = 0x00021401_0000_0000_c000_000000000046;
 
 /// Each class in CLASSES: its CLSID and the DLL whose methods a program translated whole needs in
 /// its layout ("dynamic <dll>") for CoCreateInstance to make it. deusex-web's
@@ -582,24 +585,12 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
     ("CLSID_DirectSound", CLSID_DIRECTSOUND, "dsound"),
     ("CLSID_DirectSound8", CLSID_DIRECTSOUND8, "dsound"),
     ("CLSID_DxDiagProvider", CLSID_DXDIAGPROVIDER, "dxdiagn"),
-    (
-        "CLSID_DirectPlay",
-        crate::dplayx::CLSID_DIRECTPLAY,
-        "dplayx",
-    ),
-    (
-        "CLSID_DirectPlayLobby",
-        crate::dplayx::CLSID_DIRECTPLAYLOBBY,
-        "dplayx",
-    ),
+    ("CLSID_DirectPlay", CLSID_DIRECTPLAY, "dplayx"),
+    ("CLSID_DirectPlayLobby", CLSID_DIRECTPLAYLOBBY, "dplayx"),
     ("CLSID_DirectDraw", CLSID_DIRECTDRAW, "ddraw"),
     ("CLSID_DirectDraw7", CLSID_DIRECTDRAW7, "ddraw"),
     ("CLSID_DirectDrawClipper", CLSID_DIRECTDRAWCLIPPER, "ddraw"),
-    (
-        "CLSID_ShellLink",
-        crate::shelllink::CLSID_SHELLLINK,
-        "shelllink",
-    ),
+    ("CLSID_ShellLink", CLSID_SHELLLINK, "shelllink"),
     ("CLSID_WbemLocator", CLSID_WBEMLOCATOR, "wbemprox"),
 ];
 
@@ -656,53 +647,6 @@ pub fn CoCreateInstance(
         return hr;
     }
     let obj = match clsid {
-        // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
-        // Wine: CoCreateInstanceEx -> dsound's DSCF_CreateInstance: an outer unknown
-        // CLASS_E_NOAGGREGATION; IUnknown, IDirectSound, (DirectSound8's class) IDirectSound8,
-        // else E_NOINTERFACE.
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 if pUnkOuter != 0 => {
-            ctx.memory.write::<u32>(ppv, 0);
-            return 0x8004_0110; // CLASS_E_NOAGGREGATION
-        }
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8
-            if !dsound_iid_ok(read_guid(ctx, riid), clsid == CLSID_DIRECTSOUND8) =>
-        {
-            ctx.memory.write::<u32>(ppv, 0);
-            return 0x8000_4002; // E_NOINTERFACE
-        }
-        // Wine: dlls/dsound/duplex.c DSOUND_FullDuplexCreate, through the same factory.
-        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX => {
-            if pUnkOuter != 0 {
-                ctx.memory.write::<u32>(ppv, 0);
-                return 0x8004_0110; // CLASS_E_NOAGGREGATION
-            }
-            return crate::dsound8::full_duplex_create(ctx, riid, ppv);
-        }
-        // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
-        // DirectSound8's class makes a DirectSound8 object (its vtable has IDirectSound8's
-        // methods), as DirectSoundCreate8 does. Was: an IDirectSound for both, so a program
-        // calling VerifyCertification through it jumped past the vtable (dsound8.c).
-        // Wine: dlls/dsound/dsound_main.c DSCF_CreateInstance -> IDirectSoundImpl_Create(.., TRUE)
-        // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
-        CLSID_DIRECTSOUND8 => match crate::dsound::try_create8(ctx) {
-            Ok(obj) => obj,
-            Err(hr) => {
-                ctx.memory.write::<u32>(ppv, 0);
-                return hr;
-            }
-        },
-        CLSID_DIRECTSOUND => match crate::dsound::try_create(ctx) {
-            Ok(obj) => obj,
-            Err(hr) => {
-                ctx.memory.write::<u32>(ppv, 0);
-                return hr;
-            }
-        },
-        // DirectSound's standard effects (dsdmo.rs), the DMOs IDirectSoundBuffer8::SetFX makes.
-        // Wine: dlls/dsdmo/tests/dsdmo.c makes each through CoCreateInstance (in-process servers).
-        _ if crate::dsdmo::is_class(ctx, rclsid) => {
-            return crate::dsdmo::create_instance(ctx, rclsid, pUnkOuter, riid, ppv);
-        }
         // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
         CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
             Ok(obj) => obj,
@@ -719,18 +663,6 @@ pub fn CoCreateInstance(
                 return hr;
             }
         },
-        // Wine: dlls/dplayx/dpclassfactory.c IClassFactoryImpl_CreateInstance -> dplay_create,
-        // dplobby_create
-        crate::dplayx::CLSID_DIRECTPLAY | crate::dplayx::CLSID_DIRECTPLAYLOBBY => {
-            let lobby = clsid == crate::dplayx::CLSID_DIRECTPLAYLOBBY;
-            match crate::dplayx::create_instance(ctx, lobby, pUnkOuter, riid) {
-                Ok(obj) => obj,
-                Err(hr) => {
-                    ctx.memory.write::<u32>(ppv, 0);
-                    return hr;
-                }
-            }
-        }
         // Wine: dlls/ddraw/main.c CF_CreateDirectDraw, CF_CreateDirectDrawClipper. A layout
         // without "dynamic ddraw" can't make the object: refused, faked (com::try_new_object).
         CLSID_DIRECTDRAW | CLSID_DIRECTDRAW7 | CLSID_DIRECTDRAWCLIPPER => {
@@ -744,16 +676,14 @@ pub fn CoCreateInstance(
             }
             return hr;
         }
-        // Wine: dlls/shell32/shellole.c InterfaceTable (DllGetClassObject) -> IShellLink_Constructor
-        // provenance: wine-informed dlls/shell32/shelllink.c IShellLink_Constructor
-        crate::shelllink::CLSID_SHELLLINK => match crate::shelllink::create(ctx, pUnkOuter, riid) {
-            Ok(obj) => obj,
-            Err(hr) => {
-                ctx.memory.write::<u32>(ppv, 0);
+        _ => {
+            // Built-in COM classes registered by split-out DLL crates (dplayx, shelllink, dsound,
+            // dsdmo; com_classes.rs).
+            if let Some(hr) =
+                crate::com_classes::try_create_instance(ctx, rclsid, clsid, pUnkOuter, riid, ppv)
+            {
                 return hr;
             }
-        },
-        _ => {
             // A class registered as an in-process server of one of the program's translated
             // modules (a game's own msxml3, ole32_inproc.rs).
             if let Some(hr) = crate::ole32_inproc::create_instance(
@@ -791,15 +721,6 @@ pub fn CoCreateInstance(
     }
 }
 
-/// Whether dsound's class factory makes `iid`: IUnknown, IDirectSound, and IDirectSound8 from
-/// DirectSound8's class.
-fn dsound_iid_ok(iid: u128, ds8: bool) -> bool {
-    const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
-    const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
-    const IID_IDIRECTSOUND8: u128 = 0xc50a7e93_f395_4834_9ef6_7fa99de50966;
-    iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8)
-}
-
 // provenance: wine-informed dlls/combase/combase.c CoGetClassObject, com_get_class_object
 /// CoGetClassObject: the class object of an in-process class: dsound's classes from its
 /// DllGetClassObject (dsound8.rs); any other class isn't registered (REGDB_E_CLASSNOTREG, faked
@@ -816,13 +737,6 @@ pub fn CoGetClassObject(
     ppv: u32,
 ) -> u32 {
     const E_INVALIDARG: u32 = 0x8007_0057;
-    const DSOUND_CLASSES: [u128; 5] = [
-        CLSID_DIRECTSOUND,
-        CLSID_DIRECTSOUND8,
-        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX,
-        0xb0210780_89cd_11d0_af08_00a0c925cd16, // CLSID_DirectSoundCapture
-        0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1, // CLSID_DirectSoundCapture8
-    ];
     if ppv == 0 {
         return E_INVALIDARG;
     }
@@ -840,8 +754,8 @@ pub fn CoGetClassObject(
         return hr;
     }
     let clsid = read_guid(ctx, rclsid);
-    if DSOUND_CLASSES.contains(&clsid) {
-        return crate::dsound8::get_class_object(ctx, rclsid, riid, ppv);
+    if let Some(hr) = crate::com_classes::try_get_class_object(ctx, rclsid, clsid, riid, ppv) {
+        return hr;
     }
     // A class registered as an in-process server of one of the program's translated modules.
     if let Some(hr) = crate::ole32_inproc::class_object(ctx, rclsid, dwClsContext, riid, ppv) {

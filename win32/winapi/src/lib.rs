@@ -49,6 +49,7 @@ mod checked64;
 #[cfg(feature = "x64")]
 pub use checked64::{STATES64, State64};
 pub mod com;
+pub mod com_classes;
 pub mod cpu_info;
 pub mod crash;
 pub mod d3d6;

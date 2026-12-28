@@ -1978,7 +1978,7 @@ pub fn try_create(ctx: &mut Context) -> Result<u32, u32> {
 
 /// try_create for DirectSound8's class: the object with IDirectSound8's vtable when those
 /// methods can be handed out (dsound8_has), else as IDirectSound (faked: IDirectSound8 refused).
-pub(crate) fn try_create8(ctx: &mut Context) -> Result<u32, u32> {
+pub fn try_create8(ctx: &mut Context) -> Result<u32, u32> {
     let ds = try_create(ctx)?;
     let vt = com::load_vtable(std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE));
     if dsound8_has(vt, crate::dsound8::IDirectSound8::EXPORTS) {
@@ -1989,6 +1989,91 @@ pub(crate) fn try_create8(ctx: &mut Context) -> Result<u32, u32> {
             "CoCreateInstance(CLSID_DirectSound8): no IDirectSound8 methods in this layout: an IDirectSound"
         );
         Ok(ds)
+    }
+}
+
+/// CoCreateInstance handler for DirectSound classes, registered in `crate::com_classes`.
+// provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
+pub fn com_create_instance(
+    ctx: &mut Context,
+    _rclsid: u32,
+    clsid: u128,
+    pUnkOuter: u32,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
+    const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+    const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
+    const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
+    const IID_IDIRECTSOUND8: u128 = 0xc50a7e93_f395_4834_9ef6_7fa99de50966;
+
+    if clsid == crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX {
+        if pUnkOuter != 0 {
+            ctx.memory.write::<u32>(ppv, 0);
+            return Some(0x8004_0110); // CLASS_E_NOAGGREGATION
+        }
+        return Some(crate::dsound8::full_duplex_create(ctx, riid, ppv));
+    }
+    if clsid != CLSID_DIRECTSOUND && clsid != CLSID_DIRECTSOUND8 {
+        return None;
+    }
+    if pUnkOuter != 0 {
+        ctx.memory.write::<u32>(ppv, 0);
+        return Some(0x8004_0110); // CLASS_E_NOAGGREGATION
+    }
+    let (d1, d2, d3, d4) = ctx.memory.read::<crate::ddraw::GUID>(riid).0;
+    let iid = ((d1 as u128) << 96)
+        | ((d2 as u128) << 80)
+        | ((d3 as u128) << 64)
+        | (u64::from_be_bytes(d4) as u128);
+    let ds8 = clsid == CLSID_DIRECTSOUND8;
+    if !(iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8)) {
+        ctx.memory.write::<u32>(ppv, 0);
+        return Some(0x8000_4002); // E_NOINTERFACE
+    }
+    let res = if ds8 {
+        try_create8(ctx)
+    } else {
+        try_create(ctx)
+    };
+    Some(match res {
+        Ok(obj) => {
+            ctx.memory.write::<u32>(ppv, obj);
+            if obj == 0 {
+                crate::com::REGDB_E_CLASSNOTREG
+            } else {
+                0
+            }
+        }
+        Err(hr) => {
+            ctx.memory.write::<u32>(ppv, 0);
+            hr
+        }
+    })
+}
+
+/// CoGetClassObject handler for DirectSound classes, registered in `crate::com_classes`.
+pub fn com_get_class_object(
+    ctx: &mut Context,
+    rclsid: u32,
+    clsid: u128,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
+    const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+    const DSOUND_CLASSES: [u128; 5] = [
+        CLSID_DIRECTSOUND,
+        CLSID_DIRECTSOUND8,
+        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX,
+        0xb0210780_89cd_11d0_af08_00a0c925cd16, // CLSID_DirectSoundCapture
+        0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1, // CLSID_DirectSoundCapture8
+    ];
+    if DSOUND_CLASSES.contains(&clsid) {
+        Some(crate::dsound8::get_class_object(ctx, rclsid, riid, ppv))
+    } else {
+        None
     }
 }
 

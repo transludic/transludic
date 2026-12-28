@@ -349,7 +349,7 @@ fn sync_event_masks(state: &State) {
 /// unmapped objects before they consume buffer slots. Lock-free so `user32::input` can call it
 /// while holding `user32::STATE` (rank 35) without inverting against `dinput::STATE` (rank 34).
 // Wine: dlls/dinput/device.c queue_event
-pub(crate) fn event_mapped(keyboard: bool, default_ofs: u32) -> bool {
+pub fn event_mapped(keyboard: bool, default_ofs: u32) -> bool {
     if keyboard {
         if KBD_EVENTS_OPEN.load(std::sync::atomic::Ordering::Acquire) {
             return true;
@@ -431,10 +431,25 @@ pub fn is_legacy(this: u32) -> bool {
     lock().devices.get(&this).is_some_and(|d| d.legacy)
 }
 
+/// Install DirectInput's user32 input-sink hooks (idempotent).
+pub fn register_hooks() {
+    crate::hooks::install_dinput(
+        |keyboard| {
+            notify(if keyboard {
+                DeviceKind::Keyboard
+            } else {
+                DeviceKind::Mouse
+            })
+        },
+        event_mapped,
+    );
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Lock = LockedState<State>;
 
 pub(crate) fn lock() -> Lock {
+    register_hooks();
     LockedState::from_or_init_ranked(
         &STATE,
         crate::gil::lock_audit::DINPUT,

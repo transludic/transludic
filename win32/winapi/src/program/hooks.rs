@@ -40,6 +40,12 @@ const _: () = assert!(crate::hooks::QS_ALLINPUT == crate::user32::QS_ALLINPUT);
 /// Fill the slots, before anything that uses them runs (program::run, load). Again: no change.
 pub fn install_all() {
     crate::hooks::install(all());
+    crate::dinput::register_hooks();
+    crate::com_classes::register_create_instance(crate::dplayx::com_create_instance);
+    crate::com_classes::register_create_instance(crate::shelllink::com_create_instance);
+    crate::com_classes::register_create_instance(crate::dsdmo::com_create_instance);
+    crate::com_classes::register_create_instance(crate::dsound::com_create_instance);
+    crate::com_classes::register_class_object(crate::dsound::com_get_class_object);
 }
 
 fn process_heap_alloc(mem: &mut Memory<'_>, size: u32) -> u32 {

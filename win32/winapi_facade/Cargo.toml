@@ -14,7 +14,7 @@ name = "winapi"
 winapi_core = { package = "winapi", path = "../winapi", default-features = false }
 d3dx9 = { package = "winapi_d3dx9", path = "../winapi_d3dx9" }
 misc = { package = "winapi_misc", path = "../winapi_misc" }
-# BUILTIN_TABLE's entries are runtime::ContFn.
+# BUILTIN_TABLE's entries are runtime::ContFn; load/load_x64 take runtime::EXEData.
 runtime = { workspace = true }
 
 [dev-dependencies]

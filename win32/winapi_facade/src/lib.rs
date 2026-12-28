@@ -18,6 +18,39 @@ pub use misc::{
 };
 pub use winapi_core::*;
 
+/// Register hooks and COM class factories owned by split-out leaf crates.
+/// Called once before any guest code runs (`program::run`, `load`, `load_x64`) and by facade tests.
+pub fn install_leaf_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {});
+}
+
+/// Program loader/runner: installs leaf-crate hooks before delegating to the core.
+pub mod program {
+    pub use winapi_core::program::*;
+
+    pub fn run(
+        exe: &'static runtime::ModuleData,
+        dlls: &[&'static runtime::ModuleData],
+        builtins: runtime::CodeMap<runtime::ContFn>,
+        register: fn(),
+    ) {
+        crate::install_leaf_hooks();
+        winapi_core::program::run(exe, dlls, builtins, register);
+    }
+}
+
+pub fn load(exe: &runtime::EXEData) -> runtime::Context {
+    install_leaf_hooks();
+    winapi_core::load(exe)
+}
+
+#[cfg(feature = "x64")]
+pub fn load_x64(exe: &runtime::EXEData) -> runtime::Context {
+    install_leaf_hooks();
+    winapi_core::load_x64(exe)
+}
+
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
 /// for each of these, so a call through the returned pointer lands somewhere.

@@ -218,6 +218,34 @@ pub fn create(ctx: &mut Context, outer: u32, riid: u32) -> Result<u32, u32> {
     obj.ok_or(E_NOINTERFACE)
 }
 
+/// CoCreateInstance handler registered in `crate::com_classes`.
+pub fn com_create_instance(
+    ctx: &mut Context,
+    _rclsid: u32,
+    clsid: u128,
+    pUnkOuter: u32,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    if clsid != CLSID_SHELLLINK {
+        return None;
+    }
+    Some(match create(ctx, pUnkOuter, riid) {
+        Ok(obj) => {
+            ctx.memory.write::<u32>(ppv, obj);
+            if obj == 0 {
+                crate::com::REGDB_E_CLASSNOTREG
+            } else {
+                0
+            }
+        }
+        Err(hr) => {
+            ctx.memory.write::<u32>(ppv, 0);
+            hr
+        }
+    })
+}
+
 /// The interface `iid` of `this`'s object, referenced, or None (refused through faked! for an
 /// interface Wine's object has).
 // Wine: dlls/shell32/shelllink.c IShellLinkW_fnQueryInterface

@@ -203,3 +203,32 @@ pub fn dsound_bot_report() -> String {
 pub fn d3d9_memstat() -> Vec<String> {
     (get().d3d9_memstat)()
 }
+
+/// Leaf-crate DirectInput hooks registered by `dinput` (at startup via `winapi_facade`, and on
+/// first `dinput` use). When unset (no DirectInput device acquired), `dinput_notify` is a no-op
+/// and `dinput_event_mapped` returns `true` (matching `dinput`'s unacquired `*_EVENTS_OPEN`
+/// default).
+static DINPUT_NOTIFY: OnceLock<fn(bool)> = OnceLock::new();
+static DINPUT_EVENT_MAPPED: OnceLock<fn(bool, u32) -> bool> = OnceLock::new();
+
+/// Install DirectInput's `notify` and `event_mapped` callbacks. Idempotent.
+pub fn install_dinput(notify: fn(bool), event_mapped: fn(bool, u32) -> bool) {
+    let _ = DINPUT_NOTIFY.set(notify);
+    let _ = DINPUT_EVENT_MAPPED.set(event_mapped);
+}
+
+/// Notify DirectInput that keyboard (`keyboard == true`) or mouse (`keyboard == false`) state
+/// changed in `user32`.
+pub fn dinput_notify(keyboard: bool) {
+    if let Some(f) = DINPUT_NOTIFY.get() {
+        f(keyboard);
+    }
+}
+
+/// Whether buffered event `default_ofs` is mapped by at least one acquired DirectInput device
+/// (or no device of that kind is acquired).
+pub fn dinput_event_mapped(keyboard: bool, default_ofs: u32) -> bool {
+    DINPUT_EVENT_MAPPED
+        .get()
+        .is_none_or(|f| f(keyboard, default_ofs))
+}

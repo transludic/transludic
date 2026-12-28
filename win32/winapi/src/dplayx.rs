@@ -2232,6 +2232,36 @@ pub fn create_instance(ctx: &mut Context, lobby: bool, outer: u32, riid: u32) ->
     }
 }
 
+/// CoCreateInstance handler registered in `crate::com_classes`.
+pub fn com_create_instance(
+    ctx: &mut Context,
+    _rclsid: u32,
+    clsid: u128,
+    pUnkOuter: u32,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    let lobby = match clsid {
+        CLSID_DIRECTPLAY => false,
+        CLSID_DIRECTPLAYLOBBY => true,
+        _ => return None,
+    };
+    Some(match create_instance(ctx, lobby, pUnkOuter, riid) {
+        Ok(obj) => {
+            ctx.memory.write::<u32>(ppv, obj);
+            if obj == 0 {
+                crate::com::REGDB_E_CLASSNOTREG
+            } else {
+                0
+            }
+        }
+        Err(hr) => {
+            ctx.memory.write::<u32>(ppv, 0);
+            hr
+        }
+    })
+}
+
 // provenance-begin: wine-data/fact dlls/dplayx/dplay.c dp_vt/dp2_vt/dp3_vt/dp4_vt and IDirectPlay*Impl_* signatures; dlls/dplayx/dplobby.c dpl3_vt; dpclassfactory.c (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub mod IClassFactory {
     use super::*;

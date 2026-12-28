@@ -501,6 +501,21 @@ pub fn create_instance(ctx: &mut Context, rclsid: u32, outer: u32, riid: u32, pp
     hr
 }
 
+/// CoCreateInstance handler registered in `crate::com_classes`.
+pub fn com_create_instance(
+    ctx: &mut Context,
+    rclsid: u32,
+    _clsid: u128,
+    pUnkOuter: u32,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    if !is_class(ctx, rclsid) {
+        return None;
+    }
+    Some(create_instance(ctx, rclsid, pUnkOuter, riid, ppv))
+}
+
 /// QueryInterface on any of an object's interfaces.
 fn query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     if ppv == 0 {
