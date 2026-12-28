@@ -653,6 +653,7 @@ pub fn SetDIBitsToDevice(
     pin.release(ctx);
     lines
 }
+
 // provenance: wine-port dlls/win32u/dib.c nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
 /// SetDIBitsToDevice of an RLE8 or RLE4 image (Wine: nulldrv_SetDIBitsToDevice's RLE branch):
 /// StartScan and cLines don't matter (past the cLines == 0 check), the image decodes to
