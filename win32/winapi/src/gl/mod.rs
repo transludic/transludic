@@ -313,6 +313,14 @@ impl Texture {
     }
 }
 
+/// Give back a mapping's guest copy. Called with the front end locked, as map_buffer allocates
+/// it: kernel32's lock is taken after FRONT, never the other way round.
+fn free_mapping(ctx: &mut runtime::Context, p: u32) {
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, p);
+}
+
 struct Buffer {
     data: Vec<u8>,
     gpu: Option<H>,
@@ -1812,7 +1820,9 @@ impl Front {
         }
     }
 
-    pub fn buffer_data(&mut self, mem: &runtime::Memory, target: u32, size: u32, data: u32) {
+    /// A mapped buffer is unmapped, what was written to the old copy dropped
+    /// (GL_ARB_vertex_buffer_object, BufferDataARB).
+    pub fn buffer_data(&mut self, ctx: &mut runtime::Context, target: u32, size: u32, data: u32) {
         let name = self.st.buffer_binding(target);
         if name == 0 {
             return;
@@ -1821,7 +1831,7 @@ impl Front {
         // the buffer is left as it was (guest::bad_pointer).
         let src = match data {
             0 => None,
-            _ => match crate::guest::user_bytes(mem, data, size as usize) {
+            _ => match crate::guest::user_bytes(&ctx.memory, data, size as usize) {
                 Some(src) => Some(src),
                 None => {
                     crate::guest::bad_pointer("glBufferData", data);
@@ -1842,6 +1852,10 @@ impl Front {
             None => b.data.resize(size as usize, 0),
         }
         b.dirty = Some((0, size));
+        // After the new contents are copied: the program may have given the mapping as `data`.
+        if let Some(p) = b.mapped.take() {
+            free_mapping(ctx, p);
+        }
     }
 
     pub fn buffer_sub_data(
@@ -1886,11 +1900,15 @@ impl Front {
         });
     }
 
-    pub fn delete_buffer(&mut self, name: u32) {
-        if let Some(b) = self.buffers.remove(&name)
-            && let Some(h) = b.gpu
-        {
-            self.core.emit(Op::Destroy, &[h]);
+    pub fn delete_buffer(&mut self, ctx: &mut runtime::Context, name: u32) {
+        if let Some(b) = self.buffers.remove(&name) {
+            // Deleting a mapped buffer unmaps it.
+            if let Some(p) = b.mapped {
+                free_mapping(ctx, p);
+            }
+            if let Some(h) = b.gpu {
+                self.core.emit(Op::Destroy, &[h]);
+            }
         }
         let st = &mut self.st;
         if st.array_buffer == name {
@@ -1933,12 +1951,31 @@ impl Front {
         p
     }
 
+    /// glGetBufferPointerv: what map_buffer handed out for the buffer bound to `target`, 0
+    /// while it isn't mapped. None after an error, recorded (GL_ARB_vertex_buffer_object).
+    pub fn buffer_map_pointer(&mut self, target: u32, pname: u32) -> Option<u32> {
+        // ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER (GL 1.5's buffer targets), BUFFER_MAP_POINTER.
+        if !matches!(target, 0x8892 | 0x8893) || pname != 0x88BD {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return None;
+        }
+        let name = self.st.buffer_binding(target);
+        let Some(b) = self.buffers.get(&name) else {
+            self.set_error(0x0502); // GL_INVALID_OPERATION: no buffer bound
+            return None;
+        };
+        Some(b.mapped.unwrap_or(0))
+    }
+
     pub fn unmap_buffer(&mut self, ctx: &mut runtime::Context, target: u32) -> bool {
         let name = self.st.buffer_binding(target);
+        // No buffer bound, or one that isn't mapped: GL_INVALID_OPERATION.
         let Some(b) = self.buffers.get_mut(&name) else {
+            self.set_error(0x0502);
             return false;
         };
         let Some(p) = b.mapped.take() else {
+            self.set_error(0x0502);
             return false;
         };
         let n = b.data.len();
@@ -1953,9 +1990,7 @@ impl Front {
             None => log::error!("glUnmapBuffer: copy {p:#x} isn't guest memory"),
         }
         b.dirty = Some((0, n as u32));
-        crate::kernel32::lock()
-            .process_heap
-            .free(&mut ctx.memory, p);
+        free_mapping(ctx, p);
         true
     }
 
