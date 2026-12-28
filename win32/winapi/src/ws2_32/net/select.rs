@@ -19,7 +19,8 @@ const EXCEPT: usize = 2;
 
 /// Where an fd_set's array starts and how long an entry (a SOCKET) is.
 fn layout(ctx: &Context) -> (u32, u32) {
-    if ctx.cpu.long_mode() { (8, 8) } else { (4, 4) }
+    let pointer = crate::guest::ptr_size(ctx);
+    (pointer, pointer)
 }
 
 /// The fd_count at `set`, once the whole set is known to be the program's memory.
@@ -123,20 +124,21 @@ fn now(sock: &Socket, s: &mut State, sets: [bool; 3]) -> [bool; 3] {
         return [false; 3];
     };
     if sock.stream {
-        match s.tcp {
+        match s.tcp() {
             Tcp::Idle | Tcp::Connecting => return [false; 3],
             Tcp::Failed => return [false, false, true],
             Tcp::Listening | Tcp::Connected => {}
         }
     }
     // A connection WSAAccept put off is not in the host's queue any more.
-    if s.deferred.is_some() {
+    if !s.deferred.is_empty() {
         return [true, false, false];
     }
     let want = Want {
         read: true,
         write: true,
         except: sock.stream && !s.oob_inline,
+        closed: false,
     };
     let Ok(ready) = sys::poll(&[(host, want)], None, 0) else {
         return [false; 3];
@@ -153,7 +155,7 @@ fn now(sock: &Socket, s: &mut State, sets: [bool; 3]) -> [bool; 3] {
         let report = s.connreset && (r.error || s.port_reset);
         return [r.read || report, r.write, false];
     }
-    if s.tcp == Tcp::Listening {
+    if s.tcp() == Tcp::Listening {
         return [r.read, false, false];
     }
     let over = r.hup || r.error || s.reset;
@@ -176,6 +178,7 @@ fn look(socks: &mut Sockets, mut waiting: Option<&mut Waiting>) -> bool {
                 read: a.sets[READ],
                 write: a.sets[WRITE],
                 except: a.sets[EXCEPT] && !s.oob_inline,
+                closed: false,
             };
             w.register(&a.sock, &mut s, want, false);
         }
@@ -254,8 +257,10 @@ fn run(ctx: &mut Context, sets: [u32; 3], timeout: u32) -> Result<i32, u32> {
     }
     let mut waiting = Waiting::new(ctx, ms);
     while !look(&mut socks, Some(&mut waiting)) {
-        if waiting.sleep(ctx) == Woke::TimedOut {
-            break;
+        match waiting.sleep(ctx) {
+            Woke::Again => {}
+            Woke::TimedOut => break,
+            Woke::NoThread => return Err(WSAENOBUFS),
         }
     }
     answer(ctx, sets, &mut socks)

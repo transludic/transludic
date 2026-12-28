@@ -1,6 +1,7 @@
 //! Which network a program gets when a person launches it (deusex-web plans/NETWORK.md,
-//! section 5). The library on its own has the null network, so tests and tools need nothing; a
-//! launcher calls `launcher_asks_for_network` before the program's first instruction.
+//! section 5). The library on its own has the null network, so tests and tools need nothing; from
+//! step 4 on a launcher calls `launcher_asks_for_network` before the program's first
+//! instruction.
 
 use crate::wsock32::Net;
 use std::sync::OnceLock;
@@ -12,6 +13,13 @@ struct Vars<'a> {
     net: Option<&'a str>,
     headless: Option<&'a str>,
     unattended: Option<&'a str>,
+    /// Coding agents set these two.
+    claude_code: Option<&'a str>,
+    ai_agent: Option<&'a str>,
+    /// A build service's.
+    ci: Option<&'a str>,
+    /// The run's shell was reached from another machine.
+    ssh_connection: Option<&'a str>,
     video_driver: Option<&'a str>,
     /// SDL3's name for it.
     video_driver3: Option<&'a str>,
@@ -50,6 +58,16 @@ fn nobody(v: &Vars) -> Option<String> {
     if unattended_of(None, v.unattended, None) {
         return Some("THESEUS_UNATTENDED".into());
     }
+    let set = |value: Option<&str>| value.is_some_and(|v| !v.is_empty());
+    let markers = [
+        ("CLAUDECODE", v.claude_code),
+        ("AI_AGENT", v.ai_agent),
+        ("CI", v.ci),
+        ("SSH_CONNECTION", v.ssh_connection),
+    ];
+    if let Some((name, _)) = markers.into_iter().find(|marker| set(marker.1)) {
+        return Some(name.into());
+    }
     for (name, list) in [
         ("SDL_VIDEODRIVER", v.video_driver),
         ("SDL_VIDEO_DRIVER", v.video_driver3),
@@ -65,7 +83,6 @@ fn nobody(v: &Vars) -> Option<String> {
         return Some(format!("DISPLAY {d}"));
     }
     // A service or a job without a screen.
-    let set = |name: Option<&str>| name.is_some_and(|n| !n.is_empty());
     (v.needs_display && !set(v.display) && !set(v.wayland)).then(|| "no display".into())
 }
 
@@ -98,6 +115,9 @@ static ASKED: OnceLock<(Net, String)> = OnceLock::new();
 /// A person's launcher asks for the network: the host's, unless THESEUS_NET says otherwise or
 /// the run is unattended or must repeat itself. Called before the program's first instruction;
 /// the first call decides.
+///
+/// The launchers call it from step 4 on. Until then a program gets the host's network only with
+/// THESEUS_NET=host.
 pub fn launcher_asks_for_network() {
     ASKED.get_or_init(|| {
         let var = host::env_var;
@@ -105,6 +125,10 @@ pub fn launcher_asks_for_network() {
             net,
             headless,
             unattended,
+            claude_code,
+            ai_agent,
+            ci,
+            ssh_connection,
             video_driver,
             video_driver3,
             display,
@@ -113,6 +137,10 @@ pub fn launcher_asks_for_network() {
             var("THESEUS_NET"),
             var("THESEUS_HEADLESS"),
             var("THESEUS_UNATTENDED"),
+            var("CLAUDECODE"),
+            var("AI_AGENT"),
+            var("CI"),
+            var("SSH_CONNECTION"),
             var("SDL_VIDEODRIVER"),
             var("SDL_VIDEO_DRIVER"),
             var("DISPLAY"),
@@ -122,6 +150,10 @@ pub fn launcher_asks_for_network() {
             net: net.as_deref(),
             headless: headless.as_deref(),
             unattended: unattended.as_deref(),
+            claude_code: claude_code.as_deref(),
+            ai_agent: ai_agent.as_deref(),
+            ci: ci.as_deref(),
+            ssh_connection: ssh_connection.as_deref(),
             video_driver: video_driver.as_deref(),
             video_driver3: video_driver3.as_deref(),
             display: display.as_deref(),

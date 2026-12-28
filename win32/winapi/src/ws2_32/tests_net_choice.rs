@@ -52,6 +52,53 @@ fn the_choice() {
             },
             "unattended: THESEUS_UNATTENDED",
         ),
+        null(
+            Vars {
+                claude_code: Some("1"),
+                display: Some(":0"),
+                ..none()
+            },
+            "unattended: CLAUDECODE",
+        ),
+        null(
+            Vars {
+                ai_agent: Some("some agent"),
+                display: Some(":0"),
+                ..none()
+            },
+            "unattended: AI_AGENT",
+        ),
+        null(
+            Vars {
+                ci: Some("true"),
+                ..linux(None, Some("wayland-0"))
+            },
+            "unattended: CI",
+        ),
+        null(
+            Vars {
+                ssh_connection: Some("192.0.2.1 50000 192.0.2.2 22"),
+                display: Some("localhost:10.0"),
+                ..none()
+            },
+            "unattended: SSH_CONNECTION",
+        ),
+        host(Vars {
+            claude_code: Some(""),
+            ai_agent: Some(""),
+            ci: Some(""),
+            ssh_connection: Some(""),
+            ..none()
+        }),
+        (
+            Vars {
+                net: Some("host"),
+                ci: Some("true"),
+                ..none()
+            },
+            Net::Host,
+            "THESEUS_NET",
+        ),
         null(driver("dummy"), "unattended: SDL_VIDEODRIVER dummy"),
         null(
             driver("x11,OffScreen"),
@@ -147,6 +194,10 @@ fn an_unattended_launch_stays_off_the_host() {
             ("DISPLAY", ":183"),
             ("THESEUS_HEADLESS", ""),
             ("THESEUS_UNATTENDED", "0"),
+            ("CLAUDECODE", ""),
+            ("AI_AGENT", ""),
+            ("CI", ""),
+            ("SSH_CONNECTION", ""),
             ("SDL_VIDEODRIVER", ""),
             ("SDL_VIDEO_DRIVER", ""),
         ],

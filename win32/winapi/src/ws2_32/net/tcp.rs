@@ -1,6 +1,6 @@
 //! What only stream sockets do: connect, listen, accept, send, recv.
 
-use super::addr::{self, Use};
+use super::addr::{self, Reach, Use};
 use super::calls::{
     Blocking, MSG_OOB, MSG_PARTIAL, MSG_PEEK, MSG_WAITALL, NO_TIMEOUT, Step, block, check_flags,
     reach,
@@ -11,18 +11,20 @@ use super::sys::{self, HostSocket, Want};
 use super::wsa::Bufs;
 use runtime::Context;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Instant;
 
 const READ: Want = Want {
     read: true,
     write: false,
     except: false,
+    closed: false,
 };
 const WRITE: Want = Want {
     read: false,
     write: true,
     except: false,
+    closed: false,
 };
 /// The most one call copies through a buffer of its own.
 const SCRATCH: u32 = 0x1_0000;
@@ -30,6 +32,7 @@ const EXCEPT: Want = Want {
     read: false,
     write: false,
     except: true,
+    closed: false,
 };
 
 /// Learn how a connect under way ended, or that the connection was reset. `s` is `sock`'s
@@ -38,7 +41,7 @@ pub fn settle(sock: &Socket, s: &mut State) {
     if !sock.stream {
         return;
     }
-    match s.tcp {
+    match s.tcp() {
         Tcp::Connecting => {}
         Tcp::Connected => return find_reset(s),
         _ => return,
@@ -53,11 +56,11 @@ pub fn settle(sock: &Socket, s: &mut State) {
     }
     match host.take_error() {
         0 => {
-            s.tcp = Tcp::Connected;
+            s.set_tcp(Tcp::Connected);
             s.connected_at = Some(Instant::now());
         }
         e => {
-            s.tcp = Tcp::Failed;
+            s.set_tcp(Tcp::Failed);
             s.so_error = from_errno(e);
         }
     }
@@ -84,8 +87,8 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         let mut s = sock.lock();
         settle(sock, &mut s);
         // The state is checked before the address (sock_tcp: "connect family 23").
-        let refused_before = s.tcp == Tcp::Failed;
-        match s.tcp {
+        let refused_before = s.tcp() == Tcp::Failed;
+        match s.tcp() {
             Tcp::Listening => return Err(WSAEINVAL),
             Tcp::Connected => return Err(WSAEISCONN),
             Tcp::Connecting => return Err(WSAEALREADY),
@@ -95,8 +98,9 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         let at = addr::route(reach(), Use::Connect, to, s.broadcast)?;
         s.so_error = 0;
         s.hung_up = false;
+        s.peer_closed = false;
         if at.port() == 0 {
-            s.tcp = Tcp::Failed;
+            s.set_tcp(Tcp::Failed);
             s.so_error = WSAECONNREFUSED;
             return Err(WSAECONNREFUSED);
         }
@@ -107,6 +111,12 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         if refused_before && started == Err(libc::ECONNABORTED) {
             started = host.connect(&at);
         }
+        // macOS: not recorded. A BSD socket whose connect was refused is taken to answer the
+        // next one with EINVAL.
+        #[cfg(target_vendor = "apple")]
+        if refused_before && started == Err(libc::EINVAL) {
+            started = host.connect(&at);
+        }
         s.bound = true;
         // Connected, getsockname names the address the connection has.
         s.any = false;
@@ -115,13 +125,13 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
         match started {
             // A success leaves the last error as it was.
             Ok(()) => {
-                s.tcp = Tcp::Connected;
+                s.set_tcp(Tcp::Connected);
                 s.connected_at = Some(Instant::now());
                 return Ok(0);
             }
-            Err(libc::EINPROGRESS) => s.tcp = Tcp::Connecting,
+            Err(libc::EINPROGRESS) => s.set_tcp(Tcp::Connecting),
             Err(e) => {
-                s.tcp = Tcp::Failed;
+                s.set_tcp(Tcp::Failed);
                 s.so_error = from_errno(e);
                 return Err(s.so_error);
             }
@@ -140,7 +150,7 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
     let before = crate::last_error::read_last_error(ctx);
     block(ctx, sock, how, |_, s| {
         settle(sock, s);
-        match s.tcp {
+        match s.tcp() {
             Tcp::Connected => Ok(Step::Done(())),
             Tcp::Connecting => Ok(Step::Wait(WRITE)),
             _ => Err(s.so_error),
@@ -152,7 +162,7 @@ pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Re
 
 pub fn listen(sock: &Arc<Socket>, backlog: i32) -> Result<i32, u32> {
     let mut s = sock.lock();
-    let ok = match s.tcp {
+    let ok = match s.tcp() {
         Tcp::Listening => true,
         Tcp::Idle => s.bound,
         Tcp::Connecting | Tcp::Connected | Tcp::Failed => false,
@@ -164,7 +174,16 @@ pub fn listen(sock: &Arc<Socket>, backlog: i32) -> Result<i32, u32> {
     // Negative is taken as SOMAXCONN is.
     let backlog = if backlog < 0 { 4096 } else { backlog.min(4096) };
     host.listen(backlog).map_err(from_errno)?;
-    s.tcp = Tcp::Listening;
+    s.set_tcp(Tcp::Listening);
+    if reach() == Reach::Host {
+        static LISTENS: Once = Once::new();
+        LISTENS.call_once(|| {
+            log::info!(
+                "ws2_32: the program listens on the host's network ({:?}): other machines can connect to it",
+                host.local_addr()
+            );
+        });
+    }
     Ok(done(0))
 }
 
@@ -192,10 +211,10 @@ pub fn take_pending(
     };
     let mut waited = false;
     let (host, from) = block(ctx, sock, how, |_, s| {
-        if s.tcp != Tcp::Listening {
+        if s.tcp() != Tcp::Listening {
             return Err(WSAEINVAL);
         }
-        if let Some(pair) = s.deferred.take() {
+        if let Some(pair) = s.deferred.pop_front() {
             return Ok(Step::Done(pair));
         }
         let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
@@ -218,7 +237,7 @@ pub fn defer(sock: &Arc<Socket>, host: HostSocket, from: SocketAddr) {
         if s.closing {
             return;
         }
-        s.deferred = Some((host, from));
+        s.deferred.push_back((host, from));
         s.waiters.iter().map(|w| w.event).collect()
     };
     for event in wake {
@@ -266,7 +285,8 @@ pub fn finish_accept(
             n.opts,
         ) = inherited;
         n.connected_at = Some(Instant::now());
-        n.tcp = Tcp::Connected;
+        n.set_tcp(Tcp::Connected);
+        n.accepted = true;
         n.bound = true;
         n.peer = Some(from);
         n.local = n.host.as_ref().and_then(|h| h.local_addr().ok());
@@ -287,7 +307,7 @@ pub fn finish_accept(
 /// Why a stream socket can't transfer, if it can't. A connect under way is not a reason: a
 /// non-blocking call finds nothing to do, a blocking one waits for it.
 fn unconnected(s: &State) -> Option<u32> {
-    matches!(s.tcp, Tcp::Idle | Tcp::Listening | Tcp::Failed).then_some(WSAENOTCONN)
+    matches!(s.tcp(), Tcp::Idle | Tcp::Listening | Tcp::Failed).then_some(WSAENOTCONN)
 }
 
 /// The error of a failed transfer; a reset connection stays reset.
@@ -315,7 +335,7 @@ pub fn send(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
         if let Some(e) = unconnected(s) {
             return Err(e);
         }
-        if s.tcp == Tcp::Connecting {
+        if s.tcp() == Tcp::Connecting {
             return Ok(Step::Wait(WRITE));
         }
         if s.shut_send {
@@ -394,7 +414,7 @@ pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
             return Err(WSAEOPNOTSUPP);
         }
         let more = if oob { EXCEPT } else { READ };
-        if s.tcp == Tcp::Connecting {
+        if s.tcp() == Tcp::Connecting {
             return Ok(Step::Wait(more));
         }
         if starting && s.shut_recv {
@@ -408,12 +428,22 @@ pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
             return Err(WSAEINVAL);
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
+        // Nothing is there. An out-of-band byte can't come any more once the other end has
+        // finished sending: a blocked call ends as on a closed connection (Microsoft, recv:
+        // zero; for MSG_OOB not recorded).
+        let nothing = |s: &State| -> Result<Step<u32>, u32> {
+            Ok(if oob && s.peer_closed && !s.nonblocking {
+                Step::Done(0)
+            } else {
+                Step::Wait(more)
+            })
+        };
         // A receive of nothing still waits for something to be there.
         if total == 0 {
             return match host.recv(&mut [0u8; 1], true, oob) {
                 Ok(_) => Ok(Step::Done(0)),
-                Err(libc::EAGAIN) => Ok(Step::Wait(more)),
-                Err(libc::EINVAL) if oob => Ok(Step::Wait(more)),
+                Err(libc::EAGAIN) => nothing(s),
+                Err(libc::EINVAL) if oob => nothing(s),
                 Err(e) => Err(transfer_error(s, e)),
             };
         }
@@ -426,7 +456,8 @@ pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
                     bufs.scatter(ctx, data)?;
                     Ok(Step::Done(u32::try_from(data.len()).unwrap_or(u32::MAX)))
                 }
-                Err(libc::EAGAIN) => Ok(Step::Wait(more)),
+                Err(libc::EAGAIN) => nothing(s),
+                Err(libc::EINVAL) if oob => nothing(s),
                 Err(e) => Err(transfer_error(s, e)),
             };
         }
@@ -448,7 +479,10 @@ pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
                     if n == 0 {
                         return Ok(Step::Done(got));
                     }
-                    if peek || offset < len {
+                    // A short read is all there is for now. A call that waits for the full
+                    // length reads on, to meet an end of the stream behind these bytes now:
+                    // a socket whose two directions are over isn't polled again.
+                    if peek || (offset < len && !all) {
                         break;
                     }
                 }
@@ -461,7 +495,7 @@ pub fn recv(ctx: &mut Context, sock: &Arc<Socket>, bufs: Bufs, flags: i32) -> Re
         if got != 0 && (!all || got >= total) {
             Ok(Step::Done(got))
         } else {
-            Ok(Step::Wait(more))
+            nothing(s)
         }
     });
     match n {

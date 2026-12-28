@@ -891,7 +891,12 @@ pub(crate) fn close_socket(h: HANDLE) -> bool {
     if !matches!(k.objects.get(h), Some(Object::Socket(_))) {
         return false;
     }
-    close_deferred_with(k, h, &mut None)
+    let closed = close_deferred_with(k, h, &mut None);
+    if closed {
+        // As CloseHandle does: the next handle of this value starts with no flags.
+        super::handleinfo::forget_flags(h.to_raw() & !3);
+    }
+    closed
 }
 
 /// Every socket's own handle.

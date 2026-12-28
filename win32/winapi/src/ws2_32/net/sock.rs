@@ -9,6 +9,7 @@ use super::sys::{HostSocket, Want};
 use crate::HANDLE;
 use crate::gil::lock_audit;
 use runtime::Context;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -47,7 +48,10 @@ pub struct State {
     /// `any` as it was before a connect, which names the local address; a datagram socket's
     /// disconnect brings it back.
     pub hidden_any: bool,
-    pub tcp: Tcp,
+    /// Written by `set_tcp` alone.
+    tcp: Tcp,
+    /// Events of blocked calls, to be set once the socket is unlocked (`Locked`'s drop).
+    owed: Vec<HANDLE>,
     /// The peer as the program named it (getpeername; the host forgets it after a reset).
     pub peer: Option<SocketAddr>,
     pub shut_recv: bool,
@@ -56,6 +60,11 @@ pub struct State {
     pub reset: bool,
     /// Both directions are over: nothing more will happen to wait for.
     pub hung_up: bool,
+    /// The other end has finished sending (seen while a call waited for out-of-band data;
+    /// Linux only).
+    pub peer_closed: bool,
+    /// It came from accept: its port is its listener's, not one it holds.
+    pub accepted: bool,
     /// The host's own name as of the last connect (a refused one gives the port back).
     pub local: Option<SocketAddr>,
     /// The calls blocked on this socket (wait.rs); the network thread polls for them.
@@ -80,12 +89,28 @@ pub struct State {
     pub port_reset: bool,
     pub oob_inline: bool,
     pub opts: super::options::Opts,
-    /// A listener's connection WSAAccept's condition put off (CF_DEFER): the next accept's.
-    pub deferred: Option<(HostSocket, SocketAddr)>,
+    /// A listener's connections WSAAccept's condition put off (CF_DEFER): the next accepts'.
+    /// (More than one only where several threads accept at once.)
+    pub deferred: VecDeque<(HostSocket, SocketAddr)>,
     /// One its condition answered with no verdict: held open, never offered again.
     pub orphan: Option<HostSocket>,
     /// When the connection was made (SO_CONNECT_TIME).
     pub connected_at: Option<std::time::Instant>,
+}
+
+impl State {
+    pub fn tcp(&self) -> Tcp {
+        self.tcp
+    }
+
+    /// The one writer of `tcp`. What a blocked call may wait for depends on it, so a change
+    /// wakes each of them to look again, and the network thread to poll for what they then ask.
+    pub fn set_tcp(&mut self, to: Tcp) {
+        if self.tcp != to {
+            self.tcp = to;
+            self.owed.extend(self.waiters.iter().map(|w| w.event));
+        }
+    }
 }
 
 /// A blocked call: what it waits for and the event that wakes it.
@@ -114,6 +139,29 @@ pub struct SocketRef {
 pub struct Locked<'a> {
     state: MutexGuard<'a, State>,
     _audit: lock_audit::Guard,
+    /// Declared last: dropped once the socket is unlocked.
+    owed: Owed,
+}
+
+/// Events to set now that no socket is locked.
+struct Owed(Vec<HANDLE>);
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        for event in std::mem::take(&mut self.0) {
+            crate::kernel32::signal_event(event);
+        }
+        super::thread::rewatch();
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.owed.0 = std::mem::take(&mut self.state.owed);
+    }
 }
 
 impl Deref for Locked<'_> {
@@ -135,6 +183,7 @@ impl Socket {
         Locked {
             state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
             _audit: audit,
+            owed: Owed(Vec::new()),
         }
     }
 
@@ -260,7 +309,7 @@ pub fn teardown(sock: &Arc<Socket>) {
     let (wake, host) = {
         let mut s = sock.lock();
         s.closing = true;
-        s.deferred = None;
+        s.deferred.clear();
         s.orphan = None;
         let wake: Vec<HANDLE> = s
             .waiters
@@ -280,6 +329,20 @@ pub fn teardown(sock: &Arc<Socket>) {
         // the network thread must never wait for that lock while a closer holds it.
         super::thread::forget(sock);
         release(sock, host);
+    }
+}
+
+/// SO_LINGER with a time of 0: closing the descriptor resets the connection.
+pub fn reset_if_asked(sock: &Socket, host: &HostSocket) {
+    let asked = {
+        let s = sock.lock();
+        s.linger_on != 0 && s.linger_secs == 0
+    };
+    if sock.stream
+        && asked
+        && let Err(e) = host.set_linger(true, 0)
+    {
+        log::warn!("closesocket: SO_LINGER not set: {}", from_errno(e));
     }
 }
 

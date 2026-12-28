@@ -2,8 +2,10 @@
 //! address of the program's may lead (`route`; deusex-web plans/NETWORK.md 3).
 
 use super::errors::*;
+use super::sys::HostInterface;
 use runtime::Context;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::Once;
 
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_INET: u16 = 2;
@@ -49,6 +51,9 @@ pub enum Use {
 /// 127.0.0.1, and everything else is refused. `broadcast` is the socket's SO_BROADCAST.
 pub fn route(reach: Reach, what: Use, to: SocketAddr, broadcast: bool) -> Result<SocketAddr, u32> {
     if reach == Reach::Host {
+        if what != Use::Bind {
+            note_beyond_lan(to.ip());
+        }
         return Ok(to);
     }
     let port = to.port();
@@ -67,6 +72,50 @@ pub fn route(reach: Reach, what: Use, to: SocketAddr, broadcast: bool) -> Result
             Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
         }
     }
+}
+
+/// One log line the first time the program sends or connects to a machine that is not on the
+/// LAN.
+fn note_beyond_lan(ip: IpAddr) {
+    static REACHED: Once = Once::new();
+    if !REACHED.is_completed() && beyond_lan(ip, super::sys::interfaces) {
+        REACHED.call_once(|| {
+            log::info!("ws2_32: the program reaches beyond the LAN, to {ip}");
+        });
+    }
+}
+
+/// Whether `ip` is another machine that is not on the LAN: not this one, not a private,
+/// link-local, multicast or broadcast address, and in no interface's subnet.
+/// The interfaces are asked for only where the address alone doesn't tell: this runs for each
+/// datagram a LAN game sends.
+fn beyond_lan(ip: IpAddr, interfaces: impl FnOnce() -> Vec<HostInterface>) -> bool {
+    match ip {
+        IpAddr::V4(ip) => beyond_lan_v4(ip, interfaces),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => beyond_lan_v4(v4, interfaces),
+            None => {
+                !(ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unique_local())
+            }
+        },
+    }
+}
+
+fn beyond_lan_v4(ip: Ipv4Addr, interfaces: impl FnOnce() -> Vec<HostInterface>) -> bool {
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || interfaces().iter().any(|i| {
+            let mask = u32::from(i.mask);
+            mask != 0 && u32::from(ip) & mask == u32::from(i.addr) & mask
+        }))
 }
 
 fn route_v4(what: Use, ip: Ipv4Addr, broadcast: bool) -> Result<Ipv4Addr, u32> {

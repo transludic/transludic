@@ -11,11 +11,13 @@ use super::errors::*;
 use super::sock;
 use super::sys;
 use runtime::Context;
-use std::cell::Cell;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::ffi::CString;
+use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const LOOPBACK_NAME: &[u8] = b"localhost";
 const WSAHOST_NOT_FOUND: u32 = 11001;
+const WSATRY_AGAIN: u32 = 11002;
 const WSANO_DATA: u32 = 11004;
 
 pub const IFF_UP: u32 = 1;
@@ -99,13 +101,18 @@ fn lookup(reach: Reach, name: &str) -> Result<(Vec<u8>, Vec<Ipv4Addr>), u32> {
     if reach == Reach::Loopback {
         return Err(WSAHOST_NOT_FOUND);
     }
-    let found = crate::gil::blocking(|| (name, 0u16).to_socket_addrs().map(Vec::from_iter))
-        .map_err(|_| WSAHOST_NOT_FOUND)?;
+    let text = CString::new(name).map_err(|_| WSAHOST_NOT_FOUND)?;
+    // Microsoft: a resolver that can't answer for now is WSATRY_AGAIN.
+    let found = crate::gil::blocking(|| sys::resolve_v4(&text)).map_err(|code| {
+        if code == libc::EAI_AGAIN {
+            WSATRY_AGAIN
+        } else {
+            WSAHOST_NOT_FOUND
+        }
+    })?;
     let mut list: Vec<Ipv4Addr> = Vec::new();
-    for at in found {
-        if let IpAddr::V4(ip) = at.ip()
-            && !list.contains(&ip)
-        {
+    for ip in found {
+        if !list.contains(&ip) {
             list.push(ip);
         }
     }
@@ -116,9 +123,10 @@ fn lookup(reach: Reach, name: &str) -> Result<(Vec<u8>, Vec<Ipv4Addr>), u32> {
 }
 
 /// A hostent and all it points at, for the guest address `base`: h_name, h_aliases (none),
-/// h_addrtype, h_length, h_addr_list, the pointers 4 or 8 bytes by the caller's width.
-fn hostent(base: u32, long: bool, name: &[u8], addresses: &[Ipv4Addr]) -> Vec<u8> {
-    let (head, pointer): (usize, usize) = if long { (32, 8) } else { (16, 4) };
+/// h_addrtype, h_length, h_addr_list, the pointers of the caller's size.
+fn hostent(base: u32, pointer: usize, name: &[u8], addresses: &[Ipv4Addr]) -> Vec<u8> {
+    // Each member (h_addrtype and h_length together) starts a pointer's size after the last.
+    let head = pointer.saturating_mul(4);
     let addresses = addresses.get(..ADDRESSES).unwrap_or(addresses);
     let count = addresses.len();
     let aliases_at = head;
@@ -134,8 +142,7 @@ fn hostent(base: u32, long: bool, name: &[u8], addresses: &[Ipv4Addr]) -> Vec<u8
     let kind = pointer.saturating_mul(2);
     put(kind, &AF_INET.to_le_bytes());
     put(kind.saturating_add(2), &4u16.to_le_bytes());
-    // h_addr_list is aligned to its size.
-    put(if long { 24 } else { 12 }, &address(list_at));
+    put(pointer.saturating_mul(3), &address(list_at));
     for (i, ip) in addresses.iter().enumerate() {
         let data = data_at.saturating_add(i.saturating_mul(4));
         put(
@@ -148,11 +155,56 @@ fn hostent(base: u32, long: bool, name: &[u8], addresses: &[Ipv4Addr]) -> Vec<u8
     b
 }
 
+/// The hostents in the program's heap: each live thread's by its id, and those of ended
+/// threads, which later threads take over. So there are never more of them than threads have
+/// had one at once.
+struct Hostents {
+    held: Vec<(u32, u32)>,
+    spare: Vec<u32>,
+}
+
+static HOSTENTS: Mutex<Hostents> = Mutex::new(Hostents {
+    held: Vec::new(),
+    spare: Vec::new(),
+});
+
+fn hostents() -> MutexGuard<'static, Hostents> {
+    HOSTENTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The calling thread's hostent, made on its first call.
+fn own_hostent(ctx: &mut Context) -> u32 {
+    let tid = ctx.thread_id;
+    let spare = {
+        let mut all = hostents();
+        if let Some(&(_, at)) = all.held.iter().find(|h| h.0 == tid) {
+            return at;
+        }
+        all.spare.pop()
+    };
+    let at = spare.unwrap_or_else(|| {
+        crate::kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, HOSTENT_SIZE)
+    });
+    hostents().held.push((tid, at));
+    at
+}
+
+/// Thread `tid` has ended: its hostent is the next new thread's.
+pub fn thread_ended(tid: u32) {
+    let mut all = hostents();
+    let Hostents { held, spare } = &mut *all;
+    held.retain(|&(owner, at)| {
+        if owner == tid {
+            spare.push(at);
+        }
+        owner != tid
+    });
+}
+
 /// gethostbyname: the thread's own hostent, or NULL with the error.
 pub fn gethostbyname(ctx: &mut Context, name: u32) -> u32 {
-    thread_local! {
-        static HOSTENT: Cell<u32> = const { Cell::new(0) };
-    }
     let text = if name == 0 {
         String::new()
     } else {
@@ -165,14 +217,9 @@ pub fn gethostbyname(ctx: &mut Context, name: u32) -> u32 {
             return 0;
         }
     };
-    let mut at = HOSTENT.get();
-    if at == 0 {
-        at = crate::kernel32::lock()
-            .process_heap
-            .alloc(&mut ctx.memory, HOSTENT_SIZE);
-        HOSTENT.set(at);
-    }
-    let bytes = hostent(at, ctx.cpu.long_mode(), &canonical, &addresses);
+    let at = own_hostent(ctx);
+    let pointer = crate::guest::ptr_size(ctx) as usize;
+    let bytes = hostent(at, pointer, &canonical, &addresses);
     if !crate::guest::write_user(&mut ctx.memory, at, &bytes) {
         crate::kernel32::set_last_error(WSAEFAULT);
         return 0;

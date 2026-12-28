@@ -38,6 +38,7 @@ const READ: Want = Want {
     read: true,
     write: false,
     except: false,
+    closed: false,
 };
 
 #[test]

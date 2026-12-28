@@ -59,6 +59,17 @@ pub struct Opts {
     pktinfo: bool,
 }
 
+impl Opts {
+    /// What SIO_KEEPALIVE_VALS set (times in seconds), for getsockopt and an accepted socket.
+    pub fn keep_alive(&mut self, on: bool, idle: u32, interval: u32) {
+        self.keepalive = on;
+        if on {
+            self.keepidle = Some(idle);
+            self.keepintvl = Some(interval);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opt {
     Debug,
@@ -298,7 +309,10 @@ fn set(
             if on && s.opts.exclusive {
                 return Err(WSAEINVAL);
             }
-            host.set_reuse(on).map_err(from_errno)?;
+            // A stream socket's host flag is always on, and `port_taken` decides (calls.rs).
+            if !sock.stream {
+                host.set_reuse(on).map_err(from_errno)?;
+            }
             s.opts.reuseaddr = on;
         }
         Opt::Exclusive => {
@@ -327,7 +341,15 @@ fn set(
         }
         Opt::DontLinger => s.linger_on = u16::from(!on),
         Opt::SndBuf => {
-            host.set_send_buffer(v).map_err(from_errno)?;
+            // The host's smallest buffer refuses a large datagram, and Microsoft documents no
+            // such limit: a datagram socket's host buffer doesn't go below the default, nor
+            // does anyone's for 0. getsockopt gives the program's number back.
+            let room = if sock.stream && v != 0 {
+                v
+            } else {
+                v.max(DEFAULT_BUFFER)
+            };
+            host.set_send_buffer(room).map_err(from_errno)?;
             s.opts.sndbuf = Some(v);
         }
         Opt::RcvBuf => {
@@ -468,7 +490,7 @@ fn set_membership(
 fn current(sock: &Socket, s: &mut State, opt: Opt) -> Result<u32, u32> {
     Ok(match opt {
         Opt::Debug => 0,
-        Opt::AcceptConn => u32::from(s.tcp == sock::Tcp::Listening),
+        Opt::AcceptConn => u32::from(s.tcp() == sock::Tcp::Listening),
         Opt::ReuseAddr => u32::from(s.opts.reuseaddr),
         Opt::Exclusive => u32::from(s.opts.exclusive),
         Opt::KeepAlive => u32::from(s.opts.keepalive),

@@ -12,6 +12,7 @@ use super::wait::{Waiting, Woke};
 use super::wsa::Bufs;
 use super::{tcp, udp, wait};
 use runtime::Context;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 const FIONBIO: u32 = 0x8004_667e;
@@ -101,10 +102,12 @@ pub fn block<T>(
                 waiting = Some(wait::Waiting::new(ctx, ms));
             }
             None => {
-                if let Some(w) = &waiting
-                    && w.sleep(ctx) == Woke::TimedOut
-                {
-                    return Err(WSAETIMEDOUT);
+                if let Some(w) = &waiting {
+                    match w.sleep(ctx) {
+                        Woke::Again => {}
+                        Woke::TimedOut => return Err(WSAETIMEDOUT),
+                        Woke::NoThread => return Err(WSAENOBUFS),
+                    }
                 }
             }
         }
@@ -133,19 +136,46 @@ fn in_use(s: &State) -> u32 {
     }
 }
 
-/// Another of the program's stream sockets holds `port`.
-fn port_taken(mine: &Arc<Socket>, port: u16) -> bool {
-    crate::kernel32::socket_handles()
+/// The program's stream socket `mine` may not bind `port` at `ip` (None: any address) because
+/// another of them holds it. The host doesn't decide this: every stream socket there has
+/// SO_REUSEADDR (sys.rs), so Linux refuses only a second listener.
+///
+/// A socket holds its port while it listens, or once it is bound otherwise than by accept
+/// (Microsoft, "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE": an accepted connection keeps only
+/// an SO_EXCLUSIVEADDRUSE socket from binding again). Two share it only if both asked to and
+/// neither listens (sock_opt).
+///
+/// The wildcard address and a specific one on the same port are refused, as sock_opt records
+/// and Windows XP does. Microsoft's page has a table for Windows Server 2003 and later in which
+/// some such binds succeed.
+fn port_taken(mine: &Arc<Socket>, reuse: bool, ip: Option<IpAddr>, port: u16) -> bool {
+    for other in crate::kernel32::socket_handles()
         .into_iter()
         .filter_map(crate::kernel32::socket_of)
-        .filter(|other| other.stream && !Arc::ptr_eq(other, mine))
-        .any(|other| {
-            let s = other.lock();
-            s.host
-                .as_ref()
-                .and_then(|h| h.local_addr().ok())
-                .is_some_and(|at| at.port() == port)
-        })
+        .filter(|other| other.stream && other.v6 == mine.v6 && !Arc::ptr_eq(other, mine))
+    {
+        let s = other.lock();
+        let listens = s.tcp() == Tcp::Listening;
+        if !listens && (!s.bound || s.accepted) {
+            continue;
+        }
+        let Some(at) = s.host.as_ref().and_then(|h| h.local_addr().ok()) else {
+            continue;
+        };
+        let held = (!s.any && !at.ip().is_unspecified()).then(|| at.ip());
+        let apart = matches!((ip, held), (Some(a), Some(b)) if a != b);
+        if at.port() != port || apart || (reuse && s.opts.reuseaddr && !listens) {
+            continue;
+        }
+        if ip.is_some() != held.is_some() {
+            crate::faked::faked!(
+                "ws2_32",
+                "bind: the wildcard and a specific address on one port: refused, as Windows XP does"
+            );
+        }
+        return true;
+    }
+    false
 }
 
 pub fn bind(ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
@@ -161,39 +191,43 @@ pub fn bind(ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
 fn do_bind(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Result<i32, u32> {
     let to = addr::read(ctx, name, len, sock.v6, WSAEAFNOSUPPORT)?;
     let at = addr::route(reach(), Use::Bind, to, false)?;
-    let mut reused = false;
-    loop {
-        let mut s = sock.lock();
-        if s.bound {
-            return Err(WSAEINVAL);
+    // Before this socket is locked: the check locks the others, one at a time.
+    if sock.stream && at.port() != 0 {
+        let (bound, reuse, refused) = {
+            let s = sock.lock();
+            (s.bound, s.opts.reuseaddr, in_use(&s))
+        };
+        let ip = (!to.ip().is_unspecified()).then(|| at.ip());
+        if !bound && port_taken(sock, reuse, ip, at.port()) {
+            return Err(refused);
         }
-        let host = s.host.clone().ok_or(WSAENOTSOCK)?;
-        match host.bind(&at) {
-            Ok(()) => {
-                s.bound = true;
-                s.any = to.ip().is_unspecified();
-                if !sock.stream
-                    && reach() == Reach::Host
-                    && let Ok(bound) = host.local_addr()
-                {
-                    bcast::setup(&host, bound);
-                }
-                return Ok(done(0));
+    }
+    let mut s = sock.lock();
+    if s.bound {
+        return Err(WSAEINVAL);
+    }
+    let host = s.host.clone().ok_or(WSAENOTSOCK)?;
+    let result = host.bind(&at);
+    // Elsewhere than on Linux, a port whose old connections linger needs SO_REUSEADDR now.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let result = match result {
+        Err(libc::EADDRINUSE) if sock.stream => host.reuse_address().and_then(|()| host.bind(&at)),
+        other => other,
+    };
+    match result {
+        Ok(()) => {
+            s.bound = true;
+            s.any = to.ip().is_unspecified();
+            if !sock.stream
+                && reach() == Reach::Host
+                && let Ok(bound) = host.local_addr()
+            {
+                bcast::setup(&host, bound);
             }
-            // Windows lets a port be bound again while connections of a closed listener
-            // linger on it; the host only with SO_REUSEADDR, set where none of ours holds it.
-            Err(e) if from_errno(e) == WSAEADDRINUSE && sock.stream && !reused => {
-                let refused = in_use(&s);
-                drop(s);
-                if at.port() == 0 || port_taken(sock, at.port()) {
-                    return Err(refused);
-                }
-                host.reuse_address().map_err(from_errno)?;
-                reused = true;
-            }
-            Err(e) if from_errno(e) == WSAEADDRINUSE => return Err(in_use(&s)),
-            Err(e) => return Err(from_errno(e)),
+            Ok(done(0))
         }
+        Err(e) if from_errno(e) == WSAEADDRINUSE => Err(in_use(&s)),
+        Err(e) => Err(from_errno(e)),
     }
 }
 
@@ -207,7 +241,11 @@ pub fn getsockname(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
             return fail(WSAEINVAL);
         }
         // A refused connect gives the host's port back; Windows keeps the name.
-        let kept = if s.tcp == Tcp::Failed { s.local } else { None };
+        let kept = if s.tcp() == Tcp::Failed {
+            s.local
+        } else {
+            None
+        };
         let at = match (kept, &s.host) {
             (Some(at), _) => at,
             (None, Some(host)) => match host.local_addr() {
@@ -228,7 +266,7 @@ pub fn getpeername(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     let peer = {
         let mut s = sock.lock();
         tcp::settle(&sock, &mut s);
-        let connected = !sock.stream || matches!(s.tcp, Tcp::Connected | Tcp::Connecting);
+        let connected = !sock.stream || matches!(s.tcp(), Tcp::Connected | Tcp::Connecting);
         s.peer.filter(|_| connected)
     };
     match peer {
@@ -249,7 +287,7 @@ pub fn shutdown(_ctx: &mut Context, s: u32, how: i32) -> i32 {
     }
     let mut s = sock.lock();
     tcp::settle(&sock, &mut s);
-    if sock.stream && !matches!(s.tcp, Tcp::Connected | Tcp::Connecting) {
+    if sock.stream && !matches!(s.tcp(), Tcp::Connected | Tcp::Connecting) {
         return fail(WSAENOTCONN);
     }
     // Receiving is only refused from here on: the host keeps receiving, and a receive already
@@ -438,6 +476,7 @@ pub fn recvfrom(
 
 const SIO_GET_INTERFACE_LIST: u32 = 0x4004_747f;
 const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xc800_0006;
 
 /// WSAIoctl's arguments after the socket.
 pub struct Ioctl {
@@ -504,6 +543,15 @@ fn do_wsa_ioctl(ctx: &mut Context, sock: &Arc<Socket>, args: &Ioctl) -> Result<(
             put_u32(ctx, args.returned, 0)?;
             keepalive_vals(ctx, sock, args.input, args.input_len)
         }
+        SIO_GET_EXTENSION_FUNCTION_POINTER => {
+            put_u32(ctx, args.returned, 0)?;
+            crate::faked::faked!(
+                "ws2_32",
+                "no AcceptEx, ConnectEx or other extension function on a host socket: \
+                 WSAEOPNOTSUPP"
+            );
+            Err(WSAEOPNOTSUPP)
+        }
         _ => {
             put_u32(ctx, args.returned, 0)?;
             crate::faked::faked!("ws2_32", "WSAIoctl {code:#x}: WSAEOPNOTSUPP");
@@ -523,14 +571,14 @@ fn keepalive_vals(ctx: &Context, sock: &Arc<Socket>, at: u32, len: u32) -> Resul
     let b = crate::guest::user_bytes(&ctx.memory, at, 12).ok_or(WSAEFAULT)?;
     let word = |i| u32::from_le_bytes(addr::bytes_at(b, i));
     let (on, idle, interval) = (word(0) != 0, word(4), word(8));
-    let s = sock.lock();
-    let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
+    let (idle, interval) = (idle.div_ceil(1000), interval.div_ceil(1000));
+    let mut s = sock.lock();
+    let host = s.host.clone().ok_or(WSAENOTSOCK)?;
     host.set_keepalive(on).map_err(from_errno)?;
     if on {
-        host.set_keep_idle(idle.div_ceil(1000))
-            .map_err(from_errno)?;
-        host.set_keep_interval(interval.div_ceil(1000))
-            .map_err(from_errno)?;
+        host.set_keep_idle(idle).map_err(from_errno)?;
+        host.set_keep_interval(interval).map_err(from_errno)?;
     }
+    s.opts.keep_alive(on, idle, interval);
     Ok(())
 }

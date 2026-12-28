@@ -1370,7 +1370,6 @@ fn main() {
         eprintln!("usage: pe-interp <exe>  (the guest's command line: THESEUS_CMDLINE)");
         std::process::exit(2);
     };
-    winapi::launcher_asks_for_network();
     let _ = ALIASES.set(read_aliases());
     #[cfg(feature = "jit")]
     {

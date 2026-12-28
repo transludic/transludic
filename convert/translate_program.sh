@@ -186,6 +186,6 @@ pub fn main() {
 $lift_call    winapi::program::run(&${P}_$exe::MODULE, &[$dlls], builtins::BUILTINS, builtins::register);
 }
 EOT
-printf 'fn main() {\n    winapi::launcher_asks_for_network();\n    %s_prog::main();\n}\n' "$P" > "$O/src/main.rs"
+printf 'fn main() {\n    %s_prog::main();\n}\n' "$P" > "$O/src/main.rs"
 add_member "out/$D/prog"
 echo "program crate: out/$D/prog (${P}_prog)"

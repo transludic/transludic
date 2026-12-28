@@ -33,19 +33,23 @@ impl Bufs {
                     return Ok(None);
                 }
                 // {u_long len; char *buf}: the pointer is aligned to its own size.
-                let (stride, second): (u32, u32) =
-                    if ctx.cpu.long_mode() { (16, 8) } else { (8, 4) };
+                let second = crate::guest::ptr_size(ctx);
                 let entry = i
-                    .checked_mul(stride)
+                    .checked_mul(second.saturating_mul(2))
                     .and_then(|o| at.checked_add(o))
                     .ok_or(WSAEFAULT)?;
-                let word = |at: u32| {
-                    crate::guest::user_bytes(&ctx.memory, at, 4)
-                        .map(|b| u32::from_le_bytes(addr::bytes_at(b, 0)))
-                        .ok_or(WSAEFAULT)
+                let len = crate::guest::user_bytes(&ctx.memory, entry, 4)
+                    .map(|b| u32::from_le_bytes(addr::bytes_at(b, 0)))
+                    .ok_or(WSAEFAULT)?;
+                let at = entry.checked_add(second).ok_or(WSAEFAULT)?;
+                let buf = crate::guest::read_ptr(ctx, at).ok_or(WSAEFAULT)?;
+                // The program has no memory above 4 GB; a pointer that points nowhere is
+                // nothing only in an empty buffer.
+                let buf = match u32::try_from(buf) {
+                    Ok(buf) => buf,
+                    Err(_) if len == 0 => 0,
+                    Err(_) => return Err(WSAEFAULT),
                 };
-                let len = word(entry)?;
-                let buf = word(entry.checked_add(second).ok_or(WSAEFAULT)?)?;
                 Ok(Some((buf, len)))
             }
         }
@@ -287,7 +291,7 @@ fn do_accept(
         }
     };
     let at = top.wrapping_sub(0x200) & !15;
-    let buf_at = if ctx.cpu.long_mode() { 8 } else { 4 };
+    let buf_at = crate::guest::ptr_size(ctx) as usize;
     let mut block = [0u8; SIZE];
     let mut put = |offset: usize, bytes: &[u8]| addr::put_at(&mut block, offset, bytes);
     let address = |offset: usize| at.wrapping_add(offset as u32);

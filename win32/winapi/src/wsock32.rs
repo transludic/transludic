@@ -7,8 +7,9 @@
 //! quiet real network (ws2_32/null_net.rs: blocking receives and select wait, stream connects are
 //! refused, overlapped receives stay pending until closesocket). The host is "localhost" at 127.0.0.1. Nothing touches the host's network.
 //! It does less than Wine (no traffic at all) and is registered as faked when it starts.
-//! `THESEUS_NET` picks how it starts (a person's launcher asks for `host` when it is unset and
-//! somebody is at the run: ws2_32/choice.rs):
+//! `THESEUS_NET` picks how it starts (`loopback` and `host` use the host's sockets, ws2_32/net;
+//! from step 4 on a person's launcher asks for `host` when it is unset and somebody is at the
+//! run, ws2_32/choice.rs; no launcher does yet):
 //! - unset (the default, issue 2116: Crysis's CryNetwork exits when WSAStartup is refused, and an
 //!   offline game must start without a hidden variable): the null network runs from a successful
 //!   WSAStartup to the WSACleanup that matches the last one (Wine's num_startup count). Outside

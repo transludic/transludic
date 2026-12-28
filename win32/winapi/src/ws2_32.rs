@@ -508,7 +508,8 @@ fn next_async_handle() -> u32 {
 
 /// WSAAsyncGetHostByName: a request handle, then the reply (wParam the handle, lParam
 /// WSAMAKEASYNCREPLY(0, WSANOTINITIALISED): gethostbyname before WSAStartup); the buffer is
-/// untouched.
+/// untouched. On a host network the reply's error is WSANO_RECOVERY, a failure that asking
+/// again doesn't mend (faked).
 // provenance: wine-informed dlls/ws2_32/async.c WSAAsyncGetHostByName async_gethostbyname copy_he
 // Wine: dlls/ws2_32/async.c WSAAsyncGetHostByName
 #[win32_derive::dllexport]
@@ -520,6 +521,15 @@ pub fn WSAAsyncGetHostByName(
     buf: u32,
     buflen: i32,
 ) -> u32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        const WSANO_RECOVERY: u32 = 11003;
+        crate::faked::faked!(
+            "ws2_32",
+            "WSAAsyncGetHostByName on a host network: the reply is WSANO_RECOVERY"
+        );
+        return post_async_reply(hWnd, wMsg, WSANO_RECOVERY << 16);
+    }
     post_async_reply(hWnd, wMsg, WSANOTINITIALISED << 16) // MAKELPARAM(0, error)
 }
 
@@ -540,11 +550,19 @@ pub fn WSACancelAsyncRequest(_ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
     0
 }
 
-/// WSAAsyncSelect: the socket isn't one, WSAENOTSOCK.
+/// WSAAsyncSelect: the socket isn't one, WSAENOTSOCK. A host socket: WSAEOPNOTSUPP (faked).
 // provenance: wine-informed dlls/ws2_32/socket.c WSAAsyncSelect
 // Wine: dlls/ws2_32/socket.c WSAAsyncSelect
 #[win32_derive::dllexport]
 pub fn WSAAsyncSelect(_ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if net::sock::get(s).is_none() {
+            return FAIL;
+        }
+        crate::faked::faked!("ws2_32", "WSAAsyncSelect on a host socket: WSAEOPNOTSUPP");
+        return fail_with(net::errors::WSAEOPNOTSUPP);
+    }
     not_a_socket()
 }
 
@@ -852,6 +870,18 @@ pub fn WSAGetOverlappedResult(
     }
     if crate::wsock32::null() {
         return null_net::overlapped_result(_ctx, s, lpOverlapped, lpcbTransfer, fWait, lpdwFlags);
+    }
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if net::sock::get(s).is_some() {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSAGetOverlappedResult on a host socket: WSAEOPNOTSUPP (overlapped I/O isn't \
+                 done yet)"
+            );
+            fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        return false;
     }
     not_a_socket();
     false
@@ -1228,7 +1258,10 @@ mod tests_net_util;
 /// Thread `tid` has ended: whatever it was blocked in here is over.
 pub(crate) fn thread_ended(tid: u32) {
     #[cfg(all(unix, not(target_family = "wasm")))]
-    net::wait::thread_ended(tid);
+    {
+        net::wait::thread_ended(tid);
+        net::names::thread_ended(tid);
+    }
     #[cfg(not(all(unix, not(target_family = "wasm"))))]
     let _ = tid;
 }

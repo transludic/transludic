@@ -25,6 +25,8 @@ pub enum Woke {
     /// Something happened, an APC ran, or one piece of a long wait is over: look again.
     Again,
     TimedOut,
+    /// There is no network thread to end the wait.
+    NoThread,
 }
 
 /// What one blocked call holds.
@@ -122,7 +124,9 @@ impl Waiting {
             .map(|b| b.socks.clone())
             .unwrap_or_default();
         for sock in &socks {
-            super::thread::watch(sock);
+            if !super::thread::watch(sock) {
+                return Woke::NoThread;
+            }
         }
         drop(socks);
         let ms = match self.until {
@@ -167,7 +171,9 @@ fn leave(b: Blocked) {
         };
         if let Some(host) = host {
             super::thread::forget(sock);
-            // No lingering: the call may be a terminated thread's.
+            // No lingering wait: the call may be a terminated thread's. A reset on close
+            // waits for nothing.
+            super::sock::reset_if_asked(sock, &host);
             drop(host);
         }
     }

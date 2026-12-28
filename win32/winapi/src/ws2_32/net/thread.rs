@@ -26,30 +26,45 @@ fn list() -> MutexGuard<'static, List> {
     LIST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Poll `sock` for its waiters from now on. Starts the thread the first time.
-pub fn watch(sock: &Arc<Socket>) {
+/// The thread's wake pipe and the thread.
+fn start() -> Result<Arc<Wake>, String> {
+    let wake = Arc::new(Wake::new().map_err(|e| format!("no wake pipe (errno {e})"))?);
+    let theirs = wake.clone();
+    std::thread::Builder::new()
+        .name("sockets".into())
+        .spawn(move || run(&theirs))
+        .map_err(|e| format!("no network thread: {e}"))?;
+    Ok(wake)
+}
+
+/// Poll `sock` for its waiters from now on. Starts the thread the first time; false if that
+/// fails, and then the socket is on no list (nobody would ever let go of it for `forget`).
+#[must_use]
+pub fn watch(sock: &Arc<Socket>) -> bool {
     let mut l = list();
+    let wake = match &l.wake {
+        Some(wake) => wake.clone(),
+        None => match start() {
+            Ok(wake) => {
+                l.wake = Some(wake.clone());
+                wake
+            }
+            Err(e) => {
+                log::error!("sockets: {e}: a blocking call fails");
+                return false;
+            }
+        },
+    };
     if !l.sockets.iter().any(|s| Arc::ptr_eq(s, sock)) {
         l.sockets.push(sock.clone());
     }
-    if l.wake.is_none() {
-        let wake = match Wake::new() {
-            Ok(wake) => Arc::new(wake),
-            Err(e) => {
-                log::error!("sockets: no wake pipe (errno {e}): blocking calls won't wake");
-                return;
-            }
-        };
-        let theirs = wake.clone();
-        match std::thread::Builder::new()
-            .name("sockets".into())
-            .spawn(move || run(&theirs))
-        {
-            Ok(_) => l.wake = Some(wake),
-            Err(e) => log::error!("sockets: no network thread: {e}"),
-        }
-    }
-    if let Some(wake) = &l.wake {
+    wake.wake();
+    true
+}
+
+/// Have the thread look at its sockets again: what one of them waits for may have changed.
+pub fn rewatch() {
+    if let Some(wake) = &list().wake {
         wake.wake();
     }
 }
@@ -77,7 +92,7 @@ fn wanted(sock: &Socket) -> Option<(Arc<HostSocket>, Want)> {
     let s = sock.lock();
     // A stream that was never connected reports a hang-up at once, and one that is over has no
     // more to report.
-    if sock.stream && (s.hung_up || matches!(s.tcp, Tcp::Idle | Tcp::Failed)) {
+    if sock.stream && (s.hung_up || matches!(s.tcp(), Tcp::Idle | Tcp::Failed)) {
         return None;
     }
     let mut want = Want::default();
@@ -87,6 +102,9 @@ fn wanted(sock: &Socket) -> Option<(Arc<HostSocket>, Want)> {
         // A datagram socket has no out-of-band data, and would report its errors for ever.
         want.except |= w.want.except && sock.stream;
     }
+    // The end of the other side's sending ends a wait for out-of-band data. It stays true, so
+    // it is asked for until it has been seen.
+    want.closed = want.except && !s.peer_closed;
     if want == Want::default() {
         return None;
     }
@@ -96,8 +114,11 @@ fn wanted(sock: &Socket) -> Option<(Arc<HostSocket>, Want)> {
 /// Take the waiters of `sock` that `r` answers.
 fn answered(sock: &Socket, r: Ready) -> Vec<HANDLE> {
     let mut s = sock.lock();
-    if r.hup && sock.stream && s.tcp == Tcp::Connected {
+    if r.hup && sock.stream && s.tcp() == Tcp::Connected {
         s.hung_up = true;
+    }
+    if r.closed {
+        s.peer_closed = true;
     }
     let mut events = Vec::new();
     s.waiters.retain(|w| {
@@ -105,7 +126,7 @@ fn answered(sock: &Socket, r: Ready) -> Vec<HANDLE> {
             || r.hup
             || (w.want.read && r.read)
             || (w.want.write && r.write)
-            || (w.want.except && r.except);
+            || (w.want.except && (r.except || r.closed));
         if hit {
             events.push(w.event);
         }

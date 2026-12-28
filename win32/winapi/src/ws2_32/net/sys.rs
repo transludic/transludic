@@ -3,6 +3,7 @@
 //! blocks except `poll` with a timeout and `close` of a socket made to linger.
 
 use libc::{c_int, c_void, socklen_t};
+use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::OnceLock;
 
@@ -125,6 +126,8 @@ pub struct Want {
     pub write: bool,
     /// Out-of-band data.
     pub except: bool,
+    /// The other end's sending is over (Linux; never found elsewhere).
+    pub closed: bool,
 }
 
 /// What a poll found.
@@ -137,6 +140,8 @@ pub struct Ready {
     pub error: bool,
     /// Both directions are over.
     pub hup: bool,
+    /// The other end's sending is over, where `Want::closed` asked.
+    pub closed: bool,
 }
 
 /// One IPv4 address of an interface, `flags` in Windows' IFF_ bits.
@@ -202,6 +207,34 @@ pub fn interfaces() -> Vec<HostInterface> {
     // SAFETY: getifaddrs made this list, and no reference into it is left.
     unsafe { libc::freeifaddrs(head) };
     list
+}
+
+/// The IPv4 addresses the system's resolver has for `name`; Err: its EAI_ code.
+pub fn resolve_v4(name: &CStr) -> std::result::Result<Vec<Ipv4Addr>, c_int> {
+    // SAFETY: addrinfo is plain data; all zero is a valid value, and asks for any family.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut head: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: a C string, the hints, and room for the list's head, written on success.
+    let r =
+        unsafe { libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &raw const hints, &mut head) };
+    if r != 0 {
+        return Err(r);
+    }
+    let mut list = Vec::new();
+    let mut at = head;
+    // SAFETY: the list's entries live until freeaddrinfo.
+    while let Some(entry) = unsafe { at.as_ref() } {
+        if entry.ai_family == libc::AF_INET && !entry.ai_addr.is_null() {
+            // SAFETY: an AF_INET entry's address is a sockaddr_in.
+            let a = unsafe { entry.ai_addr.cast::<libc::sockaddr_in>().read_unaligned() };
+            list.push(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()));
+        }
+        at = entry.ai_next;
+    }
+    // SAFETY: getaddrinfo made this list, and no reference into it is left.
+    unsafe { libc::freeaddrinfo(head) };
+    Ok(list)
 }
 
 /// The system's host name.
@@ -325,6 +358,14 @@ impl HostSocket {
             socket.set_int(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
             socket
         };
+        // Windows lets a port be bound again while connections of a closed listener or an
+        // accepted one live on it; Linux only if each socket in the way has SO_REUSEADDR (an
+        // accepted socket has its listener's). `port_taken` (calls.rs) keeps the program's
+        // own sockets apart.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if stream {
+            socket.reuse_address()?;
+        }
         // Windows' IPv6 sockets take IPv6 only unless the program says otherwise.
         if v6 {
             socket.set_int(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
@@ -344,11 +385,23 @@ impl HostSocket {
         let (raw, len) = to_raw(addr);
         // SAFETY: as in bind.
         check(unsafe { libc::connect(self.fd, (&raw const raw).cast(), len) })?;
+        // A connected datagram socket takes only its peer's datagrams: the sockets that hear
+        // broadcasts for it are connected too.
+        for other in self.further() {
+            if let Err(e) = other.connect(addr) {
+                log::warn!("connect: others' broadcasts still come in (errno {e})");
+            }
+        }
         Ok(())
     }
 
     /// A connected datagram socket forgets its peer.
     pub fn disconnect(&self) -> Result<()> {
+        for other in self.further() {
+            if let Err(e) = other.disconnect() {
+                log::warn!("connect: broadcasts stay the old peer's (errno {e})");
+            }
+        }
         let mut raw = zeroed_storage();
         raw.ss_family = libc::AF_UNSPEC as libc::sa_family_t;
         // SAFETY: as in bind.
@@ -398,8 +451,13 @@ impl HostSocket {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             prepare(fd)?;
+            // macOS: not recorded. An accepted socket is taken to refuse the option when its
+            // peer is already gone, and has its listener's; the connection is still the
+            // program's.
             #[cfg(target_vendor = "apple")]
-            socket.set_int(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+            if let Err(e) = socket.set_int(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1) {
+                log::debug!("accept: SO_NOSIGPIPE (errno {e})");
+            }
         }
         let from = from_raw(&raw).ok_or(libc::EAFNOSUPPORT)?;
         Ok((socket, from))
@@ -703,6 +761,14 @@ impl HostSocket {
     /// Forget the queued error reports (Linux keeps poll's error flag set while any is left):
     /// the error that was still pending, 0 none.
     pub fn drain_port_errors(&self) -> i32 {
+        self.take_reports();
+        self.take_error()
+    }
+
+    /// Take the queued error reports off the socket; how many there were.
+    pub fn take_reports(&self) -> u32 {
+        #[allow(unused_mut)]
+        let mut taken = 0u32;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let mut byte = 0u8;
@@ -720,15 +786,27 @@ impl HostSocket {
                 if r < 0 {
                     break;
                 }
+                taken = taken.saturating_add(1);
             }
         }
-        self.take_error()
+        taken
     }
 
     /// The payload of every datagram queued, and whether a closed port's report was met (and
     /// taken off) on the way; None where the system can't say. Nothing is taken from the queue.
     /// The caller lets nobody else receive meanwhile.
     pub fn queued_bytes(&self) -> Option<(u32, bool)> {
+        let (mut total, mut report) = self.queued_own()?;
+        // What the further sockets hear is this one's too.
+        for other in self.further() {
+            let (n, met) = other.queued_own()?;
+            total = total.saturating_add(n);
+            report |= met;
+        }
+        Some((total, report))
+    }
+
+    fn queued_own(&self) -> Option<(u32, bool)> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             // (libc has no name for it on every Linux target.)
@@ -750,6 +828,9 @@ impl HostSocket {
                     Ok(n) => total = total.saturating_add(n),
                     Err(_) if errno() == libc::ECONNREFUSED => {
                         report = true;
+                        self.drain_port_errors();
+                    }
+                    Err(_) if matches!(errno(), libc::EHOSTUNREACH | libc::ENETUNREACH) => {
                         self.drain_port_errors();
                     }
                     Err(_) => break,
@@ -840,6 +921,10 @@ pub fn poll(set: &[(&HostSocket, Want)], wake: Option<&Wake>, ms: i32) -> Result
         if want.except {
             events |= libc::POLLPRI;
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if want.closed {
+            events |= libc::POLLRDHUP;
+        }
         fds.push(entry(socket.fd, events));
         owner.push(i);
         for other in socket.further() {
@@ -868,6 +953,10 @@ pub fn poll(set: &[(&HostSocket, Want)], wake: Option<&Wake>, ms: i32) -> Result
             r.except |= p.revents & libc::POLLPRI != 0;
             r.error |= p.revents & libc::POLLERR != 0;
             r.hup |= p.revents & libc::POLLHUP != 0;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                r.closed |= p.revents & libc::POLLRDHUP != 0;
+            }
         }
     }
     Ok(ready)

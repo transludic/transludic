@@ -19,11 +19,13 @@ const READ: Want = Want {
     read: true,
     write: false,
     except: false,
+    closed: false,
 };
 const WRITE: Want = Want {
     read: false,
     write: true,
     except: false,
+    closed: false,
 };
 
 /// How often one call takes a closed port's report off the socket and tries again.
@@ -133,9 +135,14 @@ pub fn send_to(
             return Ok(Step::Done(len as usize));
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
+        // macOS: not recorded. A BSD datagram socket that is connected is taken to refuse
+        // sendto, even to its peer.
+        let to_peer = cfg!(target_vendor = "apple") && host.peer_addr() == Ok(at);
         for _ in 0..REPORTS {
             // On the loopback network a broadcast is by now one datagram to 127.0.0.1.
-            let sent = if is_broadcast(at) {
+            let sent = if to_peer {
+                host.send(&bytes, false)
+            } else if is_broadcast(at) {
                 bcast::send(&host, &bytes, &at)
             } else {
                 host.send_to(&bytes, &at)
@@ -147,6 +154,13 @@ pub fn send_to(
                 Err(libc::ECONNREFUSED) => {
                     host.drain_port_errors();
                     s.port_reset |= s.connreset;
+                }
+                // The same for the other ICMP reports, which have these errors; a send with
+                // no route fails with them itself and leaves no report.
+                Err(e @ (libc::EHOSTUNREACH | libc::ENETUNREACH)) => {
+                    if host.take_reports() == 0 {
+                        return Err(from_errno(e));
+                    }
                 }
                 Err(e) => return Err(from_errno(e)),
             }
@@ -234,6 +248,10 @@ pub fn recv_from(
                     if s.connreset {
                         return Err(WSAECONNRESET);
                     }
+                }
+                // An ICMP report of an earlier send: a receive has no route to miss.
+                Err(libc::EHOSTUNREACH | libc::ENETUNREACH) => {
+                    host.drain_port_errors();
                 }
                 Err(e) => return Err(from_errno(e)),
             }
