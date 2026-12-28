@@ -157,6 +157,7 @@ fn string_and_error_out_pointers_64() {
         concat!(module_path!(), "::string_and_error_out_pointers_64"),
         || {
             let mut ctx = setup();
+            super::tests_errorinfo::register_errorinfo();
             // *pbstr is NULL in its low half: SysReAllocStringLen writes all of it.
             ctx.memory.write::<u64>(OUT, POISON << 32);
             let args = [OUT.into(), 0, 3];
