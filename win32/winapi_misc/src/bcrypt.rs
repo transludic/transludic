@@ -34,6 +34,8 @@ const STATUS_INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
 const STATUS_NOT_FOUND: u32 = 0xc000_0225;
 const STATUS_AUTH_TAG_MISMATCH: u32 = 0xc000_a002;
 
+/// Accepted as a documented flag, though BCryptOpenAlgorithmProvider's page says it is "only
+/// supported in kernel mode".
 const BCRYPT_PROV_DISPATCH: u32 = 0x01;
 const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x08;
 const BCRYPT_HASH_REUSABLE_FLAG: u32 = 0x20;
@@ -491,7 +493,11 @@ fn create_hash(
         flags & !BCRYPT_HASH_REUSABLE_FLAG == 0,
         STATUS_INVALID_PARAMETER,
     )?;
-    require(hmac || secret_len == 0, STATUS_INVALID_PARAMETER)?;
+    // A plain hash takes no secret, not even one of no bytes.
+    require(
+        hmac || (secret == 0 && secret_len == 0),
+        STATUS_INVALID_PARAMETER,
+    )?;
     object_fits(object, object_len, HASH_OBJECT)?;
     let key = input(ctx, secret, secret_len)?;
     let hash = Hash {
