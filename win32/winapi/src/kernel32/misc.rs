@@ -313,10 +313,43 @@ pub fn VirtualAlloc(
     // reserve huge: 0, last error 87", "commit", "max").
     let size = crate::whole_size(ctx, 1, dwSize);
     if ctx.cpu.long_mode() && dwSize == u32::MAX {
-        kernel32::set_last_error(super::system::refused_size_error(size));
+        let error = refused_alloc_error(lpAddress.addr, _flAllocationType, flProtect, size);
+        kernel32::set_last_error(error);
         return 0;
     }
     virtual_alloc_ex(ctx, lpAddress, dwSize, _flAllocationType, flProtect, false)
+}
+
+/// A protection VirtualAlloc refuses at `addr`: one base protection, no write-copy
+/// (virtual.c test_VirtualAlloc_protection, 3773-3774); a commit inside a mapped view (not
+/// VirtualAlloc's memory) may ask for write-copy (virtual.c 4371-4378).
+// Wine: dlls/ntdll/unix/virtual.c allocate_virtual_memory (a new reservation refuses
+// VPROT_WRITECOPY) and set_protection (a commit refuses it only in a valloc view).
+fn alloc_protection(addr: u32, ty: u32, prot: u32) -> (bool, bool) {
+    let commit_in_view = addr != 0
+        && ty & super::vprot::MEM_RESERVE == 0
+        && super::vprot::query(addr).is_none()
+        && kernel32::mappings().find(addr).is_some();
+    let valid = if commit_in_view {
+        super::vprot::valid_mapped_protection(prot)
+    } else {
+        super::vprot::valid_protection(prot)
+    };
+    (valid, commit_in_view)
+}
+
+/// The error of an allocation of 4 GB or more: a bad protection and a taken address answer for
+/// themselves (testdata/sizes_order.w64.wine.txt "VirtualAlloc big, protection 0: 0, last error
+/// 87", "big, commit in a reservation: 0, last error 487"), else the size does.
+pub(super) fn refused_alloc_error(addr: u32, ty: u32, prot: u32, size: u64) -> u32 {
+    if !alloc_protection(addr, ty, prot).0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let taken = addr != 0 && kernel32::mappings().find(addr).is_some();
+    if taken {
+        return 487; // ERROR_INVALID_ADDRESS
+    }
+    super::system::refused_size_error(size)
 }
 
 /// VirtualAlloc; with `new_only`, an address inside a mapping is ERROR_INVALID_ADDRESS instead
@@ -344,22 +377,9 @@ pub(crate) fn virtual_alloc_ex(
         kernel32::set_last_error(87);
         return 0;
     }
-    // One base protection, no write-copy (virtual.c test_VirtualAlloc_protection, 3773-3774):
-    // ERROR_INVALID_PARAMETER. A commit inside a mapped view (not VirtualAlloc's memory) may ask
-    // for write-copy (virtual.c 4371-4378). Wine: dlls/ntdll/unix/virtual.c
-    // allocate_virtual_memory (a new reservation refuses VPROT_WRITECOPY) and set_protection (a
-    // commit refuses it only in a valloc view).
-    let commit_in_view = lpAddress.addr != 0
-        && _flAllocationType & super::vprot::MEM_RESERVE == 0
-        && super::vprot::query(lpAddress.addr).is_none()
-        && kernel32::mappings().find(lpAddress.addr).is_some();
-    let valid = if commit_in_view {
-        super::vprot::valid_mapped_protection(flProtect)
-    } else {
-        super::vprot::valid_protection(flProtect)
-    };
+    let (valid, commit_in_view) = alloc_protection(lpAddress.addr, _flAllocationType, flProtect);
     if !valid {
-        kernel32::set_last_error(87);
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
     // A commit inside a view of a file: its pages are the file's, already committed

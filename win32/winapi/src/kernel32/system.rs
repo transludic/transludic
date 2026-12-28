@@ -99,7 +99,15 @@ pub fn VirtualAllocEx(
     if ctx.cpu.long_mode() && dwSize == u32::MAX {
         let error = match super::xproc::process_status(hProcess) {
             Some(status) => super::xproc::status_error(status),
-            None => refused_size_error(size),
+            None => {
+                // A child's memory isn't this process's: only its own addresses are looked at.
+                let here = if super::selfproc::is_current(hProcess) {
+                    lpAddress
+                } else {
+                    0
+                };
+                super::misc::refused_alloc_error(here, flAllocationType, flProtect, size)
+            }
         };
         crate::kernel32::set_last_error(error);
         return 0;
@@ -154,12 +162,14 @@ pub(super) fn wraps(addr: u32, len: u64) -> bool {
         .is_none()
 }
 
-/// The size a free works with: a decommit whose range wraps the address space is one of 0 bytes
-/// (testdata/sizes_more.w64.wine.txt "VirtualFreeEx decommit max: not 0"); any other size past
+/// The size a free works with: one whose range wraps the address space is 0 bytes, for a
+/// decommit (testdata/sizes_more.w64.wine.txt "VirtualFreeEx decommit max: not 0") and a release
+/// (sizes_order.w64.wine.txt "NtFreeVirtualMemory release max of page 0: 0"); any other size past
 /// 4 GB is u32::MAX, past the end of every allocation.
 pub(super) fn free_size(addr: u32, size: u64, ty: u32) -> u32 {
     const MEM_DECOMMIT: u32 = 0x4000;
-    if ty == MEM_DECOMMIT && wraps(addr, size) {
+    const MEM_RELEASE: u32 = 0x8000;
+    if (ty == MEM_DECOMMIT || ty == MEM_RELEASE) && wraps(addr, size) {
         0
     } else {
         u32::try_from(size).unwrap_or(u32::MAX)
@@ -171,8 +181,9 @@ pub(super) fn free_size(addr: u32, size: u64, ty: u32) -> u32 {
 /// last error 87"), within it a lack of memory (sizes_more.w64.wine.txt "reserve of more than
 /// is free: 0, last error 8").
 pub(super) fn refused_size_error(size: u64) -> u32 {
-    // The bound lies between the two recorded sizes, 0x7f0000000000 (8) and 0x7fffffffffff0000 (87).
-    if size >= 0x7fff_ffff_0000 {
+    // testdata/sizes_order.w64.wine.txt "VirtualAlloc 0x7fffffff0000: 0, last error 8",
+    // "VirtualAlloc 0x800000000000: 0, last error 87" (the bound between them isn't recorded).
+    if size >= 0x8000_0000_0000 {
         return 87; // ERROR_INVALID_PARAMETER
     }
     crate::faked::faked!(
