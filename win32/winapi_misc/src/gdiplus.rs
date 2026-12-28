@@ -193,16 +193,18 @@ fn startup(ctx: &mut Context, token: Uptr, input: Uptr, output: Uptr) -> u32 {
     new_token(ctx, token)
 }
 
-/// <https://learn.microsoft.com/en-us/windows/win32/api/gdiplusinit/nf-gdiplusinit-gdiplusstartup>.
-/// The statuses for NULL arguments and versions 0, 2 and 4: recorded rows of gdip22.c. We have no
-/// background thread, so a program that suppresses it gets the same GDI+.
+/// GdiplusStartup. The statuses for NULL arguments and versions 0, 2 and 4 are recorded.
+/// We have no background thread, so a program that suppresses it gets the same GDI+.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/gdiplusinit/nf-gdiplusinit-gdiplusstartup>
+/// Wine: dlls/gdiplus/tests/graphics.c starts GDI+ this way; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdiplusStartup(ctx: &mut Context, token: Uptr, input: Uptr, output: Uptr) -> u32 {
     startup(ctx, token, input, output)
 }
 
-/// Recorded rows of gdip22.c (`done` follows a shutdown). Nothing is freed: what the program
-/// still has keeps working, and what was left is logged.
+/// GdiplusShutdown. Nothing is freed: what the program still has keeps working, and what
+/// was left is logged.
+/// Wine: dlls/gdiplus/tests/graphics.c; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdiplusShutdown(ctx: &mut Context, token: Uptr) {
     let _ = ctx;
@@ -215,7 +217,8 @@ pub fn GdiplusShutdown(ctx: &mut Context, token: Uptr) {
     }
 }
 
-/// Recorded rows of gdip22.c (`alloc`): memory of the process heap, also before GdiplusStartup.
+/// GdipAlloc: memory of the process heap, also before GdiplusStartup.
+/// Wine: dlls/gdiplus/tests/graphicspath.c test_getpathdata; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipAlloc(ctx: &mut Context, size: Uptr) -> Uptr {
     let Ok(size) = u32::try_from(size.0) else {
@@ -228,7 +231,8 @@ pub fn GdipAlloc(ctx: &mut Context, size: Uptr) -> Uptr {
     )))
 }
 
-/// Recorded rows of gdip22.c (`GdipFree(b)`, `GdipFree(NULL)`).
+/// GdipFree; NULL is nothing to free.
+/// Wine: dlls/gdiplus/tests/graphicspath.c test_getpathdata; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipFree(ctx: &mut Context, ptr: Uptr) {
     if let Some(p) = pointer(ptr) {
@@ -237,8 +241,9 @@ pub fn GdipFree(ctx: &mut Context, ptr: Uptr) {
     }
 }
 
-/// GdiplusStartupOutput's NotificationHook (the GdiplusStartup page above): it gives a token of
-/// its own for the matching Unhook. Recorded row `startup without a thread, hooks`.
+/// GdiplusStartupOutput's NotificationHook: a token of its own for the matching Unhook.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/gdiplusinit/nf-gdiplusinit-gdiplusstartup>
+/// Wine: none of its tests calls it; recorded runs of gdip22.c show that the pointer is set.
 #[win32_derive::dllexport]
 pub fn GdiplusNotificationHook(ctx: &mut Context, token: Uptr) -> u32 {
     match pointer(token) {
@@ -247,7 +252,9 @@ pub fn GdiplusNotificationHook(ctx: &mut Context, token: Uptr) -> u32 {
     }
 }
 
-/// GdiplusStartupOutput's NotificationUnhook (the GdiplusStartup page above).
+/// GdiplusStartupOutput's NotificationUnhook.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/gdiplusinit/nf-gdiplusinit-gdiplusstartup>
+/// Wine: none of its tests calls it; recorded runs of gdip22.c show that the pointer is set.
 #[win32_derive::dllexport]
 pub fn GdiplusNotificationUnhook(ctx: &mut Context, token: Uptr) {
     let _ = ctx;
@@ -256,8 +263,10 @@ pub fn GdiplusNotificationUnhook(ctx: &mut Context, token: Uptr) {
     }
 }
 
-/// Recorded rows `create` of gdip22.c: the checks, their order, and what `*bitmap` then holds.
-/// Formats 0 and 0x12345, which GDI+ doesn't have, are refused. faked!: 64-bit pixel formats.
+/// GdipCreateBitmapFromScan0: the checks, their order, and what `*bitmap` then holds are
+/// recorded. Formats 0 and 0x12345, which GDI+ does not have, are refused.
+/// Wine: dlls/gdiplus/tests/image.c test_Scan0; recorded runs of gdip22.c.
+/// faked!: 64-bit pixel formats.
 #[win32_derive::dllexport]
 pub fn GdipCreateBitmapFromScan0(
     ctx: &mut Context,
@@ -271,51 +280,58 @@ pub fn GdipCreateBitmapFromScan0(
     image::from_scan0(ctx, (width, height), stride, format, scan0, bitmap)
 }
 
-/// Recorded rows `clone` of gdip22.c.
+/// GdipCloneImage: a copy in memory of ours.
+/// Wine: dlls/gdiplus/tests/image.c test_GdipCloneImage; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipCloneImage(ctx: &mut Context, image: Uptr, clone: Uptr) -> u32 {
     image::clone(ctx, image, clone)
 }
 
-/// Recorded rows `dispose` of gdip22.c. A locked bitmap can be disposed of (Wine:
-/// dlls/gdiplus/tests/image.c).
+/// GdipDisposeImage; a locked bitmap can be disposed of.
+/// Wine: dlls/gdiplus/tests/image.c test_LockBits; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipDisposeImage(ctx: &mut Context, image: Uptr) -> u32 {
     image::dispose(ctx, image)
 }
 
-/// Recorded rows of gdip22.c.
+/// GdipGetImageWidth.
+/// Wine: dlls/gdiplus/tests/image.c test_rotateflip; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipGetImageWidth(ctx: &mut Context, image: Uptr, width: Uptr) -> u32 {
     image::width(ctx, image, width)
 }
 
-/// Recorded rows of gdip22.c.
+/// GdipGetImageHeight.
+/// Wine: dlls/gdiplus/tests/image.c test_rotateflip; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipGetImageHeight(ctx: &mut Context, image: Uptr, height: Uptr) -> u32 {
     image::height(ctx, image, height)
 }
 
-/// Recorded rows of gdip22.c.
+/// GdipGetImagePixelFormat.
+/// Wine: dlls/gdiplus/tests/image.c test_image_format; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipGetImagePixelFormat(ctx: &mut Context, image: Uptr, format: Uptr) -> u32 {
     image::pixel_format(ctx, image, format)
 }
 
-/// Recorded rows `palette` of gdip22.c.
+/// GdipGetImagePalette.
+/// Wine: dlls/gdiplus/tests/image.c test_palette; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipGetImagePalette(ctx: &mut Context, image: Uptr, palette: Uptr, size: i32) -> u32 {
     image::palette(ctx, image, palette, size)
 }
 
-/// Recorded rows `palette size` of gdip22.c.
+/// GdipGetImagePaletteSize.
+/// Wine: dlls/gdiplus/tests/image.c test_palette; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipGetImagePaletteSize(ctx: &mut Context, image: Uptr, size: Uptr) -> u32 {
     image::palette_size(ctx, image, size)
 }
 
-/// Recorded rows of gdip22.c; the user's buffer and writing back only with ImageLockModeWrite:
-/// Wine: dlls/gdiplus/tests/image.c. faked!: 64-bit pixel formats.
+/// GdipBitmapLockBits; a program's buffer is read only with ImageLockModeRead.
+/// Wine: dlls/gdiplus/tests/image.c test_LockBits, test_LockBits_UserBuf; recorded runs of gdip22.c.
+/// faked!: 64-bit pixel formats.
 #[win32_derive::dllexport]
 pub fn GdipBitmapLockBits(
     ctx: &mut Context,
@@ -328,22 +344,24 @@ pub fn GdipBitmapLockBits(
     lock::lock(ctx, bitmap, rect, flags, format, data)
 }
 
-/// Recorded rows `unlock` of gdip22.c.
+/// GdipBitmapUnlockBits: written back only with ImageLockModeWrite.
+/// Wine: dlls/gdiplus/tests/image.c test_LockBits, test_LockBits_UserBuf; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipBitmapUnlockBits(ctx: &mut Context, bitmap: Uptr, data: Uptr) -> u32 {
     lock::unlock(ctx, bitmap, data)
 }
 
-/// Recorded rows `stream` of gdip22.c. BMP, PNG and JPEG pictures are read; faked!: GIF and ICO
-/// (NotImplemented), compressed BMPs.
+/// GdipCreateBitmapFromStream: BMP, PNG and JPEG pictures.
+/// Wine: dlls/gdiplus/tests/image.c test_multiframegif; recorded runs of gdip22.c.
+/// faked!: GIF and ICO (NotImplemented), compressed BMPs.
 #[win32_derive::dllexport]
 pub fn GdipCreateBitmapFromStream(ctx: &mut Context, stream: Uptr, bitmap: Uptr) -> u32 {
     stream::from_stream(ctx, stream, bitmap)
 }
 
-/// Recorded rows `HBITMAP` of gdip22.c; the format for each depth: Wine:
-/// dlls/gdiplus/tests/image.c (test_GdipCreateBitmapFromHBITMAP). faked!: the palette argument
-/// isn't used.
+/// GdipCreateBitmapFromHBITMAP: a copy, in the format of the bitmap's depth.
+/// Wine: dlls/gdiplus/tests/image.c test_GdipCreateBitmapFromHBITMAP; recorded runs of gdip22.c.
+/// faked!: the palette argument is not used.
 #[win32_derive::dllexport]
 pub fn GdipCreateBitmapFromHBITMAP(ctx: &mut Context, hbm: Uptr, hpal: Uptr, bitmap: Uptr) -> u32 {
     if hpal.0 != 0 {
@@ -356,30 +374,34 @@ pub fn GdipCreateBitmapFromHBITMAP(ctx: &mut Context, hbm: Uptr, hpal: Uptr, bit
     hbitmap::from_hbitmap(ctx, hbm, bitmap)
 }
 
-/// Recorded rows `graphics` of gdip22.c; indexed bitmaps have one (Wine:
-/// dlls/gdiplus/tests/graphics.c). 16-bit grey and ARGB1555 have none, as
+/// GdipGetImageGraphicsContext. Indexed bitmaps have one (the test below); 16-bit grey and
+/// ARGB1555 have none, as the page says.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/gdiplusgraphics/nf-gdiplusgraphics-graphics-graphics(image)>
-/// says.
+/// Wine: dlls/gdiplus/tests/graphics.c test_GdipGetNearestColor; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipGetImageGraphicsContext(ctx: &mut Context, image: Uptr, graphics: Uptr) -> u32 {
     draw::from_image(ctx, image, graphics)
 }
 
-/// Recorded rows `HDC` of gdip22.c. faked!: metafile DCs are refused.
+/// GdipCreateFromHDC.
+/// Wine: dlls/gdiplus/tests/graphics.c test_constructor_destructor; recorded runs of gdip22.c.
+/// faked!: metafile DCs are refused.
 #[win32_derive::dllexport]
 pub fn GdipCreateFromHDC(ctx: &mut Context, hdc: Uptr, graphics: Uptr) -> u32 {
     draw::from_hdc(ctx, hdc, graphics)
 }
 
-/// Recorded rows `delete graphics` of gdip22.c.
+/// GdipDeleteGraphics.
+/// Wine: dlls/gdiplus/tests/graphics.c test_constructor_destructor; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipDeleteGraphics(ctx: &mut Context, graphics: Uptr) -> u32 {
     let _ = ctx;
     draw::delete(graphics)
 }
 
-/// Recorded rows `interpolation` of gdip22.c. faked!: the high quality modes filter as the plain
-/// ones do, without prefiltering.
+/// GdipSetInterpolationMode.
+/// Wine: dlls/gdiplus/tests/graphics.c test_get_set_interpolation; recorded runs of gdip22.c.
+/// faked!: the high quality modes filter as the plain ones do, without prefiltering.
 #[win32_derive::dllexport]
 pub fn GdipSetInterpolationMode(ctx: &mut Context, graphics: Uptr, mode: i32) -> u32 {
     let _ = ctx;
@@ -393,14 +415,16 @@ pub fn GdipSetInterpolationMode(ctx: &mut Context, graphics: Uptr, mode: i32) ->
     draw::set_interpolation(graphics, mode)
 }
 
-/// Recorded rows `draw` of gdip22.c. The picture keeps its size in inches:
-/// <https://learn.microsoft.com/en-us/windows/win32/gdiplus/-gdiplus-improving-performance-by-avoiding-automatic-scaling-use>.
+/// GdipDrawImageI: the picture keeps its size in inches.
+/// <https://learn.microsoft.com/en-us/windows/win32/gdiplus/-gdiplus-improving-performance-by-avoiding-automatic-scaling-use>
+/// Wine: dlls/gdiplus/tests/image.c test_DrawImage; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipDrawImageI(ctx: &mut Context, graphics: Uptr, image: Uptr, x: i32, y: i32) -> u32 {
     draw::draw(ctx, graphics, image, (x, y), None)
 }
 
-/// Recorded rows `draw` of gdip22.c.
+/// GdipDrawImageRectI.
+/// Wine: none of its tests calls it; recorded runs of gdip22.c.
 #[win32_derive::dllexport]
 pub fn GdipDrawImageRectI(
     ctx: &mut Context,
