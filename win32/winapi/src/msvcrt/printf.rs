@@ -127,6 +127,12 @@ impl Args {
         }
     }
 
+    /// A size_t argument, as `#[size_t]` gives one: u32::MAX for a 64-bit caller's value past
+    /// 4 GB, which no buffer holds.
+    fn size(&mut self, ctx: &Context) -> u32 {
+        u32::try_from(self.native(ctx)).unwrap_or(u32::MAX)
+    }
+
     /// A pointer-sized integer (size_t, ptrdiff_t, %p).
     fn native(&mut self, ctx: &Context) -> u64 {
         if self.long_mode {
@@ -911,15 +917,17 @@ pub fn vsprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, None, fmt, Args::va_list(ctx, va), false)
 }
 
+// Wine: include/msvcrt/stdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _snprintf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
-    let (buf, count, fmt) = (a.ptr(ctx), a.ptr(ctx), a.ptr(ctx));
+    let (buf, count, fmt) = (a.ptr(ctx), a.size(ctx), a.ptr(ctx));
     print_buffer(ctx, buf, Some(count), fmt, a, false)
 }
 
+// Wine: include/msvcrt/stdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
-pub fn _vsnprintf(ctx: &mut Context, buf: u32, count: u32, fmt: u32, va: u32) -> i32 {
+pub fn _vsnprintf(ctx: &mut Context, buf: u32, #[size_t] count: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, Args::va_list(ctx, va), false)
 }
 
@@ -968,15 +976,17 @@ pub fn swprintf(ctx: &mut Context) -> i32 {
     print_buffer(ctx, buf, None, fmt, a, true)
 }
 
+// Wine: include/msvcrt/corecrt_wstdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _snwprintf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
-    let (buf, count, fmt) = (a.ptr(ctx), a.ptr(ctx), a.ptr(ctx));
+    let (buf, count, fmt) = (a.ptr(ctx), a.size(ctx), a.ptr(ctx));
     print_buffer(ctx, buf, Some(count), fmt, a, true)
 }
 
+// Wine: include/msvcrt/corecrt_wstdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
-pub fn _vsnwprintf(ctx: &mut Context, buf: u32, count: u32, fmt: u32, va: u32) -> i32 {
+pub fn _vsnwprintf(ctx: &mut Context, buf: u32, #[size_t] count: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, Args::va_list(ctx, va), true)
 }
 

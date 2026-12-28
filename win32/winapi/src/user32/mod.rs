@@ -3,6 +3,7 @@ mod accel_tests;
 mod activate;
 pub(crate) use activate::OTHER_APP_THREAD;
 pub(crate) use activate::foreground_window;
+mod accel_entries;
 #[cfg(test)]
 mod activate_tests;
 mod broadcast;
@@ -20,6 +21,10 @@ mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
 pub(crate) mod dce;
+mod default_item;
+mod draw_state;
+mod layered_update;
+mod lower_caret;
 #[cfg(test)]
 mod tests_dce;
 #[cfg(test)]
@@ -27,7 +32,17 @@ mod tests_dce_layout;
 #[cfg(test)]
 mod tests_dce_review;
 #[cfg(test)]
+mod tests_default_item;
+#[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
+mod tests_draw_state;
+#[cfg(test)]
 mod tests_file_cursor_use;
+#[cfg(test)]
+mod tests_layered_update;
+#[cfg(test)]
+mod tests_lower_caret;
 pub use dce::*;
 mod dde;
 mod dialog;
@@ -363,6 +378,7 @@ use std::sync::Mutex;
 
 use crate::locked_state::LockedState;
 
+pub(crate) use accel_entries::accelerator_entries;
 pub use broadcast::*;
 pub use caret::*;
 pub use combo::*;
@@ -373,10 +389,14 @@ pub use controls::{
 pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;
+pub use default_item::*;
 pub use dialog::*;
 pub use display::*;
 pub use dpi::*;
+pub use draw_state::*;
 pub use extra::*;
+pub use layered_update::*;
+pub use lower_caret::*;
 // Explicit, so these names are exported in place of the glob-imported ones.
 mod section_copy;
 pub use frame_control::*;

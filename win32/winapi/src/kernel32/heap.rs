@@ -390,7 +390,12 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 // ERROR_INVALID_HANDLE (Windows and Wine read through it and crash).
 #[win32_derive::dllexport(nolock)]
 #[inline(always)]
-pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
+pub fn HeapAlloc(
+    ctx: &mut Context,
+    hHeap: HANDLE,
+    dwFlags: HEAP_FLAGS,
+    #[size_t] dwBytes: u32,
+) -> u32 {
     let Some(heap) = lock_for_op(
         ctx.thread_id,
         hHeap,
@@ -406,9 +411,24 @@ pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes:
 pub fn HeapCreate(
     ctx: &mut Context,
     flOptions: u32, /* HEAP_FLAGS */
-    dwInitialSize: u32,
-    dwMaximumSize: u32,
+    #[size_t] mut dwInitialSize: u32,
+    #[size_t] mut dwMaximumSize: u32,
 ) -> HANDLE {
+    // A 64-bit program's sizes past 4 GB (u32::MAX here) give a normal heap: 64-bit Wine
+    // reserves less than asked and succeeds (testdata/huge_sizes.w64.wine.txt "HeapCreate
+    // initial huge: not 0", "HeapCreate maximum max: not 0").
+    if ctx.cpu.long_mode() && (dwInitialSize == u32::MAX || dwMaximumSize == u32::MAX) {
+        for size in [&mut dwInitialSize, &mut dwMaximumSize] {
+            if *size == u32::MAX {
+                *size = 0;
+            }
+        }
+        crate::faked::hit_dyn(
+            "differs",
+            "kernel32",
+            "HeapCreate: a size of 4 GB or more gives a normal heap's reservation",
+        );
+    }
     // Of the flags only HEAP_CREATE_ENABLE_EXECUTE changes anything (the protection VirtualQuery
     // reports); HEAP_NO_SERIALIZE and HEAP_GENERATE_EXCEPTIONS don't.
     // The heap grows as needed (heap.rs), so its first segment needn't be large.
@@ -801,7 +821,7 @@ pub fn HeapReAlloc(
     hHeap: HANDLE,
     dwFlags: HEAP_FLAGS,
     lpMem: Ptr<()>,
-    dwBytes: u32,
+    #[size_t] dwBytes: u32,
 ) -> u32 {
     // Wine: dlls/ntdll/heap.c RtlReAllocateHeap / kernel32 tests heap.c 260: NULL on a valid
     // heap returns NULL with NO_ERROR (0); an invalid heap handle sets ERROR_INVALID_HANDLE.
@@ -881,7 +901,7 @@ win32flags! {
 // one a handle (a 0-byte one discarded). A size the heap can't give: NULL with
 // ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c).
 #[win32_derive::dllexport(nolock)]
-pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
+pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, #[size_t] dwBytes: u32) -> u32 {
     super::hlocal::global_alloc(ctx, uFlags.bits(), dwBytes)
 }
 
@@ -907,7 +927,7 @@ pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
 /// move, its handle stays. Size 0 discards an unlocked moveable block.
 // Wine: dlls/kernel32/heap.c GlobalReAlloc -> dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport(nolock)]
-pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
+pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, #[size_t] dwBytes: u32, uFlags: GMEM) -> u32 {
     super::hlocal::global_realloc(ctx, hMem, dwBytes, uFlags.bits())
 }
 
@@ -1471,7 +1491,13 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
     if entry_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(head) = crate::guest::bytes(&ctx.memory, entry_ptr, 12).map(|b| b.to_vec()) else {
+    // rtl_heap_entry: lpData, cbData (a SIZE_T), cbOverhead, iRegionIndex, wFlags, then the
+    // union; a 64-bit caller's lpData and cbData are 8 bytes each and the union is at 24
+    // (testdata/heap_info64.w64.wine.txt, "RtlWalkHeap ... after the address").
+    let long = ctx.cpu.long_mode();
+    let (head_len, flags_at) = if long { (20, 18_usize) } else { (12, 10) };
+    let Some(head) = crate::guest::bytes(&ctx.memory, entry_ptr, head_len).map(|b| b.to_vec())
+    else {
         return STATUS_INVALID_PARAMETER;
     };
     let word = |i: usize| {
@@ -1480,7 +1506,7 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
             .map_or(0, u32::from_le_bytes)
     };
     let data = word(0);
-    let rtl_in = (word(8) >> 16) as u16;
+    let rtl_in = (word(flags_at.saturating_sub(2)) >> 16) as u16;
     let mut proc_flags = 0u16;
     if rtl_in & RTL_BUSY != 0 {
         proc_flags |= 0x0004; // PROCESS_HEAP_ENTRY_BUSY
@@ -1510,15 +1536,28 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
     } else {
         0
     };
-    let mut out = Vec::with_capacity(28);
-    out.extend_from_slice(&e.data.to_le_bytes());
-    out.extend_from_slice(&e.size.to_le_bytes());
+    let mut out = Vec::with_capacity(48);
+    // lpData and cbData, with their upper halves for a 64-bit caller.
+    for v in [e.data, e.size] {
+        out.extend_from_slice(&v.to_le_bytes());
+        if long {
+            out.extend_from_slice(&[0u8; 4]);
+        }
+    }
     out.push(e.overhead);
     out.push(e.region_index);
     out.extend_from_slice(&rtl_flags.to_le_bytes());
-    if let Some(region) = e.region {
-        for v in region {
-            out.extend_from_slice(&v.to_le_bytes());
+    if let Some([committed, uncommitted, first, last]) = e.region {
+        if long {
+            out.extend_from_slice(&[0u8; 4]); // up to the union's alignment
+        }
+        out.extend_from_slice(&committed.to_le_bytes());
+        out.extend_from_slice(&uncommitted.to_le_bytes());
+        for block in [first, last] {
+            out.extend_from_slice(&block.to_le_bytes());
+            if long {
+                out.extend_from_slice(&[0u8; 4]);
+            }
         }
     }
     if !crate::guest::write_bytes(&mut ctx.memory, entry_ptr, &out) {
@@ -1714,7 +1753,7 @@ pub fn HeapSetInformation(
     HeapHandle: HANDLE,
     HeapInformationClass: u32,
     HeapInformation: u32,
-    HeapInformationLength: u32,
+    #[size_t] HeapInformationLength: u32,
 ) -> bool {
     if heap_information_absent("HeapSetInformation") {
         return false;

@@ -292,7 +292,21 @@ pub(crate) fn rtl_run_once_begin(
                 } else {
                     1
                 };
-                if once_cas(ctx, once, 0, target) {
+                // The word can be neither 0 nor a state (never initialised: 0x1000, say). Wine
+                // doesn't return from this call then (kernel32/testdata/once_and_fds, rows
+                // "begin, flags 0/2, word 0x1000: no return within 3 s") and Microsoft only asks
+                // for an initialised structure: here the initialisation begins as for 0.
+                if once_cas(ctx, once, val, target) {
+                    if val != 0 {
+                        crate::faked::hit_dyn(
+                            "differs",
+                            "ntdll",
+                            &format!(
+                                "RtlRunOnceBeginInitialize: uninitialised word {val:#x} taken \
+                                 as 0 (Wine doesn't return)"
+                            ),
+                        );
+                    }
                     return STATUS_PENDING;
                 }
             }
@@ -799,13 +813,32 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
 
 // Wine: dlls/kernelbase/memory.c VirtualLock
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
+pub fn VirtualLock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
+    let size = crate::whole_size(ctx, 1, dwSize);
+    if lock_range_refused(ctx, lpAddress, dwSize, size) {
+        return false;
+    }
+    crate::faked::faked!("kernel32", "VirtualLock succeeds without locking anything");
     true
 }
+
+/// A 64-bit program's size past 4 GB: ERROR_ACCESS_DENIED, unless the range wraps the address
+/// space, which 64-bit Wine accepts (testdata/huge_sizes.w64.wine.txt "VirtualLock huge: 0,
+/// last error 5", "VirtualLock max: not 0"; sizes_more.w64.wine.txt "VirtualUnlock huge/max").
+fn lock_range_refused(ctx: &Context, lpAddress: u32, dwSize: u32, size: u64) -> bool {
+    let refused =
+        ctx.cpu.long_mode() && dwSize == u32::MAX && !super::system::wraps(lpAddress, size);
+    if refused {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+    }
+    refused
+}
+
 // Wine: dlls/kernelbase/memory.c VirtualUnlock
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
-    true
+pub fn VirtualUnlock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
+    let size = crate::whole_size(ctx, 1, dwSize);
+    !lock_range_refused(ctx, lpAddress, dwSize, size)
 }
 
 // --- memory and strings ---------------------------------------------------------------------
@@ -814,7 +847,7 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 /// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
 // Wine: dlls/kernelbase/memory.c LocalAlloc
 #[win32_derive::dllexport(nolock)]
-pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
+pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, #[size_t] uBytes: u32) -> u32 {
     super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
 
@@ -1007,7 +1040,7 @@ pub fn LoadLibraryExA(
 
 /// The module whose image holds `addr`: a translated module's (the exe or a DLL), or, for a
 /// program translated as a single exe, the exe's image (its SizeOfImage from the PE header).
-fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
+pub(super) fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
     if let Some(m) = crate::program::module_of(addr) {
         return Some(m.base);
     }
@@ -2567,6 +2600,40 @@ fn map_view(
     made
 }
 
+/// The bytes a view of the mapping `section` may ask for: the mapping's size, or any number for
+/// an image, whose view is the whole image however many are asked for
+/// (testdata/sizes_order.wine.txt "image view of SizeOfImage + 0x1000: not 0"). None if the
+/// handle isn't a mapping.
+fn section_length(section: HANDLE) -> Option<u64> {
+    match lock().objects.get(section) {
+        Some(Object::FileMapping(m)) => Some(if m.image { u64::MAX } else { m.size }),
+        _ => None,
+    }
+}
+
+/// A view of `size` bytes (0: to the end) at `offset` passes the pages of a section `length`
+/// bytes long.
+fn view_too_long(length: u64, offset: u64, size: u32) -> bool {
+    let pages = length.saturating_add(0xfff) & !0xfff;
+    size != 0 && offset.saturating_add(u64::from(size)) > pages
+}
+
+/// Why MapViewOfFile and MapViewOfFileEx refuse a view: the offset's alignment before the
+/// handle, the handle before the length (testdata/sizes_order.wine.txt "a bad handle, offset
+/// 0x100, 0x1000 bytes: 0, last error 1132"; sizes_more.w64.wine.txt "MapViewOfFile of a bad
+/// handle huge: 0, last error 6"; sizes_plain.wine.txt "MapViewOfFile of 0x10000: 0, last
+/// error 5"; huge_sizes.w64.wine.txt "MapViewOfFile huge: 0, last error 5").
+fn view_refused(section: HANDLE, offset: u64, size: u32) -> bool {
+    let error = match section_length(section) {
+        _ if offset & 0xffff != 0 => 1132, // ERROR_MAPPED_ALIGNMENT
+        None => 6,                         // ERROR_INVALID_HANDLE
+        Some(length) if view_too_long(length, offset, size) => 5, // ERROR_ACCESS_DENIED
+        Some(_) => return false,
+    };
+    set_last_error(error);
+    true
+}
+
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
 #[win32_derive::dllexport(nolock)]
 pub fn MapViewOfFile(
@@ -2575,9 +2642,12 @@ pub fn MapViewOfFile(
     dwDesiredAccess: u32,
     dwFileOffsetHigh: u32,
     dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
+    #[size_t] dwNumberOfBytesToMap: u32,
 ) -> u32 {
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    if view_refused(hFileMappingObject, offset, dwNumberOfBytesToMap) {
+        return 0;
+    }
     map_view(
         ctx,
         hFileMappingObject,
@@ -2597,7 +2667,7 @@ pub fn MapViewOfFileEx(
     dwDesiredAccess: u32,
     dwFileOffsetHigh: u32,
     dwFileOffsetLow: u32,
-    dwNumberOfBytesToMap: u32,
+    #[size_t] dwNumberOfBytesToMap: u32,
     lpBaseAddress: u32,
 ) -> u32 {
     if lpBaseAddress != 0 && lpBaseAddress & 0xffff != 0 {
@@ -2605,6 +2675,9 @@ pub fn MapViewOfFileEx(
         return 0;
     }
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    if view_refused(hFileMappingObject, offset, dwNumberOfBytesToMap) {
+        return 0;
+    }
     map_view(
         ctx,
         hFileMappingObject,
@@ -2922,7 +2995,11 @@ fn show_in_other_views(
 // provenance: wine-informed dlls/kernelbase/memory.c FlushViewOfFile
 // Wine: dlls/kernelbase/memory.c FlushViewOfFile; dlls/ntdll/unix/virtual.c NtFlushVirtualMemory
 #[win32_derive::dllexport(nolock)]
-pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToFlush: u32) -> bool {
+pub fn FlushViewOfFile(
+    ctx: &mut Context,
+    lpBaseAddress: u32,
+    #[size_t] dwNumberOfBytesToFlush: u32,
+) -> bool {
     const ERROR_WRITE_FAULT: u32 = 29;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const GUEST_PAGE: u64 = 0x1000;
@@ -3183,9 +3260,7 @@ pub(crate) fn nt_query_section(
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if ret_len != 0 {
-                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &16u32.to_le_bytes());
-            }
+            write_return_length(ctx, ret_len, 16);
             STATUS_SUCCESS
         }
         1 => {
@@ -3231,12 +3306,21 @@ pub(crate) fn nt_query_section(
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if ret_len != 0 {
-                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &48u32.to_le_bytes());
-            }
+            write_return_length(ctx, ret_len, 48);
             STATUS_SUCCESS
         }
         _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// NtQuerySection's PSIZE_T: 8 bytes in a 64-bit program.
+fn write_return_length(ctx: &mut Context, ret_len: u32, value: u64) {
+    if ret_len == 0 {
+        return;
+    }
+    let width = crate::guest::ptr_size(ctx) as usize;
+    if let Some(bytes) = value.to_le_bytes().get(..width) {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, bytes);
     }
 }
 
@@ -3263,7 +3347,8 @@ pub(crate) fn nt_map_view_of_section(
     const STATUS_NO_MEMORY: u32 = 0xc000_0017;
     const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
     const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
-    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_00b8;
+    // testdata/sizes_order.wine.txt "NtMapViewOfSection at 0x1231000: 0xc0000220".
+    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_0220;
     const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
     const AT_ROUND_TO_PAGE: u32 = 0x4000_0000;
     const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
@@ -3278,18 +3363,25 @@ pub(crate) fn nt_map_view_of_section(
     if zero_bits > 21 {
         return STATUS_INVALID_PARAMETER_4;
     }
-    let Some(mut req_base) = crate::guest::bytes(&ctx.memory, base_addr_ptr, 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-    else {
+    // PVOID* and PSIZE_T: 8 bytes each in a 64-bit program.
+    let width = crate::guest::ptr_size(ctx) as usize;
+    let read = |at: u32| -> Option<u64> {
+        let mut value = [0u8; 8];
+        let bytes = crate::guest::bytes(&ctx.memory, at, width)?;
+        for (d, b) in value.get_mut(..width)?.iter_mut().zip(bytes) {
+            *d = *b;
+        }
+        Some(u64::from_le_bytes(value))
+    };
+    let (Some(base), Some(size)) = (read(base_addr_ptr), read(view_size_ptr)) else {
         return STATUS_ACCESS_VIOLATION;
     };
-    let Some(req_size) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-    else {
-        return STATUS_ACCESS_VIOLATION;
+    // Nothing is mapped above 4 GB.
+    let Ok(mut req_base) = u32::try_from(base) else {
+        return STATUS_CONFLICTING_ADDRESSES;
     };
+    // A view of 4 GB or more is longer than any mapping.
+    let req_size = u32::try_from(size).unwrap_or(u32::MAX);
     if zero_bits != 0 && req_base != 0 && (req_base >> (32u32.saturating_sub(zero_bits))) != 0 {
         return STATUS_INVALID_PARAMETER_4;
     }
@@ -3312,6 +3404,11 @@ pub(crate) fn nt_map_view_of_section(
     } else {
         0
     };
+    // Before the protection (testdata/sizes_last.wine.txt "NtMapViewOfSection at offset 0x100,
+    // protection 0x77: c0000220").
+    if offset & u64::from(align_mask) != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
     let desired_access = match protect & 0xff {
         0x01 => 0,    // PAGE_NOACCESS
         0x02 => 0x04, // PAGE_READONLY -> FILE_MAP_READ
@@ -3323,6 +3420,11 @@ pub(crate) fn nt_map_view_of_section(
         0x80 => 0x21, // PAGE_EXECUTE_WRITECOPY
         _ => return STATUS_INVALID_PAGE_PROTECTION,
     };
+
+    // testdata/sizes_plain.wine.txt "NtMapViewOfSection of 0x10000: 0xc000001f".
+    if section_length(section).is_some_and(|length| view_too_long(length, offset, req_size)) {
+        return 0xc000_001f; // STATUS_INVALID_VIEW_SIZE
+    }
 
     let pe_info = {
         let k = lock();
@@ -3352,9 +3454,13 @@ pub(crate) fn nt_map_view_of_section(
         };
     }
 
-    if !crate::guest::write_bytes(&mut ctx.memory, base_addr_ptr, &addr.to_le_bytes())
-        || !crate::guest::write_bytes(&mut ctx.memory, view_size_ptr, &mapped_len.to_le_bytes())
-    {
+    let mut write = |at: u32, value: u32| {
+        u64::from(value)
+            .to_le_bytes()
+            .get(..width)
+            .is_some_and(|b| crate::guest::write_bytes(&mut ctx.memory, at, b))
+    };
+    if !write(base_addr_ptr, addr) || !write(view_size_ptr, mapped_len) {
         UnmapViewOfFile(ctx, addr);
         return STATUS_ACCESS_VIOLATION;
     }

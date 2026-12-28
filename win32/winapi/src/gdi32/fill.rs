@@ -235,7 +235,18 @@ pub(crate) fn fill_rect(
     rect: (i32, i32, i32, i32),
     rop2: u32,
 ) {
-    fill_with(memory, hdc, rect, rop2, false);
+    fill_with(memory, hdc, None, rect, rop2, false);
+}
+
+/// fill_rect with `brush` in place of the DC's selected one (FillRgn, FrameRgn).
+pub(crate) fn fill_rect_with(
+    memory: &mut runtime::Memory,
+    hdc: HDC,
+    brush: HGDIOBJ,
+    rect: (i32, i32, i32, i32),
+    rop2: u32,
+) {
+    fill_with(memory, hdc, Some(brush), rect, rop2, false);
 }
 
 /// PatBlt's fill: as fill_rect, but R2_BLACK, R2_WHITE and R2_NOT (BLACKNESS, WHITENESS,
@@ -248,12 +259,13 @@ pub(crate) fn pat_blt(
     rop2: u32,
 ) {
     let brushless = matches!(rop2, R2_BLACK | R2_NOT | R2_WHITE);
-    fill_with(memory, hdc, rect, rop2, brushless);
+    fill_with(memory, hdc, None, rect, rop2, brushless);
 }
 
 fn fill_with(
     memory: &mut runtime::Memory,
     hdc: HDC,
+    given: Option<HGDIOBJ>,
     (x0, y0, x1, y1): (i32, i32, i32, i32),
     rop2: u32,
     brushless: bool,
@@ -264,7 +276,8 @@ fn fill_with(
             return;
         };
         let bmp = dc.bitmap.1.clone();
-        let (brush, bk, text, org) = (dc.brush, dc.bk_color, dc.text_color, dc.brush_org);
+        let brush = given.unwrap_or(dc.brush);
+        let (bk, text, org) = (dc.bk_color, dc.text_color, dc.brush_org);
         let pin = state.pin_pixels(&[bmp.pixels]);
         (bmp, brush, bk, text, org, pin)
     };

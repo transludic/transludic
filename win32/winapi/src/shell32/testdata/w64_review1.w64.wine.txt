@@ -1,0 +1,17 @@
+# wine: wine-12.0-rc1
+# shell32: build_module Loaded L"C:\\windows\\system32\\shell32.dll" at 00006F34751C0000: builtin
+name, cb 360: 1, hIcon kept, upper half kept, iIcon kept, dwAttributes kept, name windows
+no flags, cb 360: 1, hIcon kept, upper half kept, iIcon kept, dwAttributes kept, name kept
+name, cb 0: 1, hIcon kept, upper half kept, iIcon kept, dwAttributes kept, name windows
+name, cb 359: 1, hIcon kept, upper half kept, iIcon kept, dwAttributes kept, name windows
+icon, cb 360: 1, hIcon written, upper half 0, iIcon written, dwAttributes kept, name kept
+icon handle: 1, below 4 GB 1
+ShellExecuteExA cbSize 0: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 59: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 60: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 61: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 64: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 111: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 112: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 113: 0, error 2, hInstApp 2, hProcess 0
+ShellExecuteExA cbSize 120: 0, error 2, hInstApp 2, hProcess 0

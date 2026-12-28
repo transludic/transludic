@@ -765,8 +765,15 @@ pub fn setvbuf(_ctx: &mut Context, _file: u32, _buf: u32, mode: i32, _size: u32)
     if matches!(mode, 0 | 0x40 | 4) { 0 } else { -1 }
 }
 
+// Wine: include/msvcrt/stdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
-pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
+pub fn fread(
+    ctx: &mut Context,
+    buf: u32,
+    #[size_t] size: u32,
+    #[size_t] count: u32,
+    file: u32,
+) -> u32 {
     let total = size.saturating_mul(count);
     if total == 0 {
         return 0;
@@ -777,7 +784,13 @@ pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u
 // Wine: dlls/msvcrt/file.c fwrite (_fwrite_nolock: size * count bytes, the count of whole items
 // written).
 #[win32_derive::dllexport(cdecl)]
-pub fn fwrite(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
+pub fn fwrite(
+    ctx: &mut Context,
+    buf: u32,
+    #[size_t] size: u32,
+    #[size_t] count: u32,
+    file: u32,
+) -> u32 {
     let total = size.saturating_mul(count);
     if total == 0 {
         return 0;

@@ -99,15 +99,16 @@ fn query_bitmap_size(ctx: &mut Context, hbm: u32) -> Option<(i32, i32)> {
         return None;
     }
     let candidates = [ctx.cpu.regs.esp.wrapping_sub(64) & !3, 0x1000];
+    // sizeof(BITMAP): 24, in a 64-bit program 32 (the width and height at +4 and +8 in both).
+    let size: u32 = if ctx.cpu.long_mode() { 32 } else { 24 };
     for scratch in candidates {
-        let mut saved = [0u8; 24];
-        let Some(orig) = crate::guest::bytes(&ctx.memory, scratch, 24) else {
+        let Some(saved) =
+            crate::guest::bytes(&ctx.memory, scratch, size as usize).map(<[u8]>::to_vec)
+        else {
             continue;
         };
-        for (d, &s) in saved.iter_mut().zip(orig.iter()) {
-            *d = s;
-        }
-        let n = crate::gdi32::GetObjectA(ctx, crate::gdi32::HGDIOBJ::from_raw(hbm), 24, scratch);
+        let hbitmap = crate::gdi32::HGDIOBJ::from_raw(hbm);
+        let n = crate::gdi32::GetObjectA(ctx, hbitmap, size as i32, scratch);
         let dims = if n >= 12 {
             crate::guest::bytes(&ctx.memory, scratch, 12).map(|b| {
                 let w = read_u32_le(b, 4) as i32;

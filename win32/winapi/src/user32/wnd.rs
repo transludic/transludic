@@ -1997,7 +1997,12 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
         const WS_EX_TOPMOST: u32 = 0x8;
         let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
-        return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
+        let ex_style = fix_exstyle(w.style, value);
+        if ex_style & 0x0008_0000 == 0 {
+            // WS_EX_LAYERED cleared: what SetLayeredWindowAttributes set is gone.
+            super::layered_update::forget_layered_attributes(hwnd.to_raw());
+        }
+        return std::mem::replace(&mut w.ex_style, ex_style);
     }
     if index == GWL_USERDATA {
         // A LONG, sign-extended into the 8 bytes.

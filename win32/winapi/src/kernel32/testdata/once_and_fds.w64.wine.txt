@@ -1,0 +1,18 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 00006FC579F20000: builtin
+# ntdll: build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 00006FC57A080000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006FC5792B0000: builtin
+fds 3 4 5
+child: 6 descriptors, block of 58 bytes, 9 per descriptor
+child: fd 3 flags 0x1, handle open, _get_osfhandle the same 1
+child: fd 4 flags 0, handle -1, _get_osfhandle the same -1
+child: fd 5 flags 0xa1, handle open, _get_osfhandle the same 1
+child: read 3
+child: text abc
+spawn returns 0
+begin, flags 1, word 0x1000:
+  returned 0, pending 7, last error 31, word 0x1000
+begin, flags 2, word 0x1000:
+  no return within 3 s
+begin, flags 0, word 0x1000:
+  no return within 3 s
