@@ -81,7 +81,7 @@ fn main() {
         dirs.push_str(&format!("    ({name:?}, {dir:?}),\n"));
     }
 
-    export_kinds(&[manifest.join("src")]);
+    export_kinds(&[manifest.join("src")], &[]);
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("extern_builtins.rs");
     let glue = format!(

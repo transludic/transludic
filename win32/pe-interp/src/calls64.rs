@@ -53,6 +53,10 @@ fn calls() -> &'static [Call] {
 }
 
 fn state(name: &str) -> Option<State64> {
+    // One macro makes them all, from vk.xml (win32/vulkan_1); no list of 700 names.
+    if name.starts_with("vulkan-1::") {
+        return Some(State64::Read);
+    }
     let i = winapi::STATES64.binary_search_by(|(n, _)| (*n).cmp(name));
     i.ok().map(|i| winapi::STATES64[i].1)
 }
@@ -135,6 +139,15 @@ fn note(ctx: &Context, call: &Call) {
     let args = [r.rcx, r.rdx, r.r8, r.r9];
     for (i, &v) in args.iter().take(call.regs as usize).enumerate() {
         if !plain_upper_half(v) {
+            // The driver's memory is never the 32 bits our function would take from it.
+            if winapi::vulkan_1::mapped_by_driver(v) {
+                eprintln!(
+                    "pe-interp: {}: argument {} is memory mapped by Vulkan ({v:#x}), which our functions can't reach yet (deusex-web issue 3571)",
+                    call.name,
+                    i + 1
+                );
+                std::process::exit(2);
+            }
             new |= 1 << i;
         }
     }
@@ -191,6 +204,31 @@ mod tests {
         assert!(!plain_upper_half(0xffff_ffff_7fff_ffff));
         assert!(!plain_upper_half(0x1_0000_0000));
         assert!(!plain_upper_half(0x0000_7fff_1234_5678));
+    }
+
+    /// Vulkan's functions take whole pointers: no line about their arguments, and no 32-bit
+    /// entry in their place.
+    #[test]
+    fn vulkan_rows() {
+        let rows: Vec<usize> = (0..winapi::BUILTIN_TABLE.len())
+            .filter(|&i| winapi::BUILTIN_TABLE[i].0.starts_with("vulkan-1::"))
+            .collect();
+        assert!(rows.len() > 600, "{}", rows.len());
+        for i in rows {
+            let call = &calls()[i];
+            assert_eq!(
+                (call.regs, call.state),
+                (0, Some(State64::Read)),
+                "{}",
+                call.name
+            );
+            assert!(winapi::BUILTIN_TABLE64[i].is_some());
+        }
+        // What vulkan-1.dll exports, and what only vkGetInstanceProcAddr finds.
+        let has = |n: &str| winapi::BUILTIN_TABLE.iter().any(|(b, _)| *b == n);
+        assert!(
+            has("vulkan-1::vkQueuePresentKHR") && has("vulkan-1::lookup::vkCmdDrawMeshTasksEXT")
+        );
     }
 
     /// Every name on the list is a builtin, and the list is sorted (it is searched).

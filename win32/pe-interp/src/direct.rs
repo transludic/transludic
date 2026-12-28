@@ -197,6 +197,7 @@ pub fn install(stubs: Vec<u32>) {
     if !ok || !winapi::program::set_memory_hooks(allocate, guarded) {
         stop("another engine is installed");
     }
+    winapi::vulkan_1::host_addresses();
 }
 
 /// The guest memory at the program's own addresses and at a high alias, ours.
