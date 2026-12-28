@@ -238,6 +238,53 @@ class Audit(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("a line this script doesn't read: 401010 401023 0f00e2 halts", err)
 
+    def test_a_form_with_a_vector_instructions_name_is_not_gated(self):
+        self.ir()
+        self.write("ir/steps.txt", "401010 40101b 670fb207 stops - direct lss eax,[bx]\n401010 401023 3ea5 stops - direct movsd\n")
+        self.write("data/00401000.raw", bytes(0x100))
+        rc, out, _ = self.audit()
+        self.assertEqual(rc, 1)
+        self.assertRegex(out, r"\n     Lss +1  at 0*40101b\n")  # (No note that a new translation helps: tc lowers other forms.)
+        self.assertRegex(out, r"\n     Movsd\(string\) +1  at 0*401023\n")
+        self.write("ir/steps.txt", "401010 40101b 660f58c1 no-sse - direct addpd xmm0,xmm1\n"
+                   "401010 401023 660ffac1 no-sse - direct psubd xmm0,xmm1\n")
+        self.assertRegex(self.audit()[1], r"gated:.* Psubd\(1\)")  # (MMX's name, SSE2's registers)
+        self.write("ir/t_401000.ll", "")
+        self.assertRegex(self.audit()[1], r"\n     Psubd +1  at 0*401023")  # (it never calls cpuid)
+
+    def long(self, body, gaps="401000 401009 Hlt\n"):
+        """A 64-bit crate of one function."""
+        self.write("src/generated.rs", "")
+        self.write("ir/lowered.txt", "# entry blocks instrs (tc IR mode, 64-bit)\n401000 5 7\n")
+        self.write("ir/unlowered.txt", "")
+        self.write("ir/gap_exits.txt", "# function at mnemonic (lowered; leaves with a translation gap)\n" + gaps)
+        self.write("ir/t_401000.ll", "declare i32 @tcir_long_trap(ptr, i32, i32)\n" + body)
+        return self.audit()
+
+    def test_64_bit_code(self):
+        end, trap = "  ret i64 38658904073\n", "  %t8_r = call i32 @tcir_long_trap(ptr %st, i32 {}, i32 4198432)\n"
+        rc, out, err = self.long(end + trap.format(0x80000003))
+        self.assertEqual((rc, err), (1, ""))
+        self.assertRegex(out, r"\n     Hlt +1  at 0*401009\n     Int3 +1  at 0*401020\n")
+        self.assertIn("1 functions lowered to IR, 1 with a trap", out)
+        self.assertRegex(self.long(trap.format(0xC000001D), "")[1], r"\n     Ud2 +1  at 0*401020\n")
+        self.assertIn("cpu reported: SSE2", self.long("  %r = call i64 @tcir_long_cpuid(ptr %st)\n", "")[1])
+        # A constant of the program's with the value of the 32-bit code's exits, and the function's return.
+        rc, out, err = self.long("  %v0_0 = or i64 0, 47244640256\n  ret i64 %e2_r\n", "")
+        self.assertEqual((rc, err), (0, ""))
+        for body, gaps, what in ((end, "", "ends at 401009, which"), (end, "401000 Hlt\n", "gap_exits.txt: a line this script doesn't read"),
+                                 ("  call i32 @tcir_long_trap(ptr %st, i32 %c, i32 9)\n", "", "1 traps, but only 0")):
+            rc, _, err = self.long(body, gaps)
+            self.assertEqual(rc, 2, what)
+            self.assertIn(what, err)
+        os.remove(os.path.join(self.dir, "ir/gap_exits.txt"))
+        self.assertEqual(self.audit()[0], 2)
+
+    def test_a_constant_of_the_programs_is_no_check_of_rewritten_code(self):
+        self.ir()
+        self.write("ir/t_401000.ll", CPUID_LL.format(1587) + "  %v0_0 = or i64 0, 47244640256\n")
+        self.assertEqual(self.audit()[0], 1)
+
     def test_port_strings_of_words_and_dwords(self):
         self.ir()
         code = bytearray(CODE)
