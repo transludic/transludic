@@ -82,7 +82,7 @@ fn possible(name: &str) -> bool {
     let yes = HOST_ADDRESSES.load(Relaxed);
     if !yes {
         log::error!(
-            "vulkan: {name} refused: this program's addresses aren't the host's (deusex-web issue 3571)"
+            "vulkan: {name} refused: this program's addresses aren't the host's (issue 3571)"
         );
     }
     yes

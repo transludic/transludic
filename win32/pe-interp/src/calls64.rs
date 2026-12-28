@@ -180,7 +180,7 @@ fn note(ctx: &Context, call: &Call) {
         }
         if winapi::vulkan_1::mapped_by_driver(v) {
             let what = format!(
-                "pe-interp: {}: argument {} is memory mapped by Vulkan ({v:#x}), which our functions can't reach yet (deusex-web issue 3571)",
+                "pe-interp: {}: argument {} is memory mapped by Vulkan ({v:#x}), which our functions can't reach yet (issue 3571)",
                 call.name,
                 i + 1
             );
