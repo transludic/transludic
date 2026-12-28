@@ -575,7 +575,7 @@ fn query_idle_cycle_time(ctx: &mut Context, group: u32, buf_len_ptr: u32, buf_pt
         super::set_last_error(24); // ERROR_BAD_LENGTH
         return false;
     }
-    let idle_cycles = crate::idle::clock_ns();
+    let idle_cycles = runtime::cycles(crate::idle::clock_ns()); // rdtsc's rate
     for i in 0..count {
         let off = buf_ptr.wrapping_add(i.saturating_mul(8));
         if !crate::guest::write_bytes(&mut ctx.memory, off, &idle_cycles.to_le_bytes()) {

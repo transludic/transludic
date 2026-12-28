@@ -93,7 +93,8 @@ fn video_memory_in(year: u32) -> u32 {
 /// What the main exe says about when it was built.
 #[derive(Debug, Default, PartialEq)]
 struct Program {
-    /// The file header's TimeDateStamp: seconds since 1970, UTC.
+    /// The file header's TimeDateStamp: seconds since 1970, UTC. 0 if the image says that its
+    /// stamps are no dates (`reproducible`).
     stamp: u32,
     /// PE32+.
     is_64_bit: bool,
@@ -134,11 +135,27 @@ impl Program {
             }
             // IMAGE_FILE_HEADER.TimeDateStamp; IMAGE_OPTIONAL_HEADER.Magic, .SizeOfImage (the
             // same offset in PE32 and PE32+).
-            Some((
-                u32_at(field(8)?)?,
-                u16_at(field(24)?)? == 0x20b,
-                u32_at(field(80)?)?,
-            ))
+            let stamp = u32_at(field(8)?)?;
+            let is_64_bit = u16_at(field(24)?)? == 0x20b;
+            let size = u32_at(field(80)?)?;
+            // .NumberOfRvaAndSizes, then .DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].
+            let count = field(24 + if is_64_bit { 108 } else { 92 })?;
+            let debug = || {
+                if u32_at(count)? <= 6 {
+                    return None;
+                }
+                let entry = count.checked_add(4 + 6 * 8)?;
+                let (rva, len) = (u32_at(entry)?, u32_at(entry.checked_add(4)?)?);
+                if rva.checked_add(len)? > size {
+                    return None;
+                }
+                image(rva, len as usize)
+            };
+            let stamp = match debug() {
+                Some(d) if reproducible(d) => 0,
+                _ => stamp,
+            };
+            Some((stamp, is_64_bit, size))
         };
         let Some((stamp, is_64_bit, size)) = headers() else {
             return Program::default();
@@ -154,6 +171,15 @@ impl Program {
         }
         program
     }
+}
+
+/// Whether a debug directory (whole IMAGE_DEBUG_DIRECTORY entries of 28 bytes) has an entry of
+/// type IMAGE_DEBUG_TYPE_REPRO: the linker's /Brepro, whose stamps are a hash of the contents.
+fn reproducible(debug: &[u8]) -> bool {
+    const REPRO: [u8; 4] = 16u32.to_le_bytes();
+    debug
+        .chunks_exact(28)
+        .any(|e| e.get(12..16) == Some(&REPRO))
 }
 
 /// The newest of Direct3D 8 and 9 that `image` names, or 0: its DLL or its create function, as an
@@ -217,7 +243,7 @@ mod tests_tsc_rate;
 
 #[cfg(test)]
 #[path = "kernel32/tests_program_year.rs"]
-mod tests_program_year;
+pub(crate) mod tests_program_year;
 
 /// What cpuid says the program runs on.
 pub(crate) struct Processor {

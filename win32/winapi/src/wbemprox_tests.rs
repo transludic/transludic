@@ -274,6 +274,23 @@ fn prey_chain() {
     });
 }
 
+/// AdapterRAM follows the program's year: 1024 MB for one of 1 January 2009.
+#[test]
+fn adapter_ram_of_a_2009_program() {
+    in_own_process(
+        concat!(module_path!(), "::adapter_ram_of_a_2009_program"),
+        || {
+            let (mut ctx, locator) = setup();
+            crate::cpu_info::tests_program_year::set_program(1_230_768_000);
+            let svc = services(&mut ctx, locator);
+            let (_, en) = enumerate(&mut ctx, svc, "Win32_VideoController", 1);
+            let obj = first_object(&mut ctx, en);
+            assert_eq!(get(&mut ctx, obj, "AdapterRAM", 0), 0);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(VAR), [3, 0, 1024 << 20, 0]);
+        },
+    );
+}
+
 /// The whole chain many times over in a 24 KB heap: the last Release frees each object. The
 /// string is the program's to free (as its VariantClear does).
 #[test]

@@ -23,7 +23,7 @@ fn the_retrace_port_has_its_own_clock() {
             set_tsc_state((1, last));
             let want = if retrace { 0x09 } else { 0x00 };
             assert_eq!(port_in(0x3da), want, "{last}");
-            assert_eq!(tsc_state(), (1, last));
+            assert_eq!(tsc_state().1, last);
             set_tsc_state((1, last));
             assert_eq!(rdtsc(), last + 1);
             assert_eq!(port_in(0x3ba), want, "{last}, after rdtsc");
@@ -31,16 +31,37 @@ fn the_retrace_port_has_its_own_clock() {
     });
 }
 
-/// A reading: the source on every 32nd call, never less than the last value plus 1.
+fn clocks(calls: u32, tsc: u64, port: u64) -> Clocks {
+    Clocks {
+        calls: calls.into(),
+        tsc: tsc.into(),
+        port: port.into(),
+    }
+}
+
+/// A reading of the source reaches both clocks: the next value of each is that time, and never
+/// less than its last value plus 1.
 #[test]
-fn readings_follow_the_source_and_never_go_back() {
-    assert_eq!(next_reading((0, 7), || 1000), (1, 1000));
-    assert_eq!(next_reading((1, 1000), || 5000), (2, 1001));
-    assert_eq!(next_reading((31, 1030), || 5000), (32, 1031));
-    assert_eq!(next_reading((32, 1031), || 5000), (33, 5000));
-    // The source went back, or stood still.
-    assert_eq!(next_reading((0, 5000), || 3000), (1, 5001));
-    assert_eq!(next_reading((0, 5000), || 5000), (1, 5001));
+fn a_reading_reaches_both_clocks_and_they_never_go_back() {
+    for (tsc, port, ns, want) in [
+        (7, 7, 1000, (3000, 1000)),
+        // The source is behind one or both, or where they are.
+        (5000, 7, 1000, (5001, 1000)),
+        (7, 5000, 1000, (3000, 5001)),
+        (5000, 5000, 1000, (5001, 5001)),
+        (3000, 1000, 1000, (3001, 1001)),
+        (2999, 999, 1000, (3000, 1000)),
+        (0, 0, 0, (1, 1)),
+    ] {
+        let c = clocks(1, tsc, port);
+        c.advance_to(ns, 3000);
+        assert_eq!((c.next(|c| &c.tsc), c.next(|c| &c.port)), want, "{ns}");
+        assert_eq!(c.calls.get(), 3);
+        assert_eq!(
+            (c.next(|c| &c.tsc), c.next(|c| &c.port)),
+            (want.0 + 1, want.1 + 1)
+        );
+    }
 }
 
 /// Nanoseconds to ticks: exact for every whole microsecond, rounded down between, the same as
@@ -68,7 +89,6 @@ fn ticks_at_each_rate() {
     assert_eq!(ticks(999, 1500), 1498);
     // Past what 64 bits hold it stays at the top.
     assert_eq!(ticks(u64::MAX, 3000), u64::MAX);
-    assert_eq!(next_reading((0, u64::MAX), || u64::MAX), (1, u64::MAX));
 }
 
 /// The ports' clock is restored from the ticks to the moment they were read at, whatever the rate.

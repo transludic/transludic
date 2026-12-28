@@ -696,8 +696,7 @@ static TSC: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 /// The next rdtsc reads the clock (winapi: Sleep, waits, GetMessage, clock queries).
 #[inline]
 pub fn tsc_resync() {
-    TSC_LAST.with(|c| c.set((0, c.get().1)));
-    PORT_LAST.with(|c| c.set((0, c.get().1)));
+    CLOCKS.with(|c| c.calls.set(0));
 }
 
 thread_local! {
@@ -730,28 +729,63 @@ pub fn set_tsc_frozen(on: bool) {
     TSC_FROZEN.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-thread_local! {
-    /// rdtsc: calls since the clock was last read, and the value returned last.
-    static TSC_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+/// This thread's clocks: the values rdtsc and port_ns returned last, and the number of calls of
+/// either since the source was last read.
+struct Clocks {
+    calls: std::cell::Cell<u32>,
+    /// In ticks of tsc_mhz().
+    tsc: std::cell::Cell<u64>,
+    /// In nanoseconds.
+    port: std::cell::Cell<u64>,
 }
 
-/// A clock's next state: (calls since the source was last read, the value returned last).
-/// The source is read on every 32nd call, and on the first after a wait or a clock query
-/// (winapi calls tsc_resync); calls in between advance the value by 1. So a counter stays
-/// monotonic, a wait between two reads (calibrating cycles per second against Sleep or
-/// QueryPerformanceCounter) is measured exactly, and straight-line code sees time pass slowly.
-/// Programs read the TSC constantly (UE1 brackets every stat-timed scope with it), and in a
-/// browser each clock read is a call out to performance.now(): ~6% of a Deus Ex frame.
-#[inline]
-fn next_reading((n, last): (u32, u64), source: impl FnOnce() -> u64) -> (u32, u64) {
-    let next = last.saturating_add(1);
-    let frozen = TSC_FROZEN.load(std::sync::atomic::Ordering::Relaxed);
-    let t = if n % 32 == 0 && !frozen {
-        source().max(next)
-    } else {
-        next
+thread_local! {
+    static CLOCKS: Clocks = const {
+        Clocks {
+            calls: std::cell::Cell::new(0),
+            tsc: std::cell::Cell::new(0),
+            port: std::cell::Cell::new(0),
+        }
     };
-    (n.wrapping_add(1), t)
+}
+
+impl Clocks {
+    /// The next value of `clock`, one of the two. The source is read on every 32nd call of
+    /// either, for both, and on the first after a wait or a clock query (winapi calls
+    /// tsc_resync); calls in between advance the value by 1. So a counter stays monotonic, a wait
+    /// between two reads (calibrating cycles per second against Sleep or QueryPerformanceCounter)
+    /// is measured exactly, a wait on a port's clock passes on the other too, and straight-line
+    /// code sees time pass slowly. Programs read the TSC constantly (UE1 brackets every stat-timed
+    /// scope with it), and in a browser each clock read is a call out to performance.now(): ~6% of
+    /// a Deus Ex frame.
+    #[inline]
+    fn next(&self, clock: impl Fn(&Clocks) -> &std::cell::Cell<u64>) -> u64 {
+        let n = self.calls.get();
+        if n % 32 == 0 {
+            self.read_source();
+        }
+        self.calls.set(n.wrapping_add(1));
+        let t = clock(self).get().wrapping_add(1);
+        clock(self).set(t);
+        t
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_source(&self) {
+        if !TSC_FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+            self.advance_to(source_ns(), tsc_mhz());
+        }
+    }
+
+    /// Each clock's next value is the time `ns`, if that is past what it returned last.
+    fn advance_to(&self, ns: u64, mhz: u32) {
+        let up_to = |clock: &std::cell::Cell<u64>, t: u64| {
+            clock.set(clock.get().max(t.saturating_sub(1)));
+        };
+        up_to(&self.tsc, ticks(ns, mhz));
+        up_to(&self.port, ns);
+    }
 }
 
 /// The platform's time in nanoseconds; 0 before it is installed.
@@ -785,6 +819,11 @@ fn ticks(ns: u64, mhz: u32) -> u64 {
         .saturating_add(ns % 1000 * mhz / 1000)
 }
 
+/// `ns` nanoseconds in cycles of the processor the program sees (tsc_mhz).
+pub fn cycles(ns: u64) -> u64 {
+    ticks(ns, tsc_mhz())
+}
+
 /// `ticks` of a `mhz` MHz counter in nanoseconds, rounded down.
 fn nanoseconds(ticks: u64, mhz: u32) -> u64 {
     let mhz = u64::from(mhz.max(1));
@@ -793,19 +832,10 @@ fn nanoseconds(ticks: u64, mhz: u32) -> u64 {
         .saturating_add(ticks % mhz * 1000 / mhz)
 }
 
-/// The time stamp counter. Its state (TSC_LAST) is in ticks.
+/// The time stamp counter.
 #[inline]
 pub fn rdtsc() -> u64 {
-    TSC_LAST.with(|c| {
-        let r = next_reading(c.get(), || ticks(source_ns(), tsc_mhz()));
-        c.set(r);
-        r.1
-    })
-}
-
-thread_local! {
-    /// port_ns's state, as TSC_LAST.
-    static PORT_LAST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+    CLOCKS.with(|c| c.next(|c| &c.tsc))
 }
 
 /// The time in nanoseconds for the emulated ports, whatever rate rdtsc counts at. It goes on
@@ -813,24 +843,23 @@ thread_local! {
 /// stands still (THESEUS_VCLOCK, set_tsc_frozen) sees it change.
 #[inline]
 fn port_ns() -> u64 {
-    PORT_LAST.with(|c| {
-        let r = next_reading(c.get(), source_ns);
-        c.set(r);
-        r.1
-    })
+    CLOCKS.with(|c| c.next(|c| &c.port))
 }
 
-/// This thread's rdtsc state (calls since the last clock read, the value returned last): saved
+/// This thread's rdtsc state (calls since the last clock read, the ticks returned last): saved
 /// with a replay corpus entry and restored before it runs (winapi replay.rs), so frozen-clock
 /// reads give the values they gave when it was captured.
 pub fn tsc_state() -> (u32, u64) {
-    TSC_LAST.with(|c| c.get())
+    CLOCKS.with(|c| (c.calls.get(), c.tsc.get()))
 }
 
 /// (The ports' clock starts at the same moment, so it too repeats from run to run.)
 pub fn set_tsc_state(v: (u32, u64)) {
-    TSC_LAST.with(|c| c.set(v));
-    PORT_LAST.with(|c| c.set((v.0, nanoseconds(v.1, tsc_mhz()))));
+    CLOCKS.with(|c| {
+        c.calls.set(v.0);
+        c.tsc.set(v.1);
+        c.port.set(nanoseconds(v.1, tsc_mhz()));
+    });
 }
 
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.
