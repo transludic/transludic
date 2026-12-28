@@ -216,6 +216,14 @@ fn callbacks() {
     same("callbacks");
 }
 
+/// "VkDebugUtilsMessengerCallbackDataEXT": pMessage is a null-terminated string, whoever sent the
+/// message. The loader's own come during vkCreateInstance; the program gives them to strlen,
+/// lstrlenA and sprintf, as a debug callback does.
+#[test]
+fn messages() {
+    same("messages");
+}
+
 /// The one difference is vk_host's, on purpose: the software driver has no depthBounds (feature
 /// 14), and creates the device without it (vk_host/so/tests/programs.rs, `refuse`).
 #[test]

@@ -7,7 +7,9 @@
 //! The driver's frames lie between the command and such a function, and nothing may unwind through
 //! them: a function of the program that doesn't return ends the run.
 
+use crate::low::Low;
 use core::ffi::{CStr, c_char, c_void};
+use core::mem::offset_of;
 use runtime::Context;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -118,6 +120,40 @@ fn call(f: u32, what: &str, args: &[u64]) -> Option<u64> {
             "the program's {what}, called by the driver, didn't return"
         )),
     }
+}
+
+/// As `call`, with copies in the program's memory: `places` has the arguments that point to them.
+/// `lost` says what the program misses when there is no room for them.
+fn call_with(
+    f: u32,
+    what: &str,
+    args: &mut [u64],
+    low: Low,
+    places: &[(usize, Option<usize>)],
+    lost: impl FnOnce() -> String,
+) -> Option<u64> {
+    let ctx = CALLING.get();
+    if ctx.is_null() {
+        skipped(what, &lost());
+        return None;
+    }
+    // SAFETY: as in `call`.
+    let Some(placed) = low.place(unsafe { &mut *ctx }) else {
+        log::error!(
+            "vulkan: no memory for the program's {what}, left out: {}",
+            lost()
+        );
+        return None;
+    };
+    for &(n, at) in places {
+        if let (Some(arg), Some(at)) = (args.get_mut(n), at) {
+            *arg = placed.address(at);
+        }
+    }
+    let result = call(f, what, args);
+    // SAFETY: as in `call`.
+    placed.free(unsafe { &mut *ctx });
+    result
 }
 
 /// `f`, a function here, under the type vk.xml's structures have for all.
@@ -244,7 +280,7 @@ unsafe extern "system" fn debug_report(
     user: *mut c_void,
 ) -> VkBool32 {
     let (f, user) = unsafe { theirs::<1>(user, 0) };
-    let args = [
+    let mut args = [
         u64::from(flags),
         kind as u64,
         object,
@@ -254,14 +290,60 @@ unsafe extern "system" fn debug_report(
         message as u64,
         user,
     ];
-    let result = call(f, "debug report callback", &args);
-    result.map_or_else(
-        || {
-            skipped("debug report callback", &unsafe { text(message) });
-            VK_FALSE
-        },
-        |r| r as u32,
-    )
+    let mut low = Low::default();
+    let places = unsafe { [(5, low.string(layer)), (6, low.string(message))] };
+    let lost = || unsafe { text(message) };
+    call_with(f, "debug report callback", &mut args, low, &places, lost)
+        .map_or(VK_FALSE, |r| r as u32)
+}
+
+/// A copy of a message's structure and what it points to.
+///
+/// # Safety
+/// `data` is valid.
+unsafe fn message(data: *const VkDebugUtilsMessengerCallbackDataEXT) -> (Low, Option<usize>) {
+    type Data = VkDebugUtilsMessengerCallbackDataEXT;
+    let mut low = Low::default();
+    let Some(at) = (unsafe { low.array(data, 1) }) else {
+        return (low, None);
+    };
+    let d = unsafe { &*data };
+    // (Each offset is within a copy.)
+    let field = |offset: usize| at.saturating_add(offset);
+    unsafe {
+        low.chain(at, d.pNext);
+        for (offset, p) in [
+            (offset_of!(Data, pMessageIdName), d.pMessageIdName),
+            (offset_of!(Data, pMessage), d.pMessage),
+        ] {
+            let to = low.string(p);
+            low.point(field(offset), to);
+        }
+        for (offset, p, n) in [
+            (
+                offset_of!(Data, pQueueLabels),
+                d.pQueueLabels,
+                d.queueLabelCount,
+            ),
+            (
+                offset_of!(Data, pCmdBufLabels),
+                d.pCmdBufLabels,
+                d.cmdBufLabelCount,
+            ),
+        ] {
+            let name = offset_of!(VkDebugUtilsLabelEXT, pLabelName);
+            low.named(field(offset), p, n, name, |l| l.pLabelName);
+        }
+        let name = offset_of!(VkDebugUtilsObjectNameInfoEXT, pObjectName);
+        low.named(
+            field(offset_of!(Data, pObjects)),
+            d.pObjects,
+            d.objectCount,
+            name,
+            |o| o.pObjectName,
+        );
+    }
+    (low, Some(at))
 }
 
 unsafe extern "system" fn debug_utils(
@@ -271,15 +353,10 @@ unsafe extern "system" fn debug_utils(
     user: *mut c_void,
 ) -> VkBool32 {
     let (f, user) = unsafe { theirs::<1>(user, 0) };
-    let args = [severity as u64, u64::from(kinds), data as u64, user];
-    let result = call(f, "debug messenger", &args);
-    result.map_or_else(
-        || {
-            skipped("debug messenger", &unsafe { text((*data).pMessage) });
-            VK_FALSE
-        },
-        |r| r as u32,
-    )
+    let mut args = [severity as u64, u64::from(kinds), data as u64, user];
+    let (low, at) = unsafe { message(data) };
+    let lost = || unsafe { text((*data).pMessage) };
+    call_with(f, "debug messenger", &mut args, low, &[(2, at)], lost).map_or(VK_FALSE, |r| r as u32)
 }
 
 unsafe extern "system" fn memory_report(
@@ -287,13 +364,21 @@ unsafe extern "system" fn memory_report(
     user: *mut c_void,
 ) {
     let (f, user) = unsafe { theirs::<1>(user, 0) };
-    if call(f, "device memory report callback", &[data as u64, user]).is_none() {
+    let mut low = Low::default();
+    let at = unsafe { low.array(data, 1) };
+    let lost = || {
         let (what, size) = unsafe { ((*data).r#type, (*data).size) };
-        skipped(
-            "device memory report callback",
-            &format!("event {what}, {size} bytes"),
-        );
-    }
+        format!("event {what}, {size} bytes")
+    };
+    let mut args = [data as u64, user];
+    call_with(
+        f,
+        "device memory report callback",
+        &mut args,
+        low,
+        &[(0, at)],
+        lost,
+    );
 }
 
 /// The record of a structure's one function.

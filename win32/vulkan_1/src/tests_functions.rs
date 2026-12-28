@@ -2,13 +2,13 @@
 //! the specification, "Memory Allocation" and "Debugging" (what the functions get and return);
 //! Microsoft's "x64 calling convention"; plans/VULKAN.md, step 4 on the direct run (threads of the
 //! driver's own, and functions that don't return).
-use crate::{abi::tests::called_in, win64};
+use crate::{abi::tests::called_in, functions::Program, win64};
 use core::ffi::c_void;
 use runtime::{Cont, ContFn, Context, RETURN_FROM_X86_ADDR32};
 use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use vk_host::{SLOTS, cmd, vk::*};
+use vk_host::{FunctionPointers, SLOTS, cmd, vk::*};
 
 const DEVICE: VkDevice = 0x40 as _;
 const USER: u64 = 0x1_2345_6789;
@@ -44,6 +44,8 @@ fn alone(name: &str, test: fn()) -> Output {
             "--nocapture",
         ])
         .env(CHILD, "1")
+        // (kernel32's state, for the process heap, starts SDL.)
+        .env("SDL_VIDEO_DRIVER", "dummy")
         .output()
         .unwrap()
 }
@@ -142,11 +144,80 @@ fn panics(_: &mut Context) -> Cont {
     std::panic::resume_unwind(Box::new(0))
 }
 
+/// What the program's functions read through 32-bit addresses, as ours do for it.
+static READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The low part of a pointer: the whole one is below 4 GB.
+fn low(p: u64) -> u32 {
+    u32::try_from(p).expect("an address that a function of ours takes")
+}
+fn pointer(ctx: &Context, at: u32) -> u32 {
+    low(ctx.memory.read::<u64>(at))
+}
+fn string(ctx: &Context, mut at: u32) -> String {
+    let mut s = Vec::new();
+    while at != 0 && ctx.memory.read::<u8>(at) != 0 {
+        s.push(ctx.memory.read::<u8>(at));
+        at += 1;
+    }
+    String::from_utf8(s).unwrap()
+}
+
+/// vulkan_core.h's layouts in 64-bit code.
+fn reads_message(ctx: &mut Context) -> Cont {
+    let d = low(ctx.cpu64.regs.r8);
+    let mut read = vec![
+        format!("id {}", ctx.memory.read::<i32>(d + 32)),
+        string(ctx, pointer(ctx, d + 24)),
+        string(ctx, pointer(ctx, d + 40)),
+    ];
+    for (count, size, name) in [(48, 40, 16), (64, 40, 16), (80, 40, 32)] {
+        let list = pointer(ctx, d + count + 8);
+        for i in 0..ctx.memory.read::<u32>(d + count) {
+            read.push(string(ctx, pointer(ctx, list + i * size + name)));
+        }
+    }
+    // VkDeviceAddressBindingCallbackDataEXT: baseAddress.
+    let next = pointer(ctx, d + 8);
+    if next != 0 {
+        read.push(format!("{:#x}", ctx.memory.read::<u64>(next + 24)));
+    }
+    READ.lock().unwrap().extend(read);
+    four(ctx)
+}
+fn reads_report(ctx: &mut Context) -> Cont {
+    let sp = ctx.cpu64.regs.rsp as u32;
+    let read = [48, 56].map(|n| string(ctx, pointer(ctx, sp + n)));
+    READ.lock().unwrap().extend(read);
+    eight(ctx)
+}
+fn reads_size(ctx: &mut Context) -> Cont {
+    let d = low(ctx.cpu64.regs.rcx);
+    let size = ctx.memory.read::<u64>(d + 32);
+    READ.lock().unwrap().push(format!("size {size:#x}"));
+    two(ctx)
+}
+
+/// `PROGRAM` with a process heap.
+fn with_heap() -> Context {
+    use winapi::{heap::Heap, kernel32};
+    kernel32::init_state(0x40_0000, 0..0);
+    kernel32::lock().process_heap = Heap::new(0xa000, 0x4000);
+    called_in(&PROGRAM)
+}
+
+fn heap_is_empty(ctx: &mut Context) {
+    use winapi::kernel32::{GetProcessHeap, HEAP_FLAGS, HeapAlloc};
+    let heap = GetProcessHeap(ctx);
+    // More than half of it: nothing else is left there.
+    assert_ne!(HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 0x3000), 0);
+}
+
 fn never(_: &mut Context) -> Cont {
     unreachable!("the command's return address: no test runs the program")
 }
 
-static PROGRAM: [(u32, ContFn); 10] = [
+static PROGRAM: [(u32, ContFn); 13] = [
     (0x4000, never),
     (0x5000, four),
     (0x5010, five),
@@ -156,6 +227,9 @@ static PROGRAM: [(u32, ContFn); 10] = [
     (0x5050, redirects),
     (0x5060, ends_its_thread),
     (0x5070, panics),
+    (0x5080, reads_message),
+    (0x5090, reads_report),
+    (0x50a0, reads_size),
     (RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
@@ -426,6 +500,7 @@ unsafe extern "system" fn create_messenger(
     // SAFETY: a structure of numbers and pointers.
     let mut data: VkDebugUtilsMessengerCallbackDataEXT = unsafe { std::mem::zeroed() };
     data.pMessage = c"from the driver".as_ptr();
+    data.messageIdNumber = -7;
     unsafe {
         let f = std::mem::transmute::<PFN_vkVoidFunction, Messenger>((*info).pfnUserCallback);
         let user = (*info).pUserData as usize;
@@ -444,7 +519,7 @@ fn messages_come_on_the_programs_threads_only() {
             cmd::vkCreateDebugUtilsMessengerEXT,
             create_messenger as *mut (),
         );
-        let mut ctx = called_in(&PROGRAM);
+        let mut ctx = with_heap();
         // SAFETY: a structure of numbers and pointers.
         let mut info: VkDebugUtilsMessengerCreateInfoEXT = unsafe { std::mem::zeroed() };
         info.pfnUserCallback = at(0x5000);
@@ -457,7 +532,8 @@ fn messages_come_on_the_programs_threads_only() {
         let got = got();
         assert_eq!(got.len(), 1);
         assert_eq!((got[0][0], got[0][1], got[0][3]), (0x1000, 1, USER));
-        assert_ne!(got[0][2], 0);
+        low(got[0][2]);
+        heap_is_empty(&mut ctx);
         assert_eq!(ANSWER.load(Relaxed), 0x7000);
         // The program's own structure isn't written to.
         assert_eq!(info.pfnUserCallback.map(|f| f as usize), Some(0x5000));
@@ -465,6 +541,139 @@ fn messages_come_on_the_programs_threads_only() {
     let line = "a thread of the driver's own calls the program's debug messenger";
     assert_eq!(log.matches(line).count(), 1, "{log}");
     assert!(log.contains("left out: from the driver"), "{log}");
+}
+
+/// "VkDebugUtilsMessengerCallbackDataEXT": the structure, its strings, its lists with their names
+/// and what is chained to it, all where functions with 32-bit addresses reach them.
+#[test]
+fn all_of_a_message_is_below_4_gb() {
+    unsafe extern "system" fn create(
+        _: VkInstance,
+        info: *const VkDebugUtilsMessengerCreateInfoEXT,
+        _: *const VkAllocationCallbacks,
+        _: *mut VkDebugUtilsMessengerEXT,
+    ) -> VkResult {
+        // SAFETY: structures of numbers and pointers.
+        unsafe {
+            let label = |name: &'static core::ffi::CStr| VkDebugUtilsLabelEXT {
+                pLabelName: name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let object = |name: *const core::ffi::c_char| VkDebugUtilsObjectNameInfoEXT {
+                pObjectName: name,
+                ..std::mem::zeroed()
+            };
+            let mut binding: VkDeviceAddressBindingCallbackDataEXT = std::mem::zeroed();
+            binding.sType = VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT;
+            binding.baseAddress = 0x7766_5544_3322_1100;
+            let queues = [label(c"queue 1"), label(c"queue 2")];
+            let buffers = [label(c"buffer")];
+            // An object without a name is allowed.
+            let objects = [
+                object(c"a".as_ptr()),
+                object(std::ptr::null()),
+                object(c"b".as_ptr()),
+            ];
+            let data = VkDebugUtilsMessengerCallbackDataEXT {
+                pNext: (&raw const binding).cast(),
+                pMessageIdName: c"id name".as_ptr(),
+                messageIdNumber: -7,
+                pMessage: c"text".as_ptr(),
+                queueLabelCount: 2,
+                pQueueLabels: queues.as_ptr(),
+                cmdBufLabelCount: 1,
+                pCmdBufLabels: buffers.as_ptr(),
+                objectCount: 3,
+                pObjects: objects.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let f = std::mem::transmute::<PFN_vkVoidFunction, Messenger>((*info).pfnUserCallback);
+            f(0x1000, 1, &data, (*info).pUserData);
+            // The driver's own is as it was.
+            assert_eq!(data.pMessage, c"text".as_ptr());
+        }
+        VK_SUCCESS
+    }
+    passes("all_of_a_message_is_below_4_gb", || {
+        install(cmd::vkCreateDebugUtilsMessengerEXT, create as *mut ());
+        let mut ctx = with_heap();
+        // SAFETY: a structure of numbers and pointers.
+        let mut info: VkDebugUtilsMessengerCreateInfoEXT = unsafe { std::mem::zeroed() };
+        info.pfnUserCallback = at(0x5080);
+        ctx.cpu64.regs.rdx = &raw const info as u64;
+        ctx.cpu64.regs.r8 = 0;
+        win64::vkCreateDebugUtilsMessengerEXT(&mut ctx);
+        let want = [
+            "id -7",
+            "id name",
+            "text",
+            "queue 1",
+            "queue 2",
+            "buffer",
+            "a",
+            "",
+            "b",
+            "0x7766554433221100",
+        ];
+        assert_eq!(*READ.lock().unwrap(), want);
+        heap_is_empty(&mut ctx);
+    });
+}
+
+/// No room in the program's memory: the message is left out, and the run goes on.
+#[test]
+fn a_message_without_room() {
+    let log = passes("a_message_without_room", || {
+        install(
+            cmd::vkCreateDebugUtilsMessengerEXT,
+            create_messenger as *mut (),
+        );
+        let mut ctx = with_heap();
+        heap_is_empty(&mut ctx); // (which fills it)
+        let heap = winapi::kernel32::GetProcessHeap(&mut ctx);
+        let none = winapi::kernel32::HEAP_FLAGS::empty();
+        while winapi::kernel32::HeapAlloc(&mut ctx, heap, none, 16) != 0 {}
+        // SAFETY: a structure of numbers and pointers.
+        let mut info: VkDebugUtilsMessengerCreateInfoEXT = unsafe { std::mem::zeroed() };
+        info.pfnUserCallback = at(0x5080);
+        ctx.cpu64.regs.rdx = &raw const info as u64;
+        ctx.cpu64.regs.r8 = 0;
+        win64::vkCreateDebugUtilsMessengerEXT(&mut ctx);
+        assert_eq!(ctx.cpu64.regs.rax, 0);
+        assert!(READ.lock().unwrap().is_empty());
+    });
+    let line = "no memory for the program's debug messenger, left out: from the driver";
+    assert!(log.contains(line), "{log}");
+}
+
+/// "VkDeviceMemoryReportCallbackDataEXT".
+#[test]
+fn a_memory_report() {
+    type Report =
+        unsafe extern "system" fn(*const VkDeviceMemoryReportCallbackDataEXT, *mut c_void);
+    passes("a_memory_report", || {
+        let mut ctx = with_heap();
+        // SAFETY: a structure of numbers and pointers.
+        let mut info: VkDeviceDeviceMemoryReportCreateInfoEXT = unsafe { std::mem::zeroed() };
+        info.sType = VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT;
+        info.pfnUserCallback = at(0x50a0);
+        info.pUserData = USER as usize as *mut c_void;
+        let program = Program::calling(&mut ctx);
+        // SAFETY: what a driver does with a structure that the program gave to vkCreateDevice.
+        unsafe {
+            let new = program
+                .VkDeviceDeviceMemoryReportCreateInfoEXT(cmd::vkCreateDevice, &raw const info);
+            let mut data: VkDeviceMemoryReportCallbackDataEXT = std::mem::zeroed();
+            data.size = 1 << 33;
+            let f =
+                std::mem::transmute::<PFN_vkVoidFunction, Report>((*new.unwrap()).pfnUserCallback);
+            f(&data, (*new.unwrap()).pUserData);
+        }
+        drop(program);
+        assert_eq!(*READ.lock().unwrap(), ["size 0x200000000"]);
+        assert_eq!(got()[0][1], USER);
+        heap_is_empty(&mut ctx);
+    });
 }
 
 /// VkDebugReportCallbackEXT's eight arguments, and its result, a VkBool32.
@@ -488,7 +697,7 @@ fn a_debug_report() {
     ) -> VkResult {
         unsafe {
             let f = std::mem::transmute::<PFN_vkVoidFunction, Report>((*info).pfnCallback);
-            let (layer, message) = (0x7f00_0000_0100u64 as _, 0x7f00_0000_0200u64 as _);
+            let (layer, message) = (c"layer".as_ptr(), c"message".as_ptr());
             let user = (*info).pUserData;
             let r = f(8, 9, 0x123_4567_89ab, 1 << 32, -5, layer, message, user);
             assert_eq!(r, VK_TRUE);
@@ -497,10 +706,10 @@ fn a_debug_report() {
     }
     passes("a_debug_report", || {
         install(cmd::vkCreateDebugReportCallbackEXT, create as *mut ());
-        let mut ctx = called_in(&PROGRAM);
+        let mut ctx = with_heap();
         // SAFETY: a structure of numbers and pointers.
         let mut info: VkDebugReportCallbackCreateInfoEXT = unsafe { std::mem::zeroed() };
-        info.pfnCallback = at(0x5030);
+        info.pfnCallback = at(0x5090);
         info.pUserData = USER as usize as *mut c_void;
         ctx.cpu64.regs.rdx = &raw const info as u64;
         ctx.cpu64.regs.r8 = 0;
@@ -509,7 +718,9 @@ fn a_debug_report() {
         assert_eq!(got.len(), 1);
         // The upper half of an INT32's slot means nothing.
         got[0][4] &= 0xffff_ffff;
-        let (layer, message) = (0x7f00_0000_0100, 0x7f00_0000_0200);
+        assert_eq!(*READ.lock().unwrap(), ["layer", "message"]);
+        heap_is_empty(&mut ctx);
+        let (layer, message) = (got[0][5], got[0][6]);
         let code = 0xffff_fffb;
         assert_eq!(
             got[0],
