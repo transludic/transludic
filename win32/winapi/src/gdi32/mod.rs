@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::LockedState};
 
+pub(crate) mod anydepth;
 mod bitmap;
 pub use bitmap::*;
 mod blends;
@@ -422,6 +423,12 @@ mod pen_dash;
 mod scan_fill;
 mod stroke;
 #[cfg(test)]
+mod tests_blit_depths;
+#[cfg(all(test, feature = "x64"))]
+mod tests_blit_depths_x64;
+#[cfg(test)]
+mod tests_blit_sinks;
+#[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
 mod tests_char_dimensions;
@@ -447,6 +454,8 @@ mod tests_far_dashes;
 mod tests_fix_brush_org;
 #[cfg(test)]
 mod tests_font_conformance;
+#[cfg(all(test, feature = "x64"))]
+mod tests_gamma_ramp_x64;
 #[cfg(test)]
 mod tests_gdi_misc_apis;
 #[cfg(test)]

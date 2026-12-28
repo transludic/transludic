@@ -782,6 +782,7 @@ fn error_to_status(error: u32) -> u32 {
         80 | 183 => 0xc000_0035, // ERROR_FILE_EXISTS/ALREADY_EXISTS: STATUS_OBJECT_NAME_COLLISION
         87 => 0xc000_000d,       // ERROR_INVALID_PARAMETER: STATUS_INVALID_PARAMETER
         123 => 0xc000_0033,      // ERROR_INVALID_NAME: STATUS_OBJECT_NAME_INVALID
+        1224 => 0xc000_0243,     // ERROR_USER_MAPPED_FILE: STATUS_USER_MAPPED_FILE
         _ => 0xc000_0001,        // STATUS_UNSUCCESSFUL
     }
 }
@@ -1359,6 +1360,32 @@ fn open_reserved(
     {
         super::set_last_error(32); // ERROR_SHARING_VIOLATION
         return crate::HANDLE::invalid();
+    }
+    // What the file's mappings and views keep from an open, and delete-on-close of a read-only
+    // file, before anything is copied up or truncated.
+    if let Some(key) = &share_key
+        && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
+    {
+        let refusal = super::k32file3::open_refusal(
+            key,
+            super::share::writes_data(share_access),
+            share.is_some_and(|s| s & 2 != 0), // FILE_SHARE_WRITE
+            replaces,
+            dwFlagsAndAttributes & 0x0400_0000 != 0, // FILE_FLAG_DELETE_ON_CLOSE
+        )
+        .or_else(|| {
+            // Wine's tests: dlls/kernel32/tests/file.c test_file_readonly_access 6325-6332.
+            let read_only = dwFlagsAndAttributes & 0x0400_0000 != 0
+                && super::wide::read_only_attr(&resolve_path(name)) != 0;
+            read_only.then_some((5, "delete-on-close of a read-only file"))
+        });
+        if let Some((code, why)) = refusal
+            && host::fs::exists(&resolve_path(name))
+        {
+            super::share::log_refusal(name, code, why);
+            super::set_last_error(code);
+            return crate::HANDLE::invalid();
+        }
     }
     // (A copy-up is taken back if the open then fails: issue 1274.)
     let mut copy_up = None;
@@ -2641,7 +2668,9 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
 // Wine: server/fd.c inode_destroy, unlink_closed_fd
 fn run_delete_on_close(real: &std::path::Path, path: &std::path::Path) {
     let ov_shadow = overlay().and_then(|ov| shadow(ov, initial_cwd(), real));
-    let _ = super::wide::unlink_resolved(real, ov_shadow.as_deref(), path);
+    if super::wide::unlink_resolved(real, ov_shadow.as_deref(), path).is_ok() {
+        super::share::moved(real, None);
+    }
     super::change::notify(path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
 }
 
