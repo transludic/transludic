@@ -398,7 +398,7 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;
-pub use dllexport::{ABIReturn, FromABIParam};
+pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr};
 pub use handle::{HANDLE, Handles};
 // The type of the public `kernel32::State::process_heap` (com::new_object allocates from it).
 pub use heap::Heap;
