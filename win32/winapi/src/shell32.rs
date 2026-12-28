@@ -175,7 +175,15 @@ pub fn ShellExecuteW(
 // Wine: dlls/shell32/shlexec.c ShellExecuteExA
 #[win32_derive::dllexport]
 pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
-    const SHELLEXECUTEINFO_MIN: u32 = 60;
+    // SHELLEXECUTEINFOA's size and the places of lpFile, hInstApp and hProcess: 112 bytes and
+    // 8-byte pointers and handles in a 64-bit program.
+    let (size, lp_file_at, inst_app_at, process_at): (u32, usize, u32, u32) = if ctx.cpu.long_mode()
+    {
+        (112, 24, 56, 104)
+    } else {
+        (60, 16, 32, 56)
+    };
+    let pointer = crate::guest::ptr_size(ctx) as usize;
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const SE_ERR_FNF: u32 = 2;
     const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -185,7 +193,8 @@ pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(header) = crate::guest::user_bytes(&ctx.memory, pExecInfo, 20) else {
+    let header_len = lp_file_at.saturating_add(pointer);
+    let Some(header) = crate::guest::user_bytes(&ctx.memory, pExecInfo, header_len) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
@@ -195,38 +204,37 @@ pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
             .and_then(|s| <[u8; 4]>::try_from(s).ok())
             .map(u32::from_le_bytes)
     };
-    let (Some(cb_size), Some(f_mask), Some(lp_file)) = (read_u32(0), read_u32(4), read_u32(16))
-    else {
+    let (Some(cb_size), Some(f_mask), Some(lp_file), Some(lp_file_high)) = (
+        read_u32(0),
+        read_u32(4),
+        read_u32(lp_file_at),
+        if pointer == 8 {
+            read_u32(lp_file_at.saturating_add(4))
+        } else {
+            Some(0)
+        },
+    ) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    if cb_size < SHELLEXECUTEINFO_MIN
-        || crate::guest::user_bytes(&ctx.memory, pExecInfo, SHELLEXECUTEINFO_MIN as usize).is_none()
-    {
+    if cb_size < size || crate::guest::user_bytes(&ctx.memory, pExecInfo, size as usize).is_none() {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let file = if lp_file == 0 {
+    let file = if lp_file == 0 && lp_file_high == 0 {
         String::new()
     } else {
-        let Some(s) = read_user_cstr(&ctx.memory, lp_file) else {
+        // An address above 4 GB is none of ours.
+        let Some(s) = read_user_cstr(&ctx.memory, lp_file).filter(|_| lp_file_high == 0) else {
             crate::guest::bad_pointer("ShellExecuteExA", lp_file);
             return false;
         };
         s
     };
     let _ = shell_execute_refused(&file);
-    crate::guest::write_user(
-        &mut ctx.memory,
-        pExecInfo.wrapping_add(32),
-        &SE_ERR_FNF.to_le_bytes(),
-    );
+    crate::guest::write_ptr(ctx, pExecInfo.wrapping_add(inst_app_at), SE_ERR_FNF.into());
     if f_mask & SEE_MASK_NOCLOSEPROCESS != 0 {
-        crate::guest::write_user(
-            &mut ctx.memory,
-            pExecInfo.wrapping_add(56),
-            &0u32.to_le_bytes(),
-        );
+        crate::guest::write_ptr(ctx, pExecInfo.wrapping_add(process_at), 0);
     }
     crate::kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
     false
@@ -475,6 +483,83 @@ fn sh_get_file_info(
     1
 }
 
+/// SHGetFileInfo for a 64-bit program, whose SHFILEINFO has an 8-byte hIcon: the members after
+/// it are 4 bytes further on, and the whole is 360 (A) or 696 (W) bytes. The work is done on a
+/// 32-bit SHFILEINFO holding the program's values, and the members it changed are copied back.
+/// Recording: gdi32/testdata/layouts3.w64.wine.txt, "SHFILEINFOA", "SHFILEINFOW".
+fn sh_get_file_info64(
+    ctx: &mut Context,
+    path: u32,
+    attributes: u32,
+    psfi: u32,
+    cb: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 {
+    if psfi == 0 {
+        return sh_get_file_info(ctx, path, attributes, psfi, cb, flags, wide);
+    }
+    // sizeof in a 64-bit and a 32-bit program, and szTypeName's place in the latter.
+    let (size64, size32, type_at): (u32, u32, usize) = if wide {
+        (696, 692, 532)
+    } else {
+        (360, 352, 272)
+    };
+    let Some(theirs) = crate::guest::bytes(&ctx.memory, psfi, size64 as usize) else {
+        crate::guest::bad_pointer("SHGetFileInfo", psfi);
+        return 0;
+    };
+    let mut before = theirs.get(..4).unwrap_or_default().to_vec();
+    before.extend_from_slice(
+        theirs
+            .get(8..(size32 as usize).saturating_add(4))
+            .unwrap_or_default(),
+    );
+    let Some(scratch) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, size32)
+    else {
+        return 0;
+    };
+    let mut ret = 0;
+    if crate::guest::write_bytes(&mut ctx.memory, scratch, &before) {
+        let cb32 = if cb >= size64 {
+            size32
+        } else {
+            cb.min(size32.saturating_sub(1))
+        };
+        ret = sh_get_file_info(ctx, path, attributes, scratch, cb32, flags, wide);
+        let after = crate::guest::bytes(&ctx.memory, scratch, size32 as usize)
+            .unwrap_or_default()
+            .to_vec();
+        // hIcon (8 bytes there), iIcon, dwAttributes, szDisplayName, szTypeName.
+        for (from, to) in [
+            (0, 4),
+            (4, 8),
+            (8, 12),
+            (12, type_at),
+            (type_at, size32 as usize),
+        ] {
+            let new = after.get(from..to).unwrap_or_default();
+            if new.is_empty() || before.get(from..to) == Some(new) {
+                continue;
+            }
+            let mut new = new.to_vec();
+            let at = if from == 0 {
+                new.resize(8, 0);
+                0
+            } else {
+                (from as u32).saturating_add(4)
+            };
+            crate::guest::write_bytes(&mut ctx.memory, psfi.wrapping_add(at), &new);
+        }
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, scratch);
+    ret
+}
+
 // Wine: dlls/shell32/shell32_main.c SHGetFileInfoA
 #[win32_derive::dllexport]
 pub fn SHGetFileInfoA(
@@ -485,7 +570,12 @@ pub fn SHGetFileInfoA(
     cbFileInfo: u32,
     uFlags: u32,
 ) -> u32 {
-    sh_get_file_info(
+    let get = if ctx.cpu.long_mode() {
+        sh_get_file_info64
+    } else {
+        sh_get_file_info
+    };
+    get(
         ctx,
         pszPath,
         dwFileAttributes,
@@ -506,7 +596,12 @@ pub fn SHGetFileInfoW(
     cbFileInfo: u32,
     uFlags: u32,
 ) -> u32 {
-    sh_get_file_info(
+    let get = if ctx.cpu.long_mode() {
+        sh_get_file_info64
+    } else {
+        sh_get_file_info
+    };
+    get(
         ctx,
         pszPath,
         dwFileAttributes,
@@ -856,7 +951,7 @@ pub fn SHGetKnownFolderPath(
                 "shell32",
                 "SHGetKnownFolderPath: a folder other than Saved Games, Documents, Local and Roaming AppData is ERROR_FILE_NOT_FOUND (Wine knows them all)"
             );
-            ctx.memory.write::<u32>(ppszPath, 0);
+            crate::guest::write_ptr(ctx, ppszPath, 0);
             return 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
         }
     };
@@ -873,11 +968,11 @@ pub fn SHGetKnownFolderPath(
             .process_heap
             .try_alloc(&mut ctx.memory, n)
     }) else {
-        ctx.memory.write::<u32>(ppszPath, 0);
+        crate::guest::write_ptr(ctx, ppszPath, 0);
         return 0x8007_000e; // E_OUTOFMEMORY
     };
     crate::guest::write_bytes(&mut ctx.memory, buf, &bytes);
-    ctx.memory.write::<u32>(ppszPath, buf);
+    crate::guest::write_ptr(ctx, ppszPath, buf.into());
     0 // S_OK
 }
 
@@ -906,7 +1001,7 @@ fn extract_icon_ex(
     let count_only = arrays == [0, 0];
     if n_icons != 0 {
         for array in arrays.into_iter().filter(|&a| a != 0) {
-            if !crate::guest::write_user(&mut ctx.memory, array, &0u32.to_le_bytes()) {
+            if !crate::guest::write_ptr(ctx, array, 0) {
                 crate::guest::bad_pointer("ExtractIconEx", array);
                 return 0;
             }
@@ -949,7 +1044,7 @@ fn extract_icon_ex(
     );
     let icon = crate::user32::LoadIconA(ctx, 0, crate::Ptr::new(32512));
     for array in arrays.into_iter().filter(|&a| a != 0) {
-        crate::guest::write_user(&mut ctx.memory, array, &icon.to_le_bytes());
+        crate::guest::write_ptr(ctx, array, icon.into());
     }
     1
 }
@@ -1155,6 +1250,9 @@ pub fn SHBrowseForFolderA(_ctx: &mut Context, lpbi: u32) -> u32 {
 #[path = "shell32_browse_tests.rs"]
 mod browse_tests;
 
+#[cfg(test)]
+mod tests_w64;
+
 /// Tag placed inside `SHITEMID::abID` by `SHGetSpecialFolderLocation` so `SHGetPathFromIDList*`
 /// can decode the file-system path cleanly while still being a valid `ITEMIDLIST` terminated by a
 /// zero `cb` word and freed via `IMalloc::Free` / `CoTaskMemFree`.
@@ -1229,7 +1327,7 @@ pub fn SHGetSpecialFolderLocation(
     if ppidl == 0 {
         return E_INVALIDARG;
     }
-    if !crate::guest::write_user(&mut ctx.memory, ppidl, &0u32.to_le_bytes()) {
+    if !crate::guest::write_ptr(ctx, ppidl, 0) {
         crate::guest::bad_pointer("SHGetSpecialFolderLocation", ppidl);
         return E_INVALIDARG;
     }
@@ -1270,7 +1368,7 @@ pub fn SHGetSpecialFolderLocation(
         crate::ole32::CoTaskMemFree(ctx, buf);
         return E_OUTOFMEMORY;
     }
-    let _ = crate::guest::write_user(&mut ctx.memory, ppidl, &buf.to_le_bytes());
+    let _ = crate::guest::write_ptr(ctx, ppidl, buf.into());
     0 // S_OK
 }
 
