@@ -130,6 +130,7 @@ DrawState text ab: 16, error deadbeef
 DrawState text ab disabled: 1, error deadbeef
 DrawState text ab mono: 1, error deadbeef
 DrawState text ab union: 1, error deadbeef
+DrawState NULL dc, disabled: 0, error 6
 SetMenuDefaultItem id 10, two items have it: 1, error deadbeef
   state of item 0: 1000
   state of item 1: 1000
@@ -164,6 +165,7 @@ IsAccelerator 'a' FALT, WM_SYSKEYDOWN F5, bit 29: 0 cmd 5555
 IsAccelerator 'a' FALT, WM_SYSKEYDOWN F5, bit 29, Alt down: 0 cmd 5555
 IsAccelerator 'a' FALT, WM_SYSCHAR F5: 0 cmd 5555
 IsAccelerator 'a' FALT, WM_CHAR A: 0 cmd 5555
+OleDuplicateData CF_ENHMETAFILE: copied 1, another handle 1, type 13
 SetLayeredWindowAttributes: 1, error deadbeef
 UpdateLayeredWindow after the attributes: 0, error 57
 SetLayeredWindowAttributes: 1, error deadbeef

@@ -322,6 +322,34 @@ fn a_text_in_a_special_look_gives_true_not_its_height() {
 }
 
 #[test]
+fn a_drawing_without_a_dc_fails_before_the_callback() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_drawing_without_a_dc_fails_before_the_callback"
+        ),
+        || {
+            let ctx = &mut process();
+            let called = Rc::new(RefCell::new(0));
+            let c = called.clone();
+            ON_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |ctx, _, _| {
+                    *c.borrow_mut() += 1;
+                    ctx.cpu.regs.eax = 1;
+                }))
+            });
+            SetLastError(ctx, 0xdead_beef);
+            let (none, no_dc) = (HANDLE::null(), HDC::null());
+            let (data, more) = (Uptr(5), Uptr(6));
+            let got = DrawStateA(ctx, no_dc, none, CALLBACK_5, data, more, 3, 2, 9, 8, 0x20);
+            // (The row has no callback line before it.)
+            assert_eq!(*called.borrow(), 0, "the callback was called");
+            assert_eq!(answer(ctx, got), row(REV, "DrawState NULL dc, disabled"));
+        },
+    );
+}
+
+#[test]
 fn every_item_with_the_id_becomes_a_default_item() {
     in_own_process(
         concat!(

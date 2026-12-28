@@ -1,5 +1,5 @@
 // provenance: clean (recorded rows of a review probe, user32/testdata/doom_rev_gui.wine.txt)
-//! IsAccelerator and CoDisconnectObject against further recorded rows:
+//! IsAccelerator, CoDisconnectObject and OleDuplicateData against further recorded rows:
 //! "# ole32: build_module Loaded L"C:\\windows\\system32\\ole32.dll" ...: builtin".
 
 use std::cell::RefCell;
@@ -117,6 +117,32 @@ fn an_objects_own_marshalers_result_is_returned() {
                 let label = format!("CoDisconnectObject, IMarshal says {label}");
                 assert_eq!(format!("{hr:x}"), row(REV, &label), "{label}");
             }
+        },
+    );
+}
+
+#[test]
+fn an_enhanced_metafile_is_copied() {
+    use crate::gdi32::{
+        CloseEnhMetaFile, CreateEnhMetaFileA, GetObjectType, HDC, HGDIOBJ, Rectangle,
+    };
+    const CF_ENHMETAFILE: u32 = 14;
+    in_own_process(
+        concat!(module_path!(), "::an_enhanced_metafile_is_copied"),
+        || {
+            let ctx = &mut process();
+            let dc = CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
+            Rectangle(ctx, dc, 0, 0, 5, 5);
+            let source = CloseEnhMetaFile(ctx, dc).to_raw();
+            assert_ne!(source, 0, "setup: the metafile");
+            let copy = OleDuplicateData(ctx, source, CF_ENHMETAFILE, 0);
+            let kind = GetObjectType(ctx, HGDIOBJ::from_raw(copy));
+            let got = format!(
+                "copied {}, another handle {}, type {kind}",
+                u32::from(copy != 0),
+                u32::from(copy != source),
+            );
+            assert_eq!(got, row(REV, "OleDuplicateData CF_ENHMETAFILE"));
         },
     );
 }
