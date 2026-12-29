@@ -496,6 +496,8 @@ mod tests_sync_open;
 #[cfg(test)]
 mod tests_sysproc;
 #[cfg(test)]
+mod tests_teb64_fields;
+#[cfg(test)]
 mod tests_teb_openthread;
 #[cfg(test)]
 mod tests_teblocale;
