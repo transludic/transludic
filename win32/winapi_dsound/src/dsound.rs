@@ -2003,6 +2003,9 @@ pub fn try_create8(ctx: &mut Context) -> Result<u32, u32> {
 
 /// CoCreateInstance handler for DirectSound classes, registered in `crate::com_classes`.
 // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
+// Wine: CoCreateInstanceEx -> dsound's DSCF_CreateInstance: an outer unknown
+// CLASS_E_NOAGGREGATION; IUnknown, IDirectSound, (DirectSound8's class) IDirectSound8,
+// else E_NOINTERFACE.
 pub fn com_create_instance(
     ctx: &mut Context,
     _rclsid: u32,
@@ -2017,6 +2020,7 @@ pub fn com_create_instance(
     const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
     const IID_IDIRECTSOUND8: u128 = 0xc50a7e93_f395_4834_9ef6_7fa99de50966;
 
+    // Wine: dlls/dsound/duplex.c DSOUND_FullDuplexCreate, through the same factory.
     if clsid == crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX {
         if pUnkOuter != 0 {
             ctx.memory.write::<u32>(ppv, 0);
@@ -2041,6 +2045,11 @@ pub fn com_create_instance(
         ctx.memory.write::<u32>(ppv, 0);
         return Some(0x8000_4002); // E_NOINTERFACE
     }
+    // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
+    // DirectSound8's class makes a DirectSound8 object (its vtable has IDirectSound8's
+    // methods), as DirectSoundCreate8 does. Was: an IDirectSound for both, so a program
+    // calling VerifyCertification through it jumped past the vtable (dsound8.c).
+    // Wine: dlls/dsound/dsound_main.c DSCF_CreateInstance -> IDirectSoundImpl_Create(.., TRUE)
     let res = if ds8 {
         try_create8(ctx)
     } else {

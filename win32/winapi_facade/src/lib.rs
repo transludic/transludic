@@ -69,6 +69,20 @@ pub fn load_x64(exe: &runtime::EXEData) -> runtime::Context {
     winapi_core::load_x64(exe)
 }
 
+/// Loads and starts a single-image program (its main.rs calls this). The core's `run` calls the
+/// core's own `load`, which knows nothing of the leaf crates (H628, issue 3784).
+pub fn run(exe: &runtime::EXEData) {
+    install_leaf_hooks();
+    winapi_core::run(exe);
+}
+
+/// `run` for a 64-bit program.
+#[cfg(feature = "x64")]
+pub fn run_x64(exe: &runtime::EXEData) {
+    install_leaf_hooks();
+    winapi_core::run_x64(exe);
+}
+
 /// Whether a builtin ("dll::func") is one that a 32-bit program must not find: functions only
 /// 64-bit Windows exports (WIN64_ONLY), and vulkan-1's, which have 64-bit entries only.
 pub fn win64_only(key: &str) -> bool {
@@ -801,6 +815,8 @@ mod wtrace_replay {
 
 #[cfg(test)]
 mod no_guest_write_tests;
+#[cfg(test)]
+mod run_hooks_tests;
 
 #[cfg(test)]
 mod do_nothing_logged_facade_tests {
@@ -928,6 +944,7 @@ mod leaf_integration_tests {
                 let mut ctx = winapi_core::test_util::context();
                 crate::kernel32::init_state(0, 0..0);
                 crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                // Each class's interfaces, by the DLL CLASS_DLLS names.
                 let ifaces = |dll: &str| -> &[&[&str]] {
                     match dll {
                         "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
@@ -1026,6 +1043,13 @@ mod leaf_integration_tests {
         }
     }
 
+    /// Shared two-thread H101 regression test body:
+    /// Thread 1 calls `IDirectDrawSurface::Flip`, which calls `dsound::pump` -> `run_audio_timers` ->
+    /// guest `timeSetEvent` callback. The callback blocks until Thread 2 completes a `ddraw` call
+    /// (`IDirectDraw::GetCaps`). Holding `ddraw::API_LOCK` across `dsound::pump` deadlocks both
+    /// parallel mode (Thread 2 blocked on `API_LOCK`) and turn-taking mode (callback hands over the
+    /// turn inside `WaitForSingleObject`, Thread 2 blocks on `API_LOCK` without handing the turn
+    /// back), and panics `lock_audit::assert_none_held` on `guest_enter`.
     fn run_h101_flip_timer_ddraw_test(parallel: bool) {
         use std::sync::{
             Arc,
@@ -1037,6 +1061,7 @@ mod leaf_integration_tests {
         use winapi_core::ddraw::{IDirectDraw, IDirectDrawSurface};
         use winapi_core::test_util::{CALLBACK_5, ON_CALLBACK, context, push_call};
 
+        // Hang guard in case a regression deadlocks either mode.
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(15));
             eprintln!("H101 test deadlocked (parallel={parallel})");
@@ -1091,6 +1116,7 @@ mod leaf_integration_tests {
         ctx.thread_id = 1;
         ctx.cpu.regs.fs_base = 0x1000;
 
+        // 1. DirectDraw exclusive flip chain (primary + back buffer).
         let hwnd = crate::user32::create_host_window("h101", 640, 480).to_raw();
         assert_eq!(
             call_stdcall(
@@ -1131,6 +1157,8 @@ mod leaf_integration_tests {
         let primary = ctx.memory.read::<u32>(out);
         assert_ne!(primary, 0);
 
+        // 2. Live DirectSound secondary buffer so `dsound::pump` enters the mixing loop and calls
+        //    `winmm::run_audio_timers(ctx)`.
         let ds_out = 0x30300u32;
         assert_eq!(crate::dsound::DirectSoundCreate(&mut ctx, 0, ds_out, 0), 0);
         let ds = ctx.memory.read::<u32>(ds_out);
@@ -1154,6 +1182,7 @@ mod leaf_integration_tests {
             0
         );
 
+        // 3. Events synchronizing the timer callback (Thread 1 inside Flip) and Thread 2's ddraw call.
         let ev_in_cb = crate::kernel32::CreateEventA(
             &mut ctx,
             crate::Ptr::new(0),
@@ -1171,6 +1200,8 @@ mod leaf_integration_tests {
         assert_ne!(ev_in_cb.to_raw(), 0);
         assert_ne!(ev_ddraw_done.to_raw(), 0);
 
+        // 4. Register a periodic multimedia timer and run one tick so it marks itself as an audio
+        //    timer (just like a game mixer calling GetCurrentPosition/Lock on DirectSoundBuffer).
         let timer_id = crate::winmm::timeSetEvent(&mut ctx, 1, 0, CALLBACK_5, 0, 1);
         assert_ne!(timer_id, 0);
 
@@ -1182,8 +1213,11 @@ mod leaf_integration_tests {
             *slot.borrow_mut() = Some(Box::new(move |cb_ctx, _addr, _args| {
                 let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
+                    // First tick: touch dsound so winmm tags this timer as `audio = true`.
                     crate::winmm::mark_audio_timer();
                 } else if n == 2 {
+                    // Second tick (triggered inside Flip -> dsound::pump -> run_audio_timers):
+                    // wake Thread 2 and block until Thread 2's ddraw call returns!
                     assert!(crate::kernel32::SetEvent(cb_ctx, ev_in_cb));
                     let w = crate::kernel32::WaitForSingleObject(cb_ctx, ev_ddraw_done, 5000);
                     assert_eq!(w, 0, "timer callback timed out waiting for Thread 2 ddraw");
@@ -1197,6 +1231,8 @@ mod leaf_integration_tests {
             crate::winmm::run_timers(&mut ctx);
         }
 
+        // 5. Spawn Thread 2: wait for Thread 1 to enter Flip's timer callback, run a real ddraw call
+        //    (`IDirectDraw::GetCaps_stdcall`), then signal Thread 1 to finish the callback and Flip.
         let ticket = crate::gil::thread_created();
         let wmem = mem.unsafe_clone();
         let worker_ok = Arc::new(AtomicBool::new(false));
@@ -1216,6 +1252,8 @@ mod leaf_integration_tests {
                     let w = crate::kernel32::WaitForSingleObject(&mut wctx, ev_in_cb, 5000);
                     assert_eq!(w, 0, "Thread 2 timed out waiting for Flip timer callback");
 
+                    // Calling ddraw while Thread 1 is blocked inside Flip's dsound::pump timer
+                    // callback:
                     let hr =
                         call_stdcall(&mut wctx, sp, IDirectDraw::GetCaps_stdcall, &[dd, caps, 0]);
                     assert_eq!(hr, DD::OK as u32);
@@ -1225,6 +1263,8 @@ mod leaf_integration_tests {
             });
         });
 
+        // 6. Thread 1 runs Flip as guest code (releasing WINAPI_GIL in parallel mode; holding turn
+        //    in turn-taking mode).
         crate::gil::as_guest(|| {
             let hr = call_stdcall(
                 &mut ctx,
@@ -1241,6 +1281,7 @@ mod leaf_integration_tests {
             if parallel {
                 worker.join().unwrap();
             } else {
+                // In turn mode, hand over the turn so Thread 2 can finish `thread_body` and exit.
                 crate::gil::blocking(|| worker.join().unwrap());
             }
         });
@@ -1296,6 +1337,8 @@ mod msvcrt_facade_tests {
                 "no builtin msvcrt::{rust}"
             );
         }
+        // pe-interp binds imports through winapi's builtin table (issue 0581): the raw
+        // builtin must be listed there, as RaiseException is.
         assert!(crate::export_kind("msvcrt::_CxxThrowException").is_some());
     }
 
@@ -1311,6 +1354,7 @@ mod msvcrt_facade_tests {
             "__lconv_init",
             "localeconv",
         ] {
+            // Every name is a builtin; exported_in says which runtimes list it.
             assert!(crate::export_kind(&format!("msvcrt::{n}")).is_some(), "{n}");
         }
     }

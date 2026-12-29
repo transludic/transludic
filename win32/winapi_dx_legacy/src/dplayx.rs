@@ -2233,6 +2233,8 @@ pub fn create_instance(ctx: &mut Context, lobby: bool, outer: u32, riid: u32) ->
 }
 
 /// CoCreateInstance handler registered in `crate::com_classes`.
+// Wine: dlls/dplayx/dpclassfactory.c IClassFactoryImpl_CreateInstance -> dplay_create,
+// dplobby_create
 pub fn com_create_instance(
     ctx: &mut Context,
     _rclsid: u32,

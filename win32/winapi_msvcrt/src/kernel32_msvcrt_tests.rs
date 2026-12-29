@@ -109,7 +109,8 @@ fn crt_fopen_for_writing_copies_up() {
 
 // provenance: clean (expected behaviour: _O_CREAT|_O_EXCL fails EEXIST on an existing file,
 // Wine's msvcrt file.c _wsopen_dispatch maps it to CREATE_NEW)
-/// _sopen(_O_CREAT|_O_EXCL|_O_TRUNC) of an overlay file: EEXIST and nothing copied up.
+/// _sopen(_O_CREAT|_O_EXCL|_O_TRUNC) of an overlay file: EEXIST and nothing copied up (review
+/// of k32cow 1ef99410, bug 2: an empty real copy masked the overlay's).
 #[test]
 fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
     in_own_process(
@@ -127,12 +128,14 @@ fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
             init_state(0x40_0000, 0..0);
             lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\e.sav\0");
+            // _O_WRONLY | _O_CREAT | _O_TRUNC | _O_EXCL
             let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x1 | 0x100 | 0x200 | 0x400, 0x180);
             assert_eq!(fd, -1);
             let errno = crate::msvcrt::_errno(&mut ctx);
             assert_eq!(ctx.memory.read::<i32>(errno), 17); // EEXIST
             assert!(!root.join("Save/e.sav").exists());
             assert_eq!(guest_bytes("Save\\e.sav").unwrap(), b"overlay");
+            // In a directory only the overlay has: no real directory is made for the failure.
             put_a(&mut ctx, 0x2000, b"Save\\Deep\\d.sav\0");
             let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x1 | 0x100 | 0x400, 0x180);
             assert_eq!(fd, -1);
@@ -142,7 +145,11 @@ fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
 }
 
 // provenance: clean (expected behaviour: _O_RDONLY|_O_CREAT is OPEN_ALWAYS with GENERIC_READ in
-// Wine's msvcrt file.c _wsopen_dispatch)
+// Wine's msvcrt file.c _wsopen_dispatch: an existing file opens for reading, a missing one is
+// made)
+/// _open(_O_RDONLY|_O_CREAT): an overlay file (read-only on the host, as a shared overlay is)
+/// opens for reading with its contents, nothing copied up; a missing file in a directory only
+/// the overlay has is made in a real directory (review of k32cow 1ef99410, bug 7).
 #[test]
 fn crt_read_only_create_mirrors_create_file() {
     in_own_process(
@@ -172,6 +179,14 @@ fn crt_read_only_create_mirrors_create_file() {
     );
 }
 
+// provenance: clean (expected values: the directory loop of Wine's kernel32 tests file.c
+// test_CreateFile, 4572-4601: a directory is never opened or made as a file, ERROR_ACCESS_DENIED,
+// errno EACCES through the CRT; _O_RDONLY|_O_TRUNC from native msvcrt 6.00 and msvcr71,
+// probes/msvcrt_stdio_ms*.native.txt: opens, errno 0, size 0 after)
+/// Review 2 of k32cow, items 2 and 3: every writer refuses a directory only the overlay has
+/// (_open with _O_CREAT, fopen "w"/"a", WritePrivateProfileString, CopyFile's destination), no
+/// real file masking it; _open(_O_RDONLY|_O_TRUNC) of an overlay file empties a real copy,
+/// never the overlay's.
 #[test]
 fn every_writer_refuses_an_overlay_directory_name() {
     in_own_process(
@@ -193,9 +208,10 @@ fn every_writer_refuses_an_overlay_directory_name() {
                 ctx.memory.read::<i32>(at)
             };
             put_a(&mut ctx, 0x2000, b"Save\\Dir\0");
+            // _O_WRONLY|_O_CREAT, _O_RDONLY|_O_CREAT, _O_WRONLY|_O_CREAT|_O_EXCL
             for oflag in [0x1 | 0x100, 0x100, 0x1 | 0x100 | 0x400] {
                 assert_eq!(crate::msvcrt::_open(&mut ctx, 0x2000, oflag, 0x180), -1);
-                assert_eq!(errno(&mut ctx), 13, "{oflag:#x}");
+                assert_eq!(errno(&mut ctx), 13, "{oflag:#x}"); // EACCES
             }
             for mode in [&b"w\0"[..], b"a\0"] {
                 put_a(&mut ctx, 0x2100, mode);
@@ -211,6 +227,7 @@ fn every_writer_refuses_an_overlay_directory_name() {
                 &mut ctx, 0x2200, 0x2300, 0x2400, 0x2500
             ));
             assert_eq!(last_error(), 5);
+            // Deleting a key (NULL string) or a whole section (NULL key) is refused the same.
             set_last_error(0xdeadbeef);
             assert!(!WritePrivateProfileStringA(
                 &mut ctx, 0x2200, 0x2300, 0, 0x2500
@@ -219,6 +236,7 @@ fn every_writer_refuses_an_overlay_directory_name() {
             set_last_error(0xdeadbeef);
             assert!(!WritePrivateProfileStringA(&mut ctx, 0x2200, 0, 0, 0x2500));
             assert_eq!(last_error(), 5);
+            // fopen "r" is EACCES as _open(_O_RDONLY) is.
             put_a(&mut ctx, 0x2100, b"r\0");
             assert_eq!(crate::msvcrt::fopen(&mut ctx, 0x2000, 0x2100), 0);
             assert_eq!(errno(&mut ctx), 13);
@@ -235,6 +253,9 @@ fn every_writer_refuses_an_overlay_directory_name() {
             assert_eq!(last_error(), 5);
             assert!(!root.join("Save/Dir").exists());
             assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+            // _O_RDONLY|_O_TRUNC of an overlay file: as Microsoft's msvcrt does to a real one
+            // (probes/msvcrt_stdio_ms*.native.txt), it opens with errno 0 and the file is
+            // empty after; the emptying is a real copy, the overlay's copy keeps its bytes.
             put_a(&mut ctx, 0x2000, b"Save\\t.sav\0");
             let at = crate::msvcrt::_errno(&mut ctx);
             ctx.memory.write::<i32>(at, 0);
@@ -255,6 +276,7 @@ fn every_writer_refuses_an_overlay_directory_name() {
 
 // provenance: clean (expected behaviour: Wine 12 dlls/msvcrt/dir.c _wchdir calls
 // SetCurrentDirectoryW; _getcwd and _fullpath read the same current directory)
+/// msvcrt's _chdir onto D: is the same current directory kernel32 sees.
 #[test]
 fn msvcrt_chdir_onto_d() {
     in_own_process(concat!(module_path!(), "::msvcrt_chdir_onto_d"), || {
@@ -270,6 +292,10 @@ fn msvcrt_chdir_onto_d() {
     });
 }
 
+// provenance: clean (expected behaviour: Wine dlls/msvcrt/dir.c _chdir calls SetCurrentDirectoryA,
+// so kernel32's current directory is the one _chdir set)
+/// msvcrt's _chdir changes kernel32's current directory too: after a SetCurrentDirectoryA, a
+/// _chdir is what GetCurrentDirectoryA reports and what relative names resolve against.
 #[test]
 fn push_msvcrt_chdir_moves_kernel32s_directory() {
     in_own_process(
@@ -325,7 +351,10 @@ fn beginthreadex_fails_when_the_host_cannot_spawn() {
     );
 }
 
-// provenance: clean (expected behaviour: Microsoft's DuplicateHandle docs)
+// provenance: clean (expected behaviour: Microsoft's DuplicateHandle docs, "the object is not
+// destroyed until each handle is closed"; the CRT's _close closes the descriptor's handle only)
+/// A file whose OS handle was duplicated survives the CRT's _close of its descriptor; the
+/// duplicate then closes once, and a close past it fails.
 #[test]
 fn crt_close_counts_duplicates() {
     in_own_process(
@@ -334,10 +363,11 @@ fn crt_close_counts_duplicates() {
             let mut ctx = context();
             let _dir = own_dir("dupcrt");
             init_state(0x40_0000, 0..0);
+            // The CRT's descriptor table lives on the process heap.
             lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
             let me = GetCurrentProcess(&mut ctx);
             put_a(&mut ctx, 0x2400, b"c.txt\0");
-            let fd = crate::msvcrt::_open(&mut ctx, 0x2400, 0x0102, 0x180);
+            let fd = crate::msvcrt::_open(&mut ctx, 0x2400, 0x0102, 0x180); // O_RDWR|O_CREAT
             assert!(fd >= 0);
             let os = crate::msvcrt::_get_osfhandle(&mut ctx, fd);
             assert!(DuplicateHandle(&mut ctx, me, os, me, 0x2500, 0, false, 2));
@@ -392,6 +422,7 @@ fn crt_read_only_marks_follow_their_files() {
             );
             assert!(!h.is_invalid());
             assert!(CloseHandle(&mut ctx, h));
+            // msvcrt: remove refuses it, rename moves its mark.
             assert_eq!(crate::msvcrt::remove(&mut ctx, a), -1);
             assert!(dir.join("a.tmp").exists());
             assert_eq!(crate::msvcrt::rename(&mut ctx, a, b), 0);
@@ -411,6 +442,10 @@ fn mb_cur_max_func_of_the_c_locale() {
     );
 }
 
+// provenance: clean (expected behaviour: Wine 12 dlls/msvcrt/file.c _wrename renames through
+// MoveFileExW)
+/// Bug 2: msvcrt's rename of an overlay file behaves as MoveFile: copied, the source whited out,
+/// the overlay untouched.
 #[test]
 fn crt_rename_of_an_overlay_file() {
     in_own_process(
@@ -432,6 +467,10 @@ fn crt_rename_of_an_overlay_file() {
     );
 }
 
+/// sync.c 3014-3017 as interpreted code: `if (!(code = setjmp(buf))) EnterCriticalSection(&cs);`
+/// with a vectored handler that leaves by longjmp(buf, ExceptionCode). setjmp's second result is
+/// that code, STATUS_INVALID_HANDLE, and the stack is setjmp's. (With 0 there the program enters
+/// again without end: the second pass stops at the ud2.)
 #[test]
 fn longjmp_out_of_enters_exception_keeps_its_value() {
     const CS: u32 = 0x2000;
@@ -491,23 +530,23 @@ fn longjmp_out_of_enters_exception_keeps_its_value() {
             let mut at = CODE;
             push(c, &mut at, BUF);
             call(c, &mut at, SETJMP);
-            put(c, &mut at, &[0x83, 0xc4, 0x04]);
-            put(c, &mut at, &[0x85, 0xc0]);
-            put(c, &mut at, &[0x75, 0x14]);
-            put(c, &mut at, &[0xff, 0x0d]);
+            put(c, &mut at, &[0x83, 0xc4, 0x04]); // add esp, 4
+            put(c, &mut at, &[0x85, 0xc0]); // test eax, eax
+            put(c, &mut at, &[0x75, 0x14]); // jnz: the ret below
+            put(c, &mut at, &[0xff, 0x0d]); // dec dword [PASS]
             put(c, &mut at, &PASS.to_le_bytes());
-            put(c, &mut at, &[0x78, 0x0a]);
+            put(c, &mut at, &[0x78, 0x0a]); // js: the ud2 below
             push(c, &mut at, CS);
             call(c, &mut at, ENTER);
-            put(c, &mut at, &[0x0f, 0x0b]);
-            put(c, &mut at, &[0xc3]);
+            put(c, &mut at, &[0x0f, 0x0b]); // ud2: entered twice, or no exception
+            put(c, &mut at, &[0xc3]); // ret
             let mut at = HANDLER;
-            put(c, &mut at, &[0x8b, 0x44, 0x24, 0x04]);
-            put(c, &mut at, &[0x8b, 0x00]);
-            put(c, &mut at, &[0xff, 0x30]);
+            put(c, &mut at, &[0x8b, 0x44, 0x24, 0x04]); // mov eax, [esp+4]: EXCEPTION_POINTERS
+            put(c, &mut at, &[0x8b, 0x00]); // mov eax, [eax]: the record
+            put(c, &mut at, &[0xff, 0x30]); // push dword [eax]: ExceptionCode
             push(c, &mut at, BUF);
             call(c, &mut at, LONGJMP);
-            put(c, &mut at, &[0x0f, 0x0b]);
+            put(c, &mut at, &[0x0f, 0x0b]); // ud2
 
             let esp = ctx.cpu.regs.esp;
             ctx.call32_x86(Cont(Context::enter_func, CODE), vec![]);
@@ -518,7 +557,9 @@ fn longjmp_out_of_enters_exception_keeps_its_value() {
 }
 
 /// format_msg.c 565-590 (doit: FormatMessageA with a va_list): a '*' width or precision is read
-/// from the arguments, and the value after it is the next argument.
+/// from the arguments, and the value after it is the next argument: "%1!*s!" of 4, "t" is
+/// "   t"; "%1!4.2u!" of 3 is "  03"; "%1!*.*u!" of 5, 3, 1 is "  001"; "%1!*.*u!,%1!*.*u!" of
+/// 5, 3, 1, 4, 2 is "  001, 0002".
 #[test]
 fn format_message_star_widths_with_a_va_list() {
     in_own_process(
@@ -542,7 +583,7 @@ fn format_message_star_widths_with_a_va_list() {
                 for (i, &a) in args.iter().enumerate() {
                     ctx.memory.write::<u32>(0x2100 + 4 * i as u32, a);
                 }
-                ctx.memory.write::<u32>(0x2000, 0x2100);
+                ctx.memory.write::<u32>(0x2000, 0x2100); // the va_list
                 let n = FormatMessageA(&mut ctx, 0x400, 0x1000, 0, 0, 0x3000, 64, 0x2000);
                 assert_eq!(ctx.memory.read_str(0x3000), want, "{want:?}");
                 assert_eq!(n as usize, want.len(), "{want:?}");
@@ -591,6 +632,7 @@ mod x64 {
         );
     }
 
+    /// The routine (it returns 1) has no exit code to give.
     #[test]
     fn beginthread_exit_code_is_zero() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -599,6 +641,7 @@ mod x64 {
             || {
                 let mut ctx = process();
                 let args = [u64::from(CALLBACK_64), 0, 0];
+                // The thread's end closes its handle, so it is held until there is a second one.
                 HOLD_64.store(true, SeqCst);
                 let h = call_win64(&mut ctx, crate::msvcrt::_beginthread_win64, &args) as u32;
                 assert_ne!(h, u32::MAX);

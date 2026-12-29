@@ -15,7 +15,9 @@ pub mod storm;
 pub mod wing32;
 
 fn install_game_shims(ctx: &runtime::Context) {
+    // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
     storm::install(ctx);
+    // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
     starcraft::install(ctx);
 }
 

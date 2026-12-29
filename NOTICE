@@ -32,7 +32,6 @@ in their comments.
     advapi32.rs
     bitmap_format.rs
     shell32.rs
-    wing32.rs
   win32/winapi/src/ole32_stg/:
     storage.rs
   win32/winapi/src/advapi32/:
@@ -62,6 +61,8 @@ in their comments.
     texture.rs (when present)
     vertex.rs (when present)
     viewport.rs (when present)
+  win32/winapi_compat/src/:
+    wing32.rs
   win32/winapi_d3dx9/src/d3dx9_27/:
     ctab.rs
     dxt.rs

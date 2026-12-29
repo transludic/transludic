@@ -512,7 +512,9 @@ pub fn create_instance(ctx: &mut Context, rclsid: u32, outer: u32, riid: u32, pp
     hr
 }
 
-/// CoCreateInstance handler registered in `crate::com_classes`.
+/// CoCreateInstance handler registered in `crate::com_classes`: DirectSound's standard effects,
+/// the DMOs IDirectSoundBuffer8::SetFX makes.
+// Wine: dlls/dsdmo/tests/dsdmo.c makes each through CoCreateInstance (in-process servers).
 pub fn com_create_instance(
     ctx: &mut Context,
     rclsid: u32,

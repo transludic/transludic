@@ -247,6 +247,8 @@ mod integration_tests {
         }
     }
 
+    /// The CALLBACK_A timer (a winmm timeSetEvent callback, run inside a wait): it sets
+    /// TIMER_ENTERED, enters the critical section at CS, leaves it and sets TIMER_DONE.
     const CS: u32 = 0x3100;
     const INFINITE: u32 = u32::MAX;
     static TIMER_ENTERED: AtomicU32 = AtomicU32::new(0);
@@ -311,7 +313,7 @@ mod integration_tests {
                 TIMER_ENTERED.store(entered.to_raw(), SeqCst);
                 TIMER_DONE.store(done.to_raw(), SeqCst);
                 crate::kernel32::InitializeCriticalSection(ctx, CS);
-                // In the section, this thread's own waits run no timers.
+                // In the section, this thread's own waits run no timers (sync.rs in_critical_section).
                 crate::kernel32::EnterCriticalSection(ctx, CS);
                 let never = event(ctx, false, false);
                 let complete = event(ctx, false, false);

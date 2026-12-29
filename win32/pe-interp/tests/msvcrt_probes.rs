@@ -4,14 +4,14 @@
 //! unwinding destructors, dynamic_cast and typeid (msvcrt_cxx1, clang's Visual C++ ABI), and
 //! __try/__except/__finally through _except_handler3, Visual C++ 6's __CxxFrameHandler and
 //! _EH_prolog (msvcrt_seh1). Each prints what it saw; the expected output is what it printed
-//! under Wine 12 (winapi/src/msvcrt/probes/<probe>.wine.txt, recorded by deusex-web's
+//! under Wine 12 (winapi_msvcrt/src/msvcrt/probes/<probe>.wine.txt, recorded by deusex-web's
 //! tools/wine_probe.py from tools/wineprobe/<probe>.c|.cpp, which also built the .exe here).
 
 use std::path::PathBuf;
 use std::process::Command;
 
 fn probes() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../winapi/src/msvcrt/probes")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../winapi_msvcrt/src/msvcrt/probes")
 }
 
 /// SDL3's library as cargo built it beside the test binary (pe-interp links it dynamically).

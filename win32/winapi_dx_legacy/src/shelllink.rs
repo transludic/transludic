@@ -219,6 +219,8 @@ pub fn create(ctx: &mut Context, outer: u32, riid: u32) -> Result<u32, u32> {
 }
 
 /// CoCreateInstance handler registered in `crate::com_classes`.
+// Wine: dlls/shell32/shellole.c InterfaceTable (DllGetClassObject) -> IShellLink_Constructor
+// provenance: wine-informed dlls/shell32/shelllink.c IShellLink_Constructor
 pub fn com_create_instance(
     ctx: &mut Context,
     _rclsid: u32,
