@@ -102,6 +102,10 @@ impl Held {
         }
     }
 
+    fn is_key(&self) -> bool {
+        self.told().is_some()
+    }
+
     fn told(&self) -> Option<Told> {
         let Item::Input(msg, _, packet) = &self.item else {
             return None;
@@ -216,28 +220,34 @@ pub(super) fn hold(queue: &mut VecDeque<Held>, held: Held) {
 
 /// Take the held input at `at` out of the queue and pass it on. A key whose time ran out is not
 /// swallowed, whatever its hook says (LowLevelKeyboardProc: the system passes the message on).
-/// With the oldest gone, the time of the next one starts: now, or when the oldest's ran out,
-/// however late that is seen here.
+/// With the oldest gone, what isn't a key follows at once, up to the next key, and that key's
+/// time starts: now, or when the oldest's ran out, however late that is seen here.
 fn pass_on(st: &mut super::State, at: usize, swallowed: bool, now: u32, notify: &mut DinputNotify) {
     let Some(done) = st.message_queue.held.remove(at) else {
         return;
     };
     let late = done.late(now);
-    if at == 0
-        && let Some(next) = st.message_queue.held.front_mut()
-        && next.in_hook.is_none()
-    {
-        let start = if late {
-            done.since.wrapping_add(TIMEOUT_MS)
-        } else {
-            now
-        };
-        // (The later of the two: neither is after `now`.)
-        if now.wrapping_sub(next.since) > now.wrapping_sub(start) {
+    let start = if late {
+        done.since.wrapping_add(TIMEOUT_MS)
+    } else {
+        now
+    };
+    st.enqueue_held(done.item, swallowed && !late, notify);
+    if at == 0 {
+        // (The oldest held is a key or nothing, so the next to be oldest is one too.)
+        while st.message_queue.held.front().is_some_and(|h| !h.is_key()) {
+            if let Some(other) = st.message_queue.held.pop_front() {
+                st.enqueue_held(other.item, false, notify);
+            }
+        }
+        if let Some(next) = st.message_queue.held.front_mut()
+            && next.in_hook.is_none()
+            // (The later of the two: neither is after `now`.)
+            && now.wrapping_sub(next.since) > now.wrapping_sub(start)
+        {
             next.since = start;
         }
     }
-    st.enqueue_held(done.item, swallowed && !late, notify);
     // The hook's thread may be waiting for messages, in its hook or not: the rest is its now.
     if !st.message_queue.held.is_empty() {
         notify.wake_hook();
