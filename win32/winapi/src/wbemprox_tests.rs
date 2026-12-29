@@ -264,7 +264,7 @@ fn prey_chain() {
         // "Numbers" (WMI): a uint32 property is VT_I4. Prey reads it signed.
         assert_eq!(ctx.memory.read::<u16>(VAR), 3);
         let ram = ctx.memory.read::<i32>(VAR + 8);
-        assert_eq!(ram as u32, adapter_ram(crate::d3d9::VIDMEM_BYTES));
+        assert_eq!(ram as u32, adapter_ram(crate::cpu_info::video_memory()));
         assert!(ram >= 0);
         // services.c:58-67: the last Release gives 0.
         assert_eq!(IWbemClassObject::Release(&mut ctx, obj), 0);
@@ -272,6 +272,23 @@ fn prey_chain() {
         assert_eq!(IWbemServices::Release(&mut ctx, svc), 0);
         assert_eq!(IWbemLocator::Release(&mut ctx, locator), 0);
     });
+}
+
+/// AdapterRAM follows the program's year: 1024 MB for one of 1 January 2009.
+#[test]
+fn adapter_ram_of_a_2009_program() {
+    in_own_process(
+        concat!(module_path!(), "::adapter_ram_of_a_2009_program"),
+        || {
+            let (mut ctx, locator) = setup();
+            crate::cpu_info::tests_program_year::set_program(1_230_768_000);
+            let svc = services(&mut ctx, locator);
+            let (_, en) = enumerate(&mut ctx, svc, "Win32_VideoController", 1);
+            let obj = first_object(&mut ctx, en);
+            assert_eq!(get(&mut ctx, obj, "AdapterRAM", 0), 0);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(VAR), [3, 0, 1024 << 20, 0]);
+        },
+    );
 }
 
 /// The whole chain many times over in a 24 KB heap: the last Release frees each object. The
@@ -523,7 +540,7 @@ fn get_properties() {
             // The whole VARIANT is written, its reserved words and unused bytes zero.
             assert_eq!(
                 ctx.memory.read::<[u32; 4]>(VAR),
-                [3, 0, adapter_ram(crate::d3d9::VIDMEM_BYTES), 0]
+                [3, 0, adapter_ram(crate::cpu_info::video_memory()), 0]
             );
             assert_eq!(ctx.memory.read::<u32>(TYPE), CIM_UINT32);
             // probe: "Get AdapterRAM" (flavor)

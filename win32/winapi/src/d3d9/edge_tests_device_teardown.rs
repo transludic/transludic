@@ -62,18 +62,18 @@ fn own_surfaces_not_counted() {
             let a = device(&mut ctx, d3d, window);
             assert_eq!(
                 IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, a),
-                VIDMEM_BYTES
+                crate::cpu_info::video_memory()
             );
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, a), 0);
             let b = device(&mut ctx, d3d, window);
             assert_eq!(
                 IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, b),
-                VIDMEM_BYTES
+                crate::cpu_info::video_memory()
             );
             let c = device(&mut ctx, d3d, window);
             assert_eq!(
                 IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, c),
-                VIDMEM_BYTES
+                crate::cpu_info::video_memory()
             );
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, b), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, c), 0);
