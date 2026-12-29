@@ -52,16 +52,18 @@ fn call<T>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> T) -> (T, u32) {
 
 fn environment(ctx: &mut Context) {
     env_set("NULLREAD", Some("x".into()));
-    let (none, buf) = (Ptr::new(0), BUF);
+    let buf = BUF;
     at_zero(ctx, b"NULLREAD\0");
     for (out, size) in [(0, 0), (buf, 16)] {
         let (n, e) = call(ctx, |c| {
-            GetEnvironmentVariableA(c, none, Ptr::new(out), size)
+            GetEnvironmentVariableA(c, Ptr::new(0), Ptr::new(out), size)
         });
         assert_eq!(n, 0, "environ.c 180-188");
         assert_eq!(e, ENVVAR_NOT_FOUND);
     }
-    let set = call(ctx, |c| SetEnvironmentVariableA(c, none, Ptr::new(0)));
+    let set = call(ctx, |c| {
+        SetEnvironmentVariableA(c, Ptr::new(0), Ptr::new(0))
+    });
     assert_eq!(set, (false, ENVVAR_NOT_FOUND));
 
     let wide: Vec<u8> = "NULLREAD\0"

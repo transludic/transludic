@@ -238,7 +238,7 @@ fn walk(ctx: &mut Context, heap: u32, align: u32) {
         assert_eq!(entry.err(), Some(259), "ERROR_NO_MORE_ITEMS");
         assert_eq!(busy, want);
         let (allocated, _) = h.summary(&mut ctx.memory);
-        assert_eq!(allocated, want.values().map(|&s| u64::from(s)).sum());
+        assert_eq!(allocated, want.values().map(|&s| u64::from(s)).sum::<u64>());
     }
     live.free_all(ctx, heap);
 }
