@@ -68,15 +68,21 @@ fn messages_and_sizes() {
             };
             let before = size(ctx);
             // (Posted ones by number too: a posted message's procedure isn't called here. A look
-            // takes one of the host's changes, so an empty one isn't the last: several in a row.)
+            // takes one of the host's changes, so an empty one isn't the last. The step ends
+            // after several in a row, but on a busy machine the host's events come late: until
+            // the recorded messages are there it goes on, for 10 s at most.)
+            let recorded = RECORDED
+                .iter()
+                .find_map(|row| row.strip_prefix(what)?.split('|').nth(1))
+                .unwrap_or_default();
             let mut empty = 0u32;
-            for _ in 0..100 {
+            for _ in 0..500 {
                 // (The host's events are looked for once in a while: after this wait by every call,
                 // so that the order doesn't hang on how fast the test runs.)
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 if !PeekMessageA(ctx, Ptr::new(MSG_AT), HWND::null(), 0, 0, 1) {
                     empty = empty.saturating_add(1);
-                    if empty == 5 {
+                    if empty >= 5 && seen.borrow().trim() == recorded.trim() {
                         break;
                     }
                     continue;

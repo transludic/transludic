@@ -139,9 +139,9 @@ fn a_short_buffer_takes_no_message() {
 /// A WM_TIMER's id is the program's own UINT_PTR: -1 stays -1.
 #[cfg(feature = "x64")]
 #[test]
-fn a_timer_id_is_sign_extended() {
+fn a_timer_id_of_minus_1_is_whole() {
     in_own_process(
-        concat!(module_path!(), "::a_timer_id_is_sign_extended"),
+        concat!(module_path!(), "::a_timer_id_of_minus_1_is_whole"),
         || {
             let (mut ctx, h) = setup();
             let hwnd = crate::guest::handle64(h.to_raw());

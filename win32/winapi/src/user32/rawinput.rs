@@ -386,7 +386,8 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
     count
 }
 
-// Wine: dlls/user32/tests/input.c test_GetRawInputDeviceList (its checks). The list is the host's mouse and keyboard.
+// Wine: dlls/user32/tests/input.c test_GetRawInputDeviceList (its checks). The list is the
+// host's mouse and keyboard.
 #[win32_derive::dllexport(nolock)]
 pub fn GetRawInputDeviceList(
     ctx: &mut Context,
