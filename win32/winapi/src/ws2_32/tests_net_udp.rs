@@ -87,6 +87,65 @@ fn a_closed_port_fails_the_next_receive() {
     });
 }
 
+/// select on `s` for reading, `ms` at most: whether it is readable.
+fn readable(ctx: &mut Context, s: u32, ms: u32) -> bool {
+    const SET: u32 = 0xc000;
+    const TIME: u32 = 0xc200;
+    for (at, v) in [(SET, 1), (SET + 4, s), (TIME, ms / 1000)] {
+        ctx.memory.write::<u32>(at, v);
+    }
+    ctx.memory.write::<u32>(TIME + 4, ms % 1000 * 1000);
+    let n = ws2_32::select(ctx, 0, SET, 0, 0, TIME);
+    assert!(n == 0 || n == 1, "select: {n}");
+    n == 1
+}
+
+/// The report of a closed port makes the socket readable until a receive has taken it.
+#[test]
+fn select_keeps_a_closed_ports_report_for_the_receive() {
+    run(
+        here!("select_keeps_a_closed_ports_report_for_the_receive"),
+        || {
+            let mut ctx = setup(SIZE);
+            let (gone, dead) = bound(&mut ctx);
+            assert_eq!(ws2_32::closesocket(&mut ctx, gone), 0);
+            let (u, _) = bound(&mut ctx);
+            assert_eq!(send_to(&mut ctx, u, dead), 1);
+            assert!(readable(&mut ctx, u, 60_000));
+            assert!(readable(&mut ctx, u, 0), "asked again");
+            assert_eq!(ws2_32::recv(&mut ctx, u, BUF, 16, 0), -1);
+            assert_eq!(error(&mut ctx), WSAECONNRESET);
+            assert!(!readable(&mut ctx, u, 0), "after the receive");
+        },
+    );
+}
+
+/// A machine that is gone is nothing to receive: select says so, and doesn't send the program
+/// into a recvfrom that sleeps. By hand, in a network namespace of its own (nothing leaves it):
+/// `unshare -Urn sh -c 'ip link set lo up; ip link add v0 type veth peer name v1;
+/// ip addr add 10.9.9.1/24 dev v0; ip link set v0 up; ip link set v1 up; exec "$@"' x <test
+/// binary> --ignored a_machine_that_is_gone`.
+#[test]
+#[ignore = "needs a network namespace with 10.9.9.0/24 and nobody at .77"]
+fn a_machine_that_is_gone_is_nothing_to_receive() {
+    in_own_process_with_env(
+        here!("a_machine_that_is_gone_is_nothing_to_receive"),
+        &[("THESEUS_NET", "host")],
+        || {
+            let mut ctx = setup(SIZE);
+            let u = udp(&mut ctx);
+            crate::guest::write_user(&mut ctx.memory, ADDR, &[0; 16]);
+            ctx.memory.write::<u8>(ADDR, 2);
+            assert_eq!(ws2_32::bind(&mut ctx, u, ADDR, 16), 0);
+            ctx.memory.write::<u32>(ADDR + 4, 0x4d09_090a); // 10.9.9.77
+            ctx.memory.write::<u16>(ADDR + 2, 0x5c11);
+            assert_eq!(ws2_32::sendto(&mut ctx, u, BUF, 1, 0, ADDR, 16), 1);
+            // The host gives up looking for the machine after about 3 s.
+            assert!(!readable(&mut ctx, u, 5000));
+        },
+    );
+}
+
 #[test]
 fn recvfrom_unbound_is_refused() {
     run(here!("recvfrom_unbound_is_refused"), || {

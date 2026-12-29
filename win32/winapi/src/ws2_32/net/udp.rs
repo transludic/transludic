@@ -238,7 +238,7 @@ pub fn recv_from(
                 }
                 // A report left in the queue would keep poll answering for ever.
                 Err(libc::EAGAIN) => {
-                    if host.drain_port_errors() == libc::ECONNREFUSED && s.connreset {
+                    if host.take_refusals() && s.connreset {
                         return Err(WSAECONNRESET);
                     }
                     return Ok(Step::Wait(READ));
@@ -251,7 +251,9 @@ pub fn recv_from(
                 }
                 // An ICMP report of an earlier send: a receive has no route to miss.
                 Err(libc::EHOSTUNREACH | libc::ENETUNREACH) => {
-                    host.drain_port_errors();
+                    if host.take_refusals() && s.connreset {
+                        return Err(WSAECONNRESET);
+                    }
                 }
                 Err(e) => return Err(from_errno(e)),
             }

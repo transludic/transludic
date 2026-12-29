@@ -147,12 +147,14 @@ fn now(sock: &Socket, s: &mut State, sets: [bool; 3]) -> [bool; 3] {
         return [false; 3];
     };
     if !sock.stream {
-        // A closed port's report makes the next receive fail: readable. With
-        // SIO_UDP_CONNRESET off there is nothing to receive, and the report is taken away.
-        if r.error && !s.connreset {
-            host.drain_port_errors();
+        // A closed port's report makes the next receive fail: readable, and kept for that
+        // receive. Any other (a machine that is gone), and all of them with SIO_UDP_CONNRESET
+        // off, leave nothing to receive: a program that then calls recvfrom would sleep.
+        if r.error {
+            let refused = host.take_refusals();
+            s.port_reset |= refused && s.connreset;
         }
-        let report = s.connreset && (r.error || s.port_reset);
+        let report = s.connreset && s.port_reset;
         return [r.read || report, r.write, false];
     }
     if s.tcp() == Tcp::Listening {

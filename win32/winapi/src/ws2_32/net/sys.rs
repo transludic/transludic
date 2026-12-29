@@ -765,31 +765,48 @@ impl HostSocket {
         self.take_error()
     }
 
+    /// Forget the queued error reports; whether one of them was a closed port's. The others are
+    /// about a send that found no machine or no way, which a receive has nothing to say about.
+    pub fn take_refusals(&self) -> bool {
+        // (Taking a report off makes the next one's error the pending one, so each is seen.)
+        let mut refused = self.take_error() == libc::ECONNREFUSED;
+        for _ in 0..1024 {
+            if !self.take_report() {
+                break;
+            }
+            refused |= self.take_error() == libc::ECONNREFUSED;
+        }
+        refused
+    }
+
     /// Take the queued error reports off the socket; how many there were.
     pub fn take_reports(&self) -> u32 {
-        #[allow(unused_mut)]
         let mut taken = 0u32;
+        while taken < 1024 && self.take_report() {
+            taken = taken.saturating_add(1);
+        }
+        taken
+    }
+
+    /// Take one queued error report off the socket; false if there is none.
+    fn take_report(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let mut byte = 0u8;
-            for _ in 0..1024 {
-                let mut iov = libc::iovec {
-                    iov_base: (&raw mut byte).cast::<c_void>(),
-                    iov_len: 1,
-                };
-                // SAFETY: as in recv.
-                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-                msg.msg_iov = &raw mut iov;
-                msg.msg_iovlen = 1;
-                // SAFETY: one writable byte; no name, no control buffer.
-                let r = unsafe { libc::recvmsg(self.fd, &raw mut msg, libc::MSG_ERRQUEUE) };
-                if r < 0 {
-                    break;
-                }
-                taken = taken.saturating_add(1);
-            }
+            let mut iov = libc::iovec {
+                iov_base: (&raw mut byte).cast::<c_void>(),
+                iov_len: 1,
+            };
+            // SAFETY: as in recv.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            // SAFETY: one writable byte; no name, no control buffer.
+            let r = unsafe { libc::recvmsg(self.fd, &raw mut msg, libc::MSG_ERRQUEUE) };
+            r >= 0
         }
-        taken
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        false
     }
 
     /// The payload of every datagram queued, and whether a closed port's report was met (and
