@@ -236,7 +236,7 @@ fn sent_and_posted(long: bool) {
     let h = window(ctx, long, false);
     let log = install(long, |_, message| match message.checked_sub(WM_USER) {
         Some(1) => -5i64 as u64,
-        Some(2) => 0x8000_0000,
+        Some(9) => 0x8000_0000,
         _ => VR,
     });
     let v = |x| Uptr(cut(long, x));
@@ -253,7 +253,7 @@ fn sent_and_posted(long: bool) {
     let r = wide::SendMessageA(ctx, h, WM_USER + 1, w, l);
     check(long, &log, "send.negative", r.0);
     let both = v(0x8000_0000);
-    let r = wide::SendMessageA(ctx, h, WM_USER + 2, both, both);
+    let r = wide::SendMessageA(ctx, h, WM_USER + 9, both, both);
     check(long, &log, "send.bit31", r.0);
 
     // CallWindowProc with the program's own procedure.
