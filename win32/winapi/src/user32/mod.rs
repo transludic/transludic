@@ -49,6 +49,7 @@ mod dialog;
 mod dialog_canvas;
 mod dialog_create;
 mod dialog_modal;
+pub(crate) use dialog_modal::unattended_of;
 mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
