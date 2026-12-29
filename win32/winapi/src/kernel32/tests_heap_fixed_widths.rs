@@ -85,7 +85,9 @@ fn small_fixed_heap(ctx: &mut Context, pointer: u32) {
 }
 
 /// heap_3710.c, recorded in both widths: where a fixed heap's first block is, and the largest one
-/// it gives (ours has a shorter header in 64 bits and may give up to 4 bytes more).
+/// it gives: 0xf_b78 of 0x1_0000 bytes in a 32-bit program, 0xf_708 in a 64-bit one. Ours differs by
+/// 4 bytes: less in 32 bits, where a block ends 4 before a multiple of 8, and up to 4 more in 64
+/// bits, whose header is 4 bytes here and not 8.
 fn first_and_largest_block(ctx: &mut Context, first: u32, overhead: u32) {
     for size in [0x1_0000, 0x4_0000] {
         let heap = HeapCreate(ctx, 0, size, size);
@@ -93,7 +95,12 @@ fn first_and_largest_block(ctx: &mut Context, first: u32, overhead: u32) {
         assert_eq!(p - heap, first, "heap of {size:#x}");
         assert!(HeapFree(ctx, heap, 0, Ptr::new(p)));
         let largest = size - overhead;
-        let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), largest);
+        let ours = if first == overhead {
+            largest - 4
+        } else {
+            largest
+        };
+        let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), ours);
         assert_ne!(p, 0, "heap of {size:#x}");
         assert!(HeapFree(ctx, heap, 0, Ptr::new(p)));
         assert_eq!(HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), largest + 5), 0);

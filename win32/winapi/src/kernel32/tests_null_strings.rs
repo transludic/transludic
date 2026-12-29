@@ -191,8 +191,10 @@ fn files(ctx: &mut Context) {
     }
 
     // A NULL target: a source that isn't there is error 2, one that is there is deleted.
-    let file = std::env::temp_dir().join(format!("null-target-{}", std::process::id()));
-    let there = file.to_str().expect("a temporary folder with a plain name");
+    // (Its own process: every_row is called in one.)
+    std::env::set_current_dir(std::env::temp_dir()).expect("the temporary folder");
+    let there = format!("null-target-{}", std::process::id());
+    let file = std::path::Path::new(&there);
     for wide in [false, true] {
         let move_it = |c: &mut Context| {
             if wide {
@@ -203,8 +205,8 @@ fn files(ctx: &mut Context) {
         };
         name(ctx, "no_such_source", wide);
         assert_eq!(call(ctx, move_it), (false, 2), "wide {wide}");
-        std::fs::write(&file, b"x").expect("a file in the temporary folder");
-        name(ctx, there, wide);
+        std::fs::write(file, b"x").expect("a file in the temporary folder");
+        name(ctx, &there, wide);
         assert!(call(ctx, move_it).0, "wide {wide}");
         assert!(!file.exists(), "wide {wide}");
     }
