@@ -12,6 +12,7 @@ name = "winapi"
 
 [dependencies]
 winapi_core = { package = "winapi", path = "../winapi" }
+compat_leaf = { package = "winapi_compat", path = "../winapi_compat" }
 d3dx9 = { package = "winapi_d3dx9", path = "../winapi_d3dx9" }
 dsound_leaf = { package = "winapi_dsound", path = "../winapi_dsound" }
 dx_legacy = { package = "winapi_dx_legacy", path = "../winapi_dx_legacy" }
@@ -29,7 +30,7 @@ dsound_leaf = { package = "winapi_dsound", path = "../winapi_dsound", features =
 # The core's features (win32/winapi/Cargo.toml says what each does).
 default = ["interp"]
 interp = ["winapi_core/interp"]
-x64 = ["winapi_core/x64", "d3dx9/x64", "dsound_leaf/x64", "dx_legacy/x64", "misc/x64", "msvcrt_leaf/x64", "winmm_leaf/x64"]
+x64 = ["winapi_core/x64", "compat_leaf/x64", "d3dx9/x64", "dsound_leaf/x64", "dx_legacy/x64", "misc/x64", "msvcrt_leaf/x64", "winmm_leaf/x64"]
 host-heap-stats = ["winapi_core/host-heap-stats"]
 # This crate's BUILTIN_TABLE (every crate's builtins), for win32/pe-interp; the core's own table
 # isn't needed.

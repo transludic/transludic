@@ -119,8 +119,6 @@ pub mod shell32;
 pub(crate) mod stall;
 #[cfg(test)]
 mod stall_tests;
-pub mod starcraft;
-pub mod storm;
 pub(crate) mod stuck;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
@@ -130,7 +128,6 @@ pub mod ucdiff;
 pub mod user32;
 pub mod wbemprox;
 pub mod webgpu;
-pub mod wing32;
 pub mod ws2_32;
 pub mod wsock32;
 

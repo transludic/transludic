@@ -187,7 +187,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi_msvcrt/src/msvcrt/startup.rs (when present) | `exception_filter` (port; comes with todo2-fixes) | dlls/msvcrt/except.c |
 | win32/winapi_msvcrt/src/msvcrt/strftime.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/time.c |
 | win32/winapi/src/opengl32/pixelformat.rs (when present) | `best_format` (port; `choose` is the wine-informed wrapper; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
-| win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
+| win32/winapi_compat/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
 | win32/winapi/src/user32/dce.rs (when present) | (port; comes with u32wl2-fixes) | dlls/win32u/dce.c |
 | win32/winapi/src/advapi32/sddl.rs (when present) | (port; comes with advsddl-fixes) | dlls/sechost/security.c, dlls/advapi32/security.c |
 | win32/winapi/src/kernel32/memstatus_wine.rs (when present) | (port; comes with k32cov2-fixes) | dlls/kernel32/heap.c GlobalMemoryStatus |

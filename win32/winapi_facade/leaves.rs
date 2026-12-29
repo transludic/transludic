@@ -5,6 +5,7 @@
 // goes red on a win32/winapi_* crate on disk that this list lacks. `include!`d by build.rs and by
 // src/lib.rs's tests.
 const LEAF_CRATES: &[&str] = &[
+    "winapi_compat",
     "winapi_d3dx9",
     "winapi_dsound",
     "winapi_dx_legacy",

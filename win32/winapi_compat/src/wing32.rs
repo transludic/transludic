@@ -100,7 +100,7 @@ pub fn WinGGetDIBPointer(ctx: &mut Context, hbmp: HBITMAP, pbmi: u32) -> u32 {
         return 0;
     };
     // (out: any non-NULL address; the bytes come back here, not through guest memory.)
-    let (n, ds) = gdi32::bitmap_object(bmp, SIZEOF_DIBSECTION, 1);
+    let (n, ds) = crate::hooks::gdi32_bitmap_object(bmp, SIZEOF_DIBSECTION, 1);
     drop(state);
     if n != SIZEOF_DIBSECTION {
         return 0;

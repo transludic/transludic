@@ -430,3 +430,31 @@ pub(crate) fn msvcrt_type_info_vector_dtor(ctx: &mut Context) -> runtime::Cont {
         None => msvcrt_hook_missing("type_info_vector_dtor"),
     }
 }
+
+/// Leaf-crate game-shim installer registered by `winapi_compat` (`storm`, `starcraft`).
+static GAME_SHIMS_INSTALL: OnceLock<fn(&Context)> = OnceLock::new();
+
+/// Install the `winapi_compat` game-shim initializer. Idempotent.
+pub fn install_game_shims(f: fn(&Context)) {
+    let _ = GAME_SHIMS_INSTALL.set(f);
+}
+
+pub(crate) fn run_game_shims(ctx: &Context) {
+    if let Some(f) = GAME_SHIMS_INSTALL.get() {
+        f(ctx);
+    }
+}
+
+/// Core bridge for `winapi_compat::wing32`: serialize a `Bitmap` into a `DIBSECTION`.
+pub fn gdi32_bitmap_object(
+    bmp: &crate::bitmap_format::Bitmap,
+    count: u32,
+    out: u32,
+) -> (u32, Vec<u8>) {
+    crate::gdi32::bitmap_object(bmp, count, out)
+}
+
+/// Core bridge for `winapi_compat::storm`: capture a scripted snapshot if armed.
+pub fn user32_take_snap(mem: &[u8]) {
+    crate::user32::script::take_snap(mem);
+}

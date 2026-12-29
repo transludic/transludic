@@ -7,6 +7,8 @@
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 
+// win32/winapi_compat: wing32/storm/starcraft.
+pub use compat_leaf::{starcraft, storm, wing32};
 pub use d3dx9::d3dx9_27;
 // win32/winapi_dsound: dsound/dsound8/dsound_propset/dsdmo (crate split X3).
 pub use dsound_leaf::{dsdmo, dsound, dsound_propset, dsound8};
@@ -31,6 +33,7 @@ pub use winmm_leaf::winmm;
 pub fn install_leaf_hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        compat_leaf::register_hooks();
         dsound_leaf::register_hooks();
         dx_legacy::register_hooks();
         msvcrt_leaf::register_hooks();
