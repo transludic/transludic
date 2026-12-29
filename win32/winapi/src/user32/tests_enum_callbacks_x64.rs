@@ -71,7 +71,6 @@ fn monitor_enum_gets_whole_data() {
         || {
             let mut ctx = context();
             let ctx = &mut ctx;
-            crate::user32::set_mode(Some((640, 480, 32)));
             let args = [0, 0, CALLBACK_64.into(), DATA];
 
             // The rectangle is the callback's only until it returns.
@@ -97,7 +96,9 @@ fn monitor_enum_gets_whole_data() {
             assert_eq!(whole, 1);
             assert_eq!(data, DATA);
             assert_eq!(ret, 1);
-            assert_eq!(rect, [0, 0, 640, 480]);
+            // The one monitor is the whole screen.
+            let (w, h) = crate::user32::screen();
+            assert_eq!(rect, [0, 0, w as i32, h as i32]);
 
             record(FALSE64);
             SetLastError(ctx, 0x1234);
