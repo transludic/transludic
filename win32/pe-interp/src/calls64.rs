@@ -10,7 +10,7 @@
 //! functions take 32 bits of it and would go on with other memory of the program's.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use runtime::Context;
 use winapi::State64;
@@ -179,25 +179,18 @@ pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
 /// for it. (The first thread's panic ends the run in main.) On macOS too, for the interpreter.
 #[cfg(unix)]
 fn end_run_on_panic() {
-    static REPORTING: AtomicBool = AtomicBool::new(false);
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Two threads at once: the second waits, or its exit would cut the first one's report. Not
-        // for ever: it may hold a lock that the report needs.
-        for _ in 0..200 {
-            if !REPORTING.swap(true, Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
         report(info);
         if winapi::crash::thread_id().is_some_and(|id| id != 1) {
+            // (Another thread may have panicked first and still be writing; crash.rs's hook runs
+            // before this one.)
+            winapi::crash::wait_for_report();
             say_read();
             // As after a crash (direct.rs): another thread may be anywhere, so no exit functions.
             // Safety: ends the process.
             unsafe { libc::_exit(101) };
         }
-        REPORTING.store(false, Ordering::Release);
     }));
 }
 

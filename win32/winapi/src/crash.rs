@@ -212,6 +212,21 @@ pub fn report_failure(kind: &str, fields: &str) {
 /// the web's std::process::exit, aren't new failures.
 static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set once the first panic's report is written.
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits until the report of the run's end that another thread began is written, for a thread that
+/// is about to end the process: at most 2 s, as it may hold a lock that the report needs, and an
+/// exit of the program ends the process itself.
+pub fn wait_for_report() {
+    for _ in 0..200 {
+        if REPORTED.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// The program's last PostQuitMessage (whether it quit the main thread's loop, then its code,
 /// thread, caller's chain and the window messages before it), for the exit report. A worker's
 /// quit of its own loop (issue 1024) doesn't replace one of the main thread's.
@@ -324,6 +339,7 @@ pub fn install() {
             report_failure(kind, &fields);
             #[cfg(not(target_family = "wasm"))]
             dump_coverage();
+            REPORTED.store(true, Ordering::Release);
         }
         prev(info);
     }));
@@ -776,6 +792,23 @@ mod tests_perf_fix1_crash;
 
 #[cfg(test)]
 mod tests {
+    /// A thread that panics while another's report is being written leaves only after it.
+    #[test]
+    fn a_second_panic_waits_for_the_report() {
+        static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use super::{Ordering, REPORTED};
+        let first = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            WRITTEN.store(true, Ordering::Relaxed);
+            REPORTED.store(true, Ordering::Release);
+        });
+        super::wait_for_report();
+        assert!(WRITTEN.load(Ordering::Relaxed));
+        first.join().unwrap();
+        // (For a real panic in this test process.)
+        REPORTED.store(false, Ordering::Relaxed);
+    }
+
     /// The page gets the files the program left open before it hears of the exit, on which it
     /// ends the program's workers (issue 3072; what is stored: host's
     /// an_exit_stores_the_files_left_open). By the source: only a wasm build stores anything.
