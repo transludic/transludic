@@ -3,7 +3,7 @@
 //! word, the message's rest and the 0x80 padding follow from byte 4, and the last word is
 //! `1 | (byte count << 1)`.
 //!
-//! What it leaves open was settled with real containers (363 of a game, and the ones in tests/data):
+//! What it leaves open was settled with real containers (363 of shipped programs, and the ones in tests/data):
 //! the hashed bytes are all those after the checksum field, from byte 20 to the end; and when the rest
 //! and its 0x80 don't fit into bytes 4 to 59, they fill a block of their own first, as in RFC 1321, and
 //! the last block has only the two counts.

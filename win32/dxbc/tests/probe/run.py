@@ -6,7 +6,7 @@ deusex-web's tools/wine_probe.py, which builds it as a 64-bit program and runs i
 Without --dll no DLL is loaded: only E jobs (file copies) work. The DLL must be the one file whose
 Microsoft signature was verified (SHA256 below); any other is refused before
 anything runs. Run it through tools/smokeq.sh.
-WINE_PROBE names wine_probe.py when it isn't in ~/claude-work/deusex-web/tools."""
+WINE_PROBE has to name wine_probe.py; without it nothing runs."""
 import hashlib
 import os
 import subprocess
@@ -25,6 +25,9 @@ def main():
         del args[i:i + 2]
     if len(args) != 1:
         raise SystemExit(__doc__)
+    tool = os.environ.get("WINE_PROBE")
+    if not tool:
+        raise SystemExit("skipped: WINE_PROBE isn't set; it names deusex-web's tools/wine_probe.py")
     work = os.path.realpath(args[0])
     here = os.path.dirname(os.path.realpath(__file__))
     head = [f"// probe-env: DXBC_DIR={win(work)}"]
@@ -40,7 +43,6 @@ def main():
     src = os.path.join(work, "d3dcompiler_run.c")
     with open(src, "w") as f:
         f.write("\n".join(head) + "\n" + open(os.path.join(here, "d3dcompiler.c")).read())
-    tool = os.environ.get("WINE_PROBE") or os.path.expanduser("~/claude-work/deusex-web/tools/wine_probe.py")
     rc = subprocess.run([sys.executable, tool, src], env=dict(os.environ, PROBE_64="1")).returncode
     out = os.path.join(work, "d3dcompiler_run.w64.wine.txt")
     if dll and os.path.exists(out):  # "wine" in the name stands for the DLL that answers

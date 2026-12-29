@@ -1,28 +1,46 @@
 //! Tests on files that can't be in the repository. All are ignored; run them with
-//! `cargo test -p dxbc --release -- --ignored`.
+//! `cargo test -p dxbc --release --test corpus -- --ignored --nocapture`. Each file or folder comes from an
+//! environment variable; without it the test says in one line that it is skipped, and passes:
+//!
+//! - THESEUS_DXBC_CORPUS: a folder of containers;
+//! - THESEUS_DXBC_CORPUS_TEXT: a folder with what tests/probe recorded of them;
+//! - THESEUS_DXBC_CACHE_A: a ZIP archive with Direct3D 10 shaders in entries of a packed kind;
+//! - THESEUS_DXBC_CACHE_B: a file with plain Direct3D 11 containers in it.
 
 mod common;
+#[path = "common/counting.rs"]
+mod counting;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use common::*;
-use dxbc::Shader;
+use counting::Most;
 use dxbc::stat::Stat;
 
-/// THESEUS_DXBC_CORPUS is a folder of containers, THESEUS_DXBC_CORPUS_TEXT one with what tests/probe
-/// recorded of them: index.txt has on each line a name, a tab and the container's file, and name.asm and
-/// name.refl hold Microsoft's answers.
+/// The path in this variable; when there is none, says that the test is skipped and why.
+fn path(variable: &str) -> Option<PathBuf> {
+    let path = std::env::var_os(variable).map(PathBuf::from);
+    match &path {
+        None => println!("skipped: {variable} isn't set"),
+        Some(path) if !path.exists() => println!("skipped: what {variable} names isn't there"),
+        Some(_) => return path,
+    }
+    None
+}
+
+/// In the folder with the text, index.txt has on each line a name, a tab and the container's file, and
+/// name.asm and name.refl hold Microsoft's answers.
 #[test]
-#[ignore = "needs a folder of containers and Microsoft's recorded text"]
+#[ignore = "needs THESEUS_DXBC_CORPUS and THESEUS_DXBC_CORPUS_TEXT"]
 fn corpus_as_microsoft() {
-    let folder = |name: &str| {
-        PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} isn't set")))
+    let Some(containers) = path("THESEUS_DXBC_CORPUS") else {
+        return;
     };
-    let (containers, texts) = (
-        folder("THESEUS_DXBC_CORPUS"),
-        folder("THESEUS_DXBC_CORPUS_TEXT"),
-    );
+    let Some(texts) = path("THESEUS_DXBC_CORPUS_TEXT") else {
+        return;
+    };
+    let mut most = Most::default();
     let index = read_text(&texts.join("index.txt"));
     let mut wrong = Vec::new();
     let mut agreed = 0;
@@ -31,7 +49,7 @@ fn corpus_as_microsoft() {
         let bytes = std::fs::read(containers.join(file)).unwrap();
         let text = read_text(&texts.join(format!("{name}.asm")));
         let reflected = read_text(&texts.join(format!("{name}.refl")));
-        let mut differences = match Shader::decode(&bytes) {
+        let mut differences = match most.decode(&bytes) {
             Ok(shader) => {
                 let mut differences = differences(&shader, &text, &reflected);
                 let count = shader.program.unwrap().instructions().count() as u32;
@@ -50,6 +68,7 @@ fn corpus_as_microsoft() {
     }
     let total = index.lines().count();
     println!("{agreed} of {total} agree");
+    most.check();
     assert!(total > 0, "no containers");
     assert!(
         wrong.is_empty(),
@@ -58,28 +77,24 @@ fn corpus_as_microsoft() {
     );
 }
 
-/// Every Direct3D 10 shader of the game's cache. Expected are 74412 shaders, 74242 of them distinct.
+/// Expected are 74412 shaders, 74242 of them distinct. The entries under shaders/cache/d3d10/ hold shaders
+/// packed by LZSS.
 #[test]
-#[ignore = "needs the game's shader cache (THESEUS_DXBC_CACHE)"]
-fn shader_cache_decodes() {
-    let path = std::env::var_os("THESEUS_DXBC_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            home.join("claude-work/deusex-web/game-crysis/c/Crysis/Game/ShaderCache.pak")
-        });
-    let Ok(pak) = std::fs::read(&path) else {
-        println!("skipped: there is no {}", path.display());
+#[ignore = "needs THESEUS_DXBC_CACHE_A"]
+fn cache_of_packed_shaders() {
+    let Some(path) = path("THESEUS_DXBC_CACHE_A") else {
         return;
     };
+    let pak = std::fs::read(path).unwrap();
+    let mut most = Most::default();
     let (mut shaders, mut distinct, mut wrong) = (0, HashSet::new(), Vec::new());
     for (name, entry) in stored_entries(&pak) {
         let name = name.to_ascii_lowercase().replace('\\', "/");
         if !name.contains("shaders/cache/d3d10/") {
             continue;
         }
-        // An entry has many shaders among tables of the game's own. A shader is where the unpacked bytes are
-        // 16 of the game's and then a container of exactly the size that is left.
+        // An entry has many shaders among tables of another kind. A shader is where the unpacked bytes are
+        // 16 of the cache's own and then a container of exactly the size that is left.
         let mut at = 0;
         while let Some(packed) = entry.get(at..).filter(|rest| rest.len() > 4) {
             let size = word(packed, 0).unwrap();
@@ -96,7 +111,7 @@ fn shader_cache_decodes() {
             shaders += 1;
             let bytes = &unpacked[16..];
             distinct.insert(bytes.to_vec());
-            match Shader::decode(bytes) {
+            match most.decode(bytes) {
                 Ok(shader) => {
                     let count = shader.program.map(|p| p.instructions().count() as u32);
                     let stat = shader.stats.and_then(|s| s.get(Stat::InstructionCount));
@@ -115,24 +130,22 @@ fn shader_cache_decodes() {
         "{shaders} shaders, {} distinct, {failures} failures",
         distinct.len()
     );
+    most.check();
     wrong.truncate(20);
     assert!(failures == 0, "{failures} failures\n{}", wrong.join("\n"));
     assert_eq!((shaders, distinct.len()), (74_412, 74_242));
 }
 
-/// DXBC_SKYRIM_FXP (or THESEUS_DXBC_SKYRIM_FXP, since the clean room hands a cargo job only variables of
-/// that prefix) is a game's shader file with plain containers in it, which have signatures and the program
-/// but neither RDEF nor STAT. The counts are from a walk over the tokens that wasn't this crate's.
+/// These containers have signatures and the program but neither RDEF nor STAT. The counts are from a walk over
+/// the tokens that wasn't this crate's.
 #[test]
-#[ignore = "needs a game's shader file (DXBC_SKYRIM_FXP)"]
+#[ignore = "needs THESEUS_DXBC_CACHE_B"]
 fn containers_without_definitions() {
-    let path =
-        std::env::var_os("DXBC_SKYRIM_FXP").or_else(|| std::env::var_os("THESEUS_DXBC_SKYRIM_FXP"));
-    let file = path.and_then(|path| std::fs::read(path).ok());
-    let Some(file) = file else {
-        println!("skipped: DXBC_SKYRIM_FXP names no file");
+    let Some(path) = path("THESEUS_DXBC_CACHE_B") else {
         return;
     };
+    let file = std::fs::read(path).unwrap();
+    let mut most = Most::default();
     let (mut at, mut containers, mut distinct) = (0, 0, HashSet::new());
     while let Some(next) = file[at..].windows(4).position(|w| w == b"DXBC") {
         at += next;
@@ -149,7 +162,7 @@ fn containers_without_definitions() {
     }
     let (mut stages, mut wrong) = ([0; 6], Vec::new());
     for whole in &distinct {
-        match Shader::decode(whole) {
+        match most.decode(whole) {
             Ok(shader) => {
                 let program = shader.program.as_ref().unwrap();
                 assert_eq!((program.major, program.minor), (5, 0));
@@ -165,6 +178,7 @@ fn containers_without_definitions() {
     }
     let (count, failures) = (distinct.len(), wrong.len());
     println!("{containers} containers, {count} distinct, {failures} failures, ps to cs {stages:?}");
+    most.check();
     wrong.truncate(20);
     assert!(
         wrong.is_empty(),
