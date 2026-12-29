@@ -58,7 +58,10 @@ dos = { path = "dos" }
 envvar = { path = "envvar" }
 exe = { path = "exe" }
 host = { path = "host" }
-iced-x86 = "1.21.0"
+# Decoder + instruction info + MASM Display formatter, without AVX-512/VEX/XOP/3DNow tables.
+# Shared by runtime and tc so Cargo unifies iced-x86 to one feature hash and avoids compiling
+# runtime and winapi twice when building tc alongside winapi_facade.
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "masm", "no_evex", "no_vex", "no_xop", "no_d3now"] }
 js-sys = "0.3.98"
 log = "0.4.29"
 logger = { path = "logger" }

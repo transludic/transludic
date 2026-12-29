@@ -11,7 +11,7 @@ edition = "2024"
 name = "winapi"
 
 [dependencies]
-winapi_core = { package = "winapi", path = "../winapi", default-features = false }
+winapi_core = { package = "winapi", path = "../winapi" }
 d3dx9 = { package = "winapi_d3dx9", path = "../winapi_d3dx9" }
 dsound_leaf = { package = "winapi_dsound", path = "../winapi_dsound" }
 dx_legacy = { package = "winapi_dx_legacy", path = "../winapi_dx_legacy" }
@@ -21,7 +21,7 @@ winmm_leaf = { package = "winapi_winmm", path = "../winapi_winmm" }
 runtime = { workspace = true }
 
 [dev-dependencies]
-winapi_core = { package = "winapi", path = "../winapi", default-features = false, features = ["test-util"] }
+winapi_core = { package = "winapi", path = "../winapi", features = ["test-util"] }
 dsound_leaf = { package = "winapi_dsound", path = "../winapi_dsound", features = ["test-util"] }
 
 [features]

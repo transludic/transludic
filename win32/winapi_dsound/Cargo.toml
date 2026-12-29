@@ -15,7 +15,7 @@ name = "winapi"
 doctest = false
 
 [dependencies]
-winapi = { path = "../winapi", default-features = false }
+winapi = { path = "../winapi" }
 bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
 envvar = { workspace = true }
@@ -26,7 +26,7 @@ win32-derive = { path = "../derive" }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
-winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+winapi = { path = "../winapi", features = ["test-util"] }
 winmm_leaf = { package = "winapi_winmm", path = "../winapi_winmm", features = ["test-util"] }
 
 [features]
