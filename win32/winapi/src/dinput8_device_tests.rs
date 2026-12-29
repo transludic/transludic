@@ -482,7 +482,7 @@ fn enum_devices_by_semantics_as_wine() {
             let di = IDirectInput8::new(ctx);
             keyboard_actions(ctx);
             assert_eq!(
-                IDirectInput8::EnumDevicesBySemantics(ctx, di, 0, FORMAT, 0, 0, 0),
+                IDirectInput8::EnumDevicesBySemantics(ctx, di, 0, FORMAT, 0, 0.into(), 0),
                 DIERR_INVALIDPARAM
             );
             let calls = record();
@@ -498,7 +498,13 @@ fn enum_devices_by_semantics_as_wine() {
                 calls.borrow_mut().clear();
                 assert_eq!(
                     IDirectInput8::EnumDevicesBySemantics(
-                        ctx, di, 0, FORMAT, CALLBACK_5, 0x77, flags
+                        ctx,
+                        di,
+                        0,
+                        FORMAT,
+                        CALLBACK_5,
+                        0x77.into(),
+                        flags
                     ),
                     DI_OK
                 );

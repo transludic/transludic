@@ -446,6 +446,7 @@ pub use wnd::*;
 // The exports with pointer-sized values are wide.rs's. The plain functions of the same names,
 // which take u32 and are what code inside winapi calls, stay where they were.
 mod wide;
+pub(crate) use wide::call_whole;
 pub use wide::{
     AppendMenuA_POPS, AppendMenuA_STUB, AppendMenuA_stdcall, AppendMenuW_POPS, AppendMenuW_STUB,
     AppendMenuW_stdcall, BeginPaint_POPS, BeginPaint_STUB, BeginPaint_stdcall,

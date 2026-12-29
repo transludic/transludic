@@ -273,7 +273,7 @@ pub mod IDirectInput7 {
         if dwFlags & DIEDFL_FORCEFEEDBACK != 0 {
             return DI_OK;
         }
-        IDirectInput8::EnumDevices(ctx, this, dwDevType, lpCallback, pvRef, dwFlags)
+        IDirectInput8::EnumDevices(ctx, this, dwDevType, lpCallback, pvRef.into(), dwFlags)
     }
 
     /// HRESULT (REFGUID rguidInstance)

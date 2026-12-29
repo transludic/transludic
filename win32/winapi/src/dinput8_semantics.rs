@@ -18,9 +18,43 @@ const DI_OK: u32 = 0;
 const DI_NOEFFECT: u32 = 1;
 const DI_SETTINGSNOTSAVED: u32 = 0x0b;
 
-/// sizeof(DIACTIONFORMATA) and sizeof(DIACTIONA) (include/dinput.h).
-pub(crate) const ACTIONFORMAT_SIZE: u32 = 328;
-const ACTION_SIZE: u32 = 40;
+/// The sizes of DIACTIONFORMATA and DIACTIONA and the offsets of DIACTIONA's fields
+/// (include/dinput.h). uAppData, the name, rgoAction and hInstString are pointer-sized, so both
+/// depend on the program; DIACTIONFORMATA's dwDataSize (8), dwNumActions (12) and rgoAction
+/// (16) don't move.
+pub(crate) struct Layout {
+    pub format_size: u32,
+    action_size: u32,
+    semantic: u32,
+    flags: u32,
+    guid: u32,
+    id: u32,
+    how: u32,
+}
+
+pub(crate) fn layout(ctx: &Context) -> &'static Layout {
+    if ctx.cpu.long_mode() {
+        &Layout {
+            format_size: 336,
+            action_size: 48,
+            semantic: 8,
+            flags: 12,
+            guid: 24,
+            id: 40,
+            how: 44,
+        }
+    } else {
+        &Layout {
+            format_size: 328,
+            action_size: 40,
+            semantic: 4,
+            flags: 8,
+            guid: 16,
+            id: 32,
+            how: 36,
+        }
+    }
+}
 /// More actions than any action map has: a guest count past it is refused, never iterated.
 const MAX_ACTIONS: u32 = 0x1_0000;
 
@@ -86,11 +120,12 @@ pub(crate) fn matches_semantic(
 /// count, or None when the array isn't guest memory.
 fn actions(ctx: &Context, format: u32) -> Option<(u32, u32)> {
     let count = ctx.memory.read::<u32>(off(format, 12));
-    let array = ctx.memory.read::<u32>(off(format, 16));
+    // None of the program's memory is above 4 GB.
+    let array = u32::try_from(crate::guest::read_ptr(ctx, off(format, 16))?).ok()?;
     if count > MAX_ACTIONS {
         return None;
     }
-    let len = count.checked_mul(ACTION_SIZE)? as usize;
+    let len = count.checked_mul(layout(ctx).action_size)? as usize;
     if count != 0 && crate::guest::user_bytes(&ctx.memory, array, len).is_none() {
         return None;
     }
@@ -103,12 +138,13 @@ fn check_format(ctx: &Context, format: u32) -> Result<(u32, u32), u32> {
     if format == 0 {
         return Err(E_POINTER);
     }
-    if crate::guest::user_bytes(&ctx.memory, format, ACTIONFORMAT_SIZE as usize).is_none() {
+    let l = layout(ctx);
+    if crate::guest::user_bytes(&ctx.memory, format, l.format_size as usize).is_none() {
         crate::guest::bad_pointer("IDirectInputDevice8 action map", format);
         return Err(E_POINTER);
     }
-    if ctx.memory.read::<u32>(format) != ACTIONFORMAT_SIZE
-        || ctx.memory.read::<u32>(off(format, 4)) != ACTION_SIZE
+    if ctx.memory.read::<u32>(format) != l.format_size
+        || ctx.memory.read::<u32>(off(format, 4)) != l.action_size
     {
         return Err(DIERR_INVALIDPARAM);
     }
@@ -134,30 +170,31 @@ pub(crate) fn build_action_map(
         return DIERR_INVALIDPARAM;
     }
     let guid = device_guid(kind);
-    let at = |i: u32| off(array, i.wrapping_mul(ACTION_SIZE));
+    let l = layout(ctx);
+    let at = |i: u32| off(array, i.wrapping_mul(l.action_size));
     for i in 0..count {
         let a = at(i);
-        let semantic = ctx.memory.read::<u32>(off(a, 4));
+        let semantic = ctx.memory.read::<u32>(off(a, l.semantic));
         if semantic == 0 {
             return DIERR_INVALIDPARAM;
         }
-        let inst = ctx.memory.read::<[u8; 16]>(off(a, 16));
+        let inst = ctx.memory.read::<[u8; 16]>(off(a, l.guid));
         if flags == DIDBAM_PRESERVE && inst != [0; 16] && inst != guid {
             continue;
         }
-        let mut aflags = ctx.memory.read::<u32>(off(a, 8));
+        let mut aflags = ctx.memory.read::<u32>(off(a, l.flags));
         if aflags & DIA_APPMAPPED != 0 {
-            ctx.memory.write::<u32>(off(a, 36), DIAH_APPREQUESTED);
+            ctx.memory.write::<u32>(off(a, l.how), DIAH_APPREQUESTED);
             continue;
         }
         if semantic & 0xf000_0000 == 0x8000_0000 {
             aflags &= !DIA_APPNOMAP;
-            ctx.memory.write::<u32>(off(a, 8), aflags);
+            ctx.memory.write::<u32>(off(a, l.flags), aflags);
         }
         if aflags & DIA_APPNOMAP == 0 {
-            ctx.memory.write::<[u8; 16]>(off(a, 16), [0; 16]);
+            ctx.memory.write::<[u8; 16]>(off(a, l.guid), [0; 16]);
         }
-        ctx.memory.write::<u32>(off(a, 36), 0);
+        ctx.memory.write::<u32>(off(a, l.how), 0);
     }
     if flags & DIDBAM_HWDEFAULTS == 0 {
         // Wine loads the user's saved mapping (load_mapping_settings, from the registry) here;
@@ -172,9 +209,9 @@ pub(crate) fn build_action_map(
     // Objects an action already maps.
     for i in 0..count {
         let a = at(i);
-        let how = ctx.memory.read::<u32>(off(a, 36));
-        let id = ctx.memory.read::<u32>(off(a, 32));
-        if how == 0 || id == 0 || ctx.memory.read::<[u8; 16]>(off(a, 16)) != guid {
+        let how = ctx.memory.read::<u32>(off(a, l.how));
+        let id = ctx.memory.read::<u32>(off(a, l.id));
+        if how == 0 || id == 0 || ctx.memory.read::<[u8; 16]>(off(a, l.guid)) != guid {
             continue;
         }
         if let Some(j) = objects.iter().position(|o| o.ty == id)
@@ -187,9 +224,9 @@ pub(crate) fn build_action_map(
     for priority2 in [false, true] {
         for i in 0..count {
             let a = at(i);
-            let semantic = ctx.memory.read::<u32>(off(a, 4));
-            let aflags = ctx.memory.read::<u32>(off(a, 8));
-            if ctx.memory.read::<u32>(off(a, 36)) != 0 || aflags & DIA_APPNOMAP != 0 {
+            let semantic = ctx.memory.read::<u32>(off(a, l.semantic));
+            let aflags = ctx.memory.read::<u32>(off(a, l.flags));
+            if ctx.memory.read::<u32>(off(a, l.how)) != 0 || aflags & DIA_APPNOMAP != 0 {
                 continue;
             }
             if (semantic & 0x4000 != 0) != priority2 {
@@ -201,9 +238,9 @@ pub(crate) fn build_action_map(
             });
             if let Some((o, m)) = found {
                 *m = true;
-                ctx.memory.write::<u32>(off(a, 32), o.ty);
-                ctx.memory.write::<[u8; 16]>(off(a, 16), guid);
-                ctx.memory.write::<u32>(off(a, 36), DIAH_DEFAULT);
+                ctx.memory.write::<u32>(off(a, l.id), o.ty);
+                ctx.memory.write::<[u8; 16]>(off(a, l.guid), guid);
+                ctx.memory.write::<u32>(off(a, l.how), DIAH_DEFAULT);
             }
         }
     }
@@ -232,14 +269,15 @@ pub(crate) fn set_action_map(
     }
     let guid = device_guid(kind);
     let objects = dinput::objects(kind);
+    let l = layout(ctx);
     let used = (0..count)
-        .map(|i| off(array, i.wrapping_mul(ACTION_SIZE)))
+        .map(|i| off(array, i.wrapping_mul(l.action_size)))
         .filter(|&a| {
-            ctx.memory.read::<u32>(off(a, 8)) & DIA_APPNOMAP == 0
-                && ctx.memory.read::<[u8; 16]>(off(a, 16)) == guid
+            ctx.memory.read::<u32>(off(a, l.flags)) & DIA_APPNOMAP == 0
+                && ctx.memory.read::<[u8; 16]>(off(a, l.guid)) == guid
                 && objects
                     .iter()
-                    .any(|o| o.ty == ctx.memory.read::<u32>(off(a, 32)))
+                    .any(|o| o.ty == ctx.memory.read::<u32>(off(a, l.id)))
         })
         .count();
     // Wine sets the data format the map makes through SetDataFormat, which an acquired device
@@ -277,10 +315,10 @@ pub(crate) fn semantics_flags(ctx: &Context, kind: DeviceKind, format: u32) -> u
         return 0;
     };
     let objects = dinput::objects(kind);
+    let l = layout(ctx);
     let pri1 = (0..count).any(|i| {
-        let semantic = ctx
-            .memory
-            .read::<u32>(off(array, i.wrapping_mul(ACTION_SIZE)).wrapping_add(4));
+        let action = off(array, i.wrapping_mul(l.action_size));
+        let semantic = ctx.memory.read::<u32>(off(action, l.semantic));
         semantic & 0x4000 == 0
             && objects
                 .iter()

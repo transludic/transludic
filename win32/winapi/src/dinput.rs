@@ -96,6 +96,8 @@ const DIPROP_BUFFERSIZE: u32 = 1;
 const DIPROPDWORD_DWDATA: u32 = 16;
 /// DIPROP_KEYNAME: a key's name (DIPROPSTRING: the header, then WCHAR wsz[MAX_PATH]).
 const DIPROP_KEYNAME: u32 = 20;
+/// DIPROP_APPDATA: the value GetDeviceData returns with an object's events (DIPROPPOINTER).
+const DIPROP_APPDATA: u32 = 22;
 /// DIPROP_SCANCODE: a key's scan code (DIPROPDWORD).
 const DIPROP_SCANCODE: u32 = 21;
 /// DIPROPHEADER::dwObj and dwHow, and the dwHow values that select one key.
@@ -103,6 +105,8 @@ const DIPROPHEADER_DWOBJ: u32 = 8;
 const DIPROPHEADER_DWHOW: u32 = 12;
 const DIPH_BYOFFSET: u32 = 1;
 const DIPH_BYID: u32 = 2;
+const DIPH_BYUSAGE: u32 = 3;
+const DIERR_ACQUIRED: u32 = make_dierror(0xaa); // ERROR_BUSY
 const DIERR_OBJECTNOTFOUND: u32 = make_dierror(0x02); // ERROR_FILE_NOT_FOUND
 const DIERR_UNSUPPORTED: u32 = 0x80004001; // E_NOTIMPL
 
@@ -243,6 +247,9 @@ pub struct DataFormatObj {
     /// Default-layout byte offset of the device object matched by SetDataFormat (DIK scan code for
     /// keyboard; 0/4/8 for mouse axes, 12..=16 for mouse buttons), or None if optional & unmatched.
     pub matched_ofs: Option<u32>,
+    /// What GetDeviceData reports as this object's uAppData: DIPROP_APPDATA's value, all ones
+    /// until the program sets one.
+    pub app_data: u64,
 }
 
 fn guid_bytes(g: &GUID) -> [u8; 16] {
@@ -992,6 +999,9 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_GetProperty
     #[win32_derive::dllexport]
     pub fn GetProperty(ctx: &mut Context, this: u32, rguidProp: u32, pdiph: u32) -> u32 {
+        if rguidProp == DIPROP_APPDATA && ctx.cpu.long_mode() {
+            return app_data_property(ctx, this, pdiph, false);
+        }
         if rguidProp == DIPROP_KEYNAME || rguidProp == DIPROP_SCANCODE {
             return key_property(ctx, this, rguidProp, pdiph);
         }
@@ -1005,6 +1015,69 @@ pub mod IDirectInputDevice {
             .buffer_size(kind == DeviceKind::Keyboard);
         ctx.memory
             .write::<u32>(pdiph + DIPROPDWORD_DWDATA, size as u32);
+        DI_OK
+    }
+
+    /// A 64-bit program's DIPROP_APPDATA (a 32-bit one's is ignored): DIPROPPOINTER's uData,
+    /// kept with the object of the data format that dwObj and dwHow choose.
+    fn app_data_property(ctx: &mut Context, this: u32, pdiph: u32, set: bool) -> u32 {
+        // DIPROPPOINTER: the DIPROPHEADER (16 bytes), then UINT_PTR uData.
+        let Some(header) = crate::guest::user_bytes(&ctx.memory, pdiph, 24) else {
+            crate::guest::bad_pointer("IDirectInputDevice DIPROP_APPDATA", pdiph);
+            return E_POINTER;
+        };
+        let field = |at: usize| {
+            header
+                .get(at..at.saturating_add(4))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes)
+        };
+        let (size, header_size) = (field(0), field(4));
+        let (obj, how) = (field(DIPROPHEADER_DWOBJ as usize), field(12));
+        if size != 24 || header_size != 16 {
+            return DIERR_INVALIDPARAM;
+        }
+        let value = ctx.memory.read::<u64>(pdiph.wrapping_add(16));
+        let (kind, acquired) = device(this);
+        if set && acquired {
+            return DIERR_ACQUIRED;
+        }
+        match how {
+            DIPH_BYOFFSET | DIPH_BYID => {}
+            DIPH_BYUSAGE => return DIERR_UNSUPPORTED,
+            0 if !set => return DIERR_UNSUPPORTED,
+            _ => return DIERR_INVALIDPARAM,
+        }
+        let dev_objs = objects(kind);
+        let mut st = lock();
+        let found = st
+            .devices
+            .get_mut(&this)
+            .and_then(|d| d.data_format.as_mut())
+            .and_then(|f| {
+                f.objs.iter_mut().find(|o| {
+                    let Some(matched) = o.matched_ofs else {
+                        return false;
+                    };
+                    if how == DIPH_BYOFFSET {
+                        u32::try_from(o.ofs) == Ok(obj)
+                    } else {
+                        dev_objs
+                            .iter()
+                            .any(|d| d.ofs == matched && d.ty & 0x00ff_ffff == obj & 0x00ff_ffff)
+                    }
+                })
+            });
+        let Some(object) = found else {
+            return DIERR_OBJECTNOTFOUND;
+        };
+        if set {
+            object.app_data = value;
+        } else {
+            let app_data = object.app_data;
+            drop(st);
+            ctx.memory.write::<u64>(pdiph.wrapping_add(16), app_data);
+        }
         DI_OK
     }
 
@@ -1040,6 +1113,9 @@ pub mod IDirectInputDevice {
 
     #[win32_derive::dllexport]
     pub fn SetProperty(ctx: &mut Context, this: u32, rguidProp: u32, pdiph: u32) -> u32 {
+        if rguidProp == DIPROP_APPDATA && ctx.cpu.long_mode() {
+            return app_data_property(ctx, this, pdiph, true);
+        }
         if rguidProp != DIPROP_BUFFERSIZE {
             // Axis mode, dead zone and the force feedback properties don't
             // apply to the plain keyboard/mouse we emulate.
@@ -1433,6 +1509,22 @@ pub mod IDirectInputDevice {
                 );
             }
         }
+        // DirectInput 8's DIDEVICEOBJECTDATA ends in UINT_PTR uAppData: written for a 64-bit
+        // program, whose structure is 24 bytes.
+        if ctx.cpu.long_mode() && rgdod != 0 && cbObjectData >= 24 {
+            for (i, event) in events.iter().enumerate() {
+                let app_data = fmt
+                    .as_ref()
+                    .and_then(|f| {
+                        f.objs.iter().find(|o| {
+                            o.matched_ofs.is_some() && u32::try_from(o.ofs) == Ok(event.ofs)
+                        })
+                    })
+                    .map_or(u64::MAX, |o| o.app_data);
+                let addr = rgdod.wrapping_add((i as u32).wrapping_mul(cbObjectData));
+                ctx.memory.write::<u64>(addr.wrapping_add(16), app_data);
+            }
+        }
         ctx.memory.write::<u32>(pdwInOut, events.len() as u32);
         if !events.is_empty() && log::log_enabled!(log::Level::Debug) {
             // (Each event's offset/data@time: how a tap was split across reads, and when.)
@@ -1466,13 +1558,19 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_SetDataFormat / dinput_device_init_user_format
     #[win32_derive::dllexport]
     pub fn SetDataFormat(ctx: &mut Context, this: u32, lpdf: u32) -> u32 {
-        const DIERR_ACQUIRED: u32 = 0x8007_00aa;
         const DIDF_ABSAXIS: u32 = 0x0000_0001;
         const DIDFT_OPTIONAL: u32 = 0x8000_0000;
         if lpdf == 0 {
             return E_POINTER;
         }
-        let Some(raw) = crate::guest::bytes(&ctx.memory, lpdf, 24) else {
+        // DIDATAFORMAT: five DWORDs, then the rgodf pointer. DIOBJECTDATAFORMAT: the pguid
+        // pointer, then dwOfs, dwType and dwFlags.
+        let (format_size, rgodf_at, object_size, pointer) = if ctx.cpu.long_mode() {
+            (32, 24, 24, 8)
+        } else {
+            (24, 20, 16, 4)
+        };
+        let Some(raw) = crate::guest::bytes(&ctx.memory, lpdf, format_size) else {
             return E_POINTER;
         };
         let u32_at = |b: &[u8], off: usize| -> u32 {
@@ -1480,14 +1578,24 @@ pub mod IDirectInputDevice {
                 .and_then(|s| <[u8; 4]>::try_from(s).ok())
                 .map_or(0, u32::from_le_bytes)
         };
+        // A pointer field; None above 4 GB, where none of the program's memory is.
+        let pointer_at = |b: &[u8], off: usize| -> Option<u32> {
+            let mut whole = [0u8; 8];
+            for (d, s) in whole.iter_mut().zip(b.iter().skip(off).take(pointer)) {
+                *d = *s;
+            }
+            u32::try_from(u64::from_le_bytes(whole)).ok()
+        };
         let dw_size = u32_at(raw, 0);
         let dw_obj_size = u32_at(raw, 4);
         let dw_flags = u32_at(raw, 8);
         let dw_data_size = u32_at(raw, 12);
         let dw_num_objs = u32_at(raw, 16);
-        let rgodf = u32_at(raw, 20);
-        if dw_size != 24
-            || dw_obj_size != 16
+        let Some(rgodf) = pointer_at(raw, rgodf_at) else {
+            return E_POINTER;
+        };
+        if dw_size as usize != format_size
+            || dw_obj_size as usize != object_size
             || dw_data_size > 65536
             || (dw_data_size == 0 && dw_num_objs != 0)
         {
@@ -1507,13 +1615,15 @@ pub mod IDirectInputDevice {
                 return DIERR_INVALIDPARAM;
             }
             for i in 0..count {
-                let entry_addr = rgodf.wrapping_add(i.wrapping_mul(16));
-                let Some(eb) = crate::guest::bytes(&ctx.memory, entry_addr, 16) else {
+                let entry_addr = rgodf.wrapping_add(i.wrapping_mul(object_size as u32));
+                let Some(eb) = crate::guest::bytes(&ctx.memory, entry_addr, object_size) else {
                     return E_POINTER;
                 };
-                let pguid = u32_at(eb, 0);
-                let dw_ofs = u32_at(eb, 4) as usize;
-                let dw_type = u32_at(eb, 8);
+                let Some(pguid) = pointer_at(eb, 0) else {
+                    return E_POINTER;
+                };
+                let dw_ofs = u32_at(eb, pointer) as usize;
+                let dw_type = u32_at(eb, pointer.wrapping_add(4));
                 let guid = if pguid != 0 {
                     let Some(gb) = crate::guest::bytes(&ctx.memory, pguid, 16) else {
                         return E_POINTER;
@@ -1550,6 +1660,7 @@ pub mod IDirectInputDevice {
                     ofs: dw_ofs,
                     ty: dw_type,
                     matched_ofs,
+                    app_data: u64::MAX,
                 });
             }
         }

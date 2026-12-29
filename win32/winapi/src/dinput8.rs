@@ -119,6 +119,13 @@ fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind, legacy: bool) {
 /// E_NOINTERFACE (DIERR_NOINTERFACE).
 const E_NOINTERFACE: u32 = 0x8000_4002;
 
+/// Clear a program's out pointer at `at`, all of its size: our objects are below 4 GB, so a later
+/// store of the low half leaves it whole. False if it can't be written.
+fn clear_out(ctx: &mut Context, at: u32) -> bool {
+    let size = crate::guest::ptr_size(ctx) as usize;
+    crate::guest::write_user(&mut ctx.memory, at, [0u8; 8].get(..size).unwrap_or(&[]))
+}
+
 /// A QueryInterface answer: S_OK with `this` (one more reference) for the `ok` interfaces,
 /// those in `a_for_w` also logged as a fake (the W interface gets this ANSI object: the methods
 /// that take strings or W structures would misread them); E_NOINTERFACE with `*ppv` cleared
@@ -142,7 +149,7 @@ fn query(
         crate::guest::bad_pointer("dinput8 QueryInterface", riid);
         return E_POINTER;
     };
-    if !crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes()) {
+    if !clear_out(ctx, ppv) {
         crate::guest::bad_pointer("dinput8 QueryInterface", ppv);
         return E_POINTER;
     }
@@ -197,7 +204,7 @@ pub fn DirectInput8Create(
         }
         return E_POINTER;
     };
-    if !crate::guest::write_user(&mut ctx.memory, ppvOut, &0u32.to_le_bytes()) {
+    if !clear_out(ctx, ppvOut) {
         crate::guest::bad_pointer("DirectInput8Create", ppvOut);
         return E_POINTER;
     }
@@ -333,7 +340,7 @@ pub mod IDirectInput8 {
         note("IDirectInput8::CreateDevice");
         match create_device(ctx, this, rguid, "IDirectInput8::CreateDevice") {
             Ok(device) => {
-                ctx.memory.write::<u32>(lplpDirectInputDevice, device);
+                crate::guest::write_ptr(ctx, lplpDirectInputDevice, device.into());
                 S_OK
             }
             Err(hr) => hr,
@@ -395,7 +402,7 @@ pub mod IDirectInput8 {
         this: u32,
         dwDevType: u32,
         lpCallback: u32,
-        pvRef: u32,
+        pvRef: crate::Uptr,
         _dwFlags: u32,
     ) -> u32 {
         note("IDirectInput8::EnumDevices");
@@ -425,7 +432,8 @@ pub mod IDirectInput8 {
             ctx.memory.write::<u32>(inst, 580);
             device_instance(ctx, inst, kind, legacy);
             let f = ctx.indirect32(lpCallback);
-            if ctx.call_guest(f, &[inst, pvRef]) == 0 {
+            // A BOOL: the low 32 bits.
+            if crate::user32::call_whole(ctx, f, [inst.into(), pvRef.0]) as u32 == 0 {
                 break;
             }
         }
@@ -524,20 +532,15 @@ pub mod IDirectInput8 {
         _ptszUserName: u32,
         lpdiActionFormat: u32,
         lpCallback: u32,
-        pvRef: u32,
+        pvRef: crate::Uptr,
         dwFlags: u32,
     ) -> u32 {
         note("IDirectInput8::EnumDevicesBySemantics");
         if lpCallback == 0 || lpdiActionFormat == 0 {
             return semantics::DIERR_INVALIDPARAM;
         }
-        if crate::guest::user_bytes(
-            &ctx.memory,
-            lpdiActionFormat,
-            semantics::ACTIONFORMAT_SIZE as usize,
-        )
-        .is_none()
-        {
+        let format_size = semantics::layout(ctx).format_size;
+        if crate::guest::user_bytes(&ctx.memory, lpdiActionFormat, format_size as usize).is_none() {
             crate::guest::bad_pointer("IDirectInput8::EnumDevicesBySemantics", lpdiActionFormat);
             return semantics::E_POINTER;
         }
@@ -557,7 +560,14 @@ pub mod IDirectInput8 {
             device_instance(ctx, inst, kind, legacy);
             let flags = semantics::semantics_flags(ctx, kind, lpdiActionFormat);
             let f = ctx.indirect32(lpCallback);
-            let go_on = ctx.call_guest(f, &[inst, device, flags, remaining, pvRef]);
+            let args = [
+                inst.into(),
+                device.into(),
+                flags.into(),
+                remaining.into(),
+                pvRef.0,
+            ];
+            let go_on = crate::user32::call_whole(ctx, f, args) as u32;
             IDirectInputDevice8::Release(ctx, device);
             if go_on == 0 {
                 break;
@@ -909,7 +919,7 @@ pub mod IDirectInputDevice8 {
         if ppdeff == 0 {
             return semantics::E_POINTER;
         }
-        ctx.memory.write::<u32>(ppdeff, 0);
+        crate::guest::write_ptr(ctx, ppdeff, 0);
         DIERR_UNSUPPORTED
     }
 
@@ -1113,7 +1123,7 @@ pub mod IDirectInputDevice8 {
 
     /// HRESULT (LPDIDEVICEIMAGEINFOHEADERA lpdiDevImageInfoHeader)
     // Wine: dlls/dinput/ansi.c dinput_device_a_GetImageInfo: NULL is E_POINTER, a dwSize but
-    // sizeof(DIDEVICEIMAGEINFOHEADERA) (36) or a dwSizeImageInfo but sizeof(DIDEVICEIMAGEINFOA)
+    // sizeof(DIDEVICEIMAGEINFOHEADERA) (36; 40 for a 64-bit program) or a dwSizeImageInfo but sizeof(DIDEVICEIMAGEINFOA)
     // (352) DIERR_INVALIDPARAM; device.c dinput_device_GetImageInfo is a FIXME stub (DI_OK) whose
     // empty header is copied back (dideviceimageinfoheader_wtoa: no views, buttons, axes, POVs
     // or images).
@@ -1124,11 +1134,14 @@ pub mod IDirectInputDevice8 {
         if at == 0 {
             return semantics::E_POINTER;
         }
-        if crate::guest::user_bytes(&ctx.memory, at, 36).is_none() {
+        // DIDEVICEIMAGEINFOHEADERA: eight DWORDs, then lprgImageInfoArray.
+        let header: u32 = if ctx.cpu.long_mode() { 40 } else { 36 };
+        if crate::guest::user_bytes(&ctx.memory, at, header as usize).is_none() {
             crate::guest::bad_pointer("IDirectInputDevice8::GetImageInfo", at);
             return semantics::E_POINTER;
         }
-        if ctx.memory.read::<u32>(at) != 36 || ctx.memory.read::<u32>(at.wrapping_add(4)) != 352 {
+        if ctx.memory.read::<u32>(at) != header || ctx.memory.read::<u32>(at.wrapping_add(4)) != 352
+        {
             return semantics::DIERR_INVALIDPARAM;
         }
         // dwcViews, dwcButtons, dwcAxes, dwcPOVs; dwBufferUsed.
@@ -1156,6 +1169,10 @@ mod enum_tests;
 #[cfg(test)]
 #[path = "dinput8_qi_tests.rs"]
 mod qi_tests;
+
+#[cfg(all(test, feature = "x64"))]
+#[path = "dinput8_x64_tests.rs"]
+mod x64_tests;
 
 #[cfg(test)]
 mod tests {
