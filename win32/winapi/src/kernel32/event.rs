@@ -1027,7 +1027,7 @@ pub(crate) fn nt_wait(
         nt_timeout_ms(t, crate::kernel32::file_time_now())
     };
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
-    let before = last_error();
+    let before = crate::last_error::read_last_error(ctx);
     let r = wait_handles_ex(ctx, handles, all, ms, alertable);
     if r != WAIT_FAILED {
         return r;

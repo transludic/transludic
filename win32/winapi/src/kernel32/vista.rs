@@ -3455,7 +3455,7 @@ pub(crate) fn nt_map_view_of_section(
         m.pe_info.clone()
     };
 
-    let prev_err = super::last_error();
+    let prev_err = crate::last_error::read_last_error(ctx);
     let (addr, mapped_len) = map_view(
         ctx,
         section,

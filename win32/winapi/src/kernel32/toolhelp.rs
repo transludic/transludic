@@ -32,6 +32,9 @@ const THREADENTRY32_SIZE: u32 = 7 * 4;
 /// then szModule[MAX_MODULE_NAME32 + 1 = 256] and szExePath[MAX_PATH], CHAR or WCHAR), 32-bit.
 const MODULEENTRY32_SIZE: u32 = 8 * 4 + 256 + 260;
 const MODULEENTRY32W_SIZE: u32 = 8 * 4 + 2 * (256 + 260);
+/// The same in a 64-bit program: modBaseAddr and hModule are pointers, each at a multiple of 8.
+const MODULEENTRY32_SIZE_64: u32 = 568;
+const MODULEENTRY32W_SIZE_64: u32 = 1080;
 /// NORMAL_PRIORITY_CLASS's base priority, a normal thread's too.
 const NORMAL_BASE_PRIORITY: u32 = 8;
 
@@ -336,10 +339,12 @@ fn module_next(ctx: &mut Context, h: u32, lpme: u32, first: bool, wide: bool) ->
         crate::guest::bad_pointer(api, lpme);
         return false;
     };
-    let want = if wide {
-        MODULEENTRY32W_SIZE
-    } else {
-        MODULEENTRY32_SIZE
+    let long_mode = ctx.cpu.long_mode();
+    let want = match (long_mode, wide) {
+        (false, false) => MODULEENTRY32_SIZE,
+        (false, true) => MODULEENTRY32W_SIZE,
+        (true, false) => MODULEENTRY32_SIZE_64,
+        (true, true) => MODULEENTRY32W_SIZE_64,
     };
     if size < want {
         kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -372,10 +377,16 @@ fn module_next(ctx: &mut Context, h: u32, lpme: u32, first: bool, wide: bool) ->
     // dwSize (W only), th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage, modBaseAddr,
     // modBaseSize, hModule
     if wide {
-        out.extend_from_slice(&MODULEENTRY32W_SIZE.to_le_bytes());
+        out.extend_from_slice(&want.to_le_bytes());
     }
-    for v in [1, pid, 0xFFFF, 0xFFFF, base, image_size, base] {
-        out.extend_from_slice(&u32::to_le_bytes(v));
+    let words: &[u32] = if long_mode {
+        // (0: padding before each pointer, and the pointers' high halves)
+        &[1, pid, 0xFFFF, 0xFFFF, 0, base, 0, image_size, 0, base, 0]
+    } else {
+        &[1, pid, 0xFFFF, 0xFFFF, base, image_size, base]
+    };
+    for v in words {
+        out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend(fixed_text(name, 256, wide));
     out.extend(fixed_text(&path, 260, wide));

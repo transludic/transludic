@@ -273,6 +273,11 @@ impl Core {
         self
     }
 
+    /// The bytes HEAP_ZERO_MEMORY clears in a block of `bytes` (Rounding::zeroed_size).
+    pub fn zeroed_size(&self, bytes: u32) -> u32 {
+        self.rounding.zeroed_size(bytes)
+    }
+
     /// Whether `bytes` is more than a heap of fixed size gives in one block: a request for a
     /// large block, which only a growable heap can make (and which no block grows into where
     /// it is). The limits are Wine's largest fixed-heap blocks, recorded in both widths
@@ -1259,6 +1264,21 @@ impl Rounding {
     #[inline(always)]
     fn round_up(self, requested: u32) -> Option<u32> {
         Some(requested.checked_add(self.mask().wrapping_add(4))? & !self.mask())
+    }
+
+    /// The bytes HEAP_ZERO_MEMORY clears in a block of `requested`: up to the next multiple of
+    /// sizeof(void *), half the alignment, the block's tail slack included, so no stale data
+    /// shows past the size (kernel32 tests heap.c 3478-3494, issue 2258; a 64-bit program's:
+    /// kernel32/testdata/heap_tail_modules.w64.wine.txt). It stops where the block ends, 4 before
+    /// a multiple of the alignment: the next block's header is there.
+    // Wine: dlls/ntdll/heap.c initialize_block (zeroes the block's whole rounded user size)
+    fn zeroed_size(self, requested: u32) -> u32 {
+        let pointer = self.mask() >> 1;
+        let Some(end) = requested.checked_add(pointer).map(|n| n & !pointer) else {
+            return requested;
+        };
+        self.round_up(requested)
+            .map_or(end, |block| end.min(block.saturating_sub(4)))
     }
 
     /// The first place for a block's header at or after `addr`.

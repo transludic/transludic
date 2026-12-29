@@ -67,7 +67,7 @@ pub fn LdrLoadDll(
         0
     };
     let dont_resolve = load_flags & 1 != 0;
-    let prev_err = crate::kernel32::last_error();
+    let prev_err = crate::last_error::read_last_error(ctx);
     let h = crate::kernel32::load_library_ex(
         ctx,
         crate::kernel32::trim_trailing_spaces(&name),
@@ -1120,6 +1120,8 @@ pub fn NtCreateFile(
             };
             break 'open (status, 0, 0);
         }
+        // (It puts the last error back: the one the program may have written to its TEB.)
+        crate::last_error::read_last_error(ctx);
         crate::kernel32::nt_create_file(&dos, access, attributes, sharing, disposition, options)
     };
     let (status, h, info) = status;
@@ -1426,7 +1428,7 @@ pub fn NtUnmapViewOfSection(ctx: &mut Context, process: HANDLE, addr: u32) -> u3
     const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
     let h = process.to_raw();
     if crate::kernel32::selfproc::is_current(h) {
-        let err = crate::kernel32::last_error();
+        let err = crate::last_error::read_last_error(ctx);
         let ok = crate::kernel32::UnmapViewOfFile(ctx, addr);
         crate::kernel32::set_last_error(err);
         return if ok {

@@ -332,7 +332,7 @@ fn core_alloc(heap: &Core, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
     // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
     if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
         && !crate::heap::comes_zeroed(bytes)
-        && !crate::guest::fill(mem, addr, zeroed_size(bytes) as usize, 0)
+        && !crate::guest::fill(mem, addr, heap.zeroed_size(bytes) as usize, 0)
     {
         log::error!("HeapAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
         heap.free(mem, addr);
@@ -340,15 +340,6 @@ fn core_alloc(heap: &Core, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
         return 0;
     }
     addr
-}
-
-/// The bytes HEAP_ZERO_MEMORY clears in a block of `bytes`: up to the next multiple of
-/// sizeof(void *), the block's tail slack included, so no stale data shows past the size
-/// (kernel32 tests heap.c 3478-3494, issue 2258). Every block has room for it: the data of a
-/// block ends a multiple of 4 past its start (crate::heap).
-// Wine: dlls/ntdll/heap.c initialize_block (zeroes the block's whole rounded user size)
-fn zeroed_size(bytes: u32) -> u32 {
-    bytes.checked_add(3).map_or(bytes, |n| n & !3)
 }
 
 /// HeapValidate (issue 2261): a handle that is no heap is FALSE; a pointer is TRUE exactly when
@@ -700,7 +691,7 @@ fn core_realloc(
                 if !crate::guest::fill(
                     mem,
                     addr.wrapping_add(old_size),
-                    zeroed_size(bytes).saturating_sub(old_size) as usize,
+                    heap.zeroed_size(bytes).saturating_sub(old_size) as usize,
                     0,
                 ) {
                     log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
@@ -739,7 +730,7 @@ fn core_realloc(
             && !crate::guest::fill(
                 mem,
                 addr.wrapping_add(old_size),
-                zeroed_size(bytes).saturating_sub(old_size) as usize,
+                heap.zeroed_size(bytes).saturating_sub(old_size) as usize,
                 0,
             )
         {
@@ -779,7 +770,7 @@ fn core_realloc(
         && !crate::guest::fill(
             mem,
             new_addr.wrapping_add(old_size),
-            zeroed_size(bytes).saturating_sub(old_size) as usize,
+            heap.zeroed_size(bytes).saturating_sub(old_size) as usize,
             0,
         )
     {
