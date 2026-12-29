@@ -50,7 +50,7 @@ fn has_mui(ctx: &Context, path: &str) -> Result<bool, u32> {
             .map(|d| d.base)
     };
     if let Some(h) = loaded {
-        let err = kernel32::last_error();
+        let err = crate::last_error::read_last_error(ctx);
         let found = kernel32::find_resource_addr(ctx, h, exe::ResourceName::Id(1), typ());
         kernel32::set_last_error(err);
         return Ok(found != 0);
