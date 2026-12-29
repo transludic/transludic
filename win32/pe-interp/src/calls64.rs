@@ -174,14 +174,15 @@ pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
     }
 }
 
-/// A panic on one of the program's threads ends the run: a refused call, the interpreter's `end`.
-/// Unwinding would end that thread alone, and the others would go on or wait for it.
+/// A panic on another thread of the program than the first ends the run: a refused call, the
+/// interpreter's `end`. Unwinding would end that thread alone, and the others would go on or wait
+/// for it. (The first thread's panic ends the run in main.)
 #[cfg(unix)]
 fn end_run_on_panic() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         report(info);
-        if winapi::crash::thread_id().is_some() {
+        if winapi::crash::thread_id().is_some_and(|id| id != 1) {
             say_read();
             // As after a crash (direct.rs): another thread may be anywhere, so no exit functions.
             // Safety: ends the process.
