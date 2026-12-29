@@ -350,6 +350,8 @@ mod tests_heap_rtl;
 #[cfg(test)]
 mod tests_heap_validate;
 #[cfg(test)]
+mod tests_heap_zeroed_tail;
+#[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
 mod tests_heapwalk;
@@ -498,6 +500,8 @@ mod tests_sync_open;
 #[cfg(test)]
 mod tests_sysproc;
 #[cfg(test)]
+mod tests_teb64_error_kept;
+#[cfg(test)]
 mod tests_teb64_fields;
 #[cfg(test)]
 mod tests_teb_openthread;
@@ -549,6 +553,8 @@ mod tests_volpath;
 mod tests_vprot;
 #[cfg(test)]
 mod tests_vq;
+#[cfg(test)]
+mod tests_w64_module_entries;
 #[cfg(test)]
 mod tests_w64_programs;
 #[cfg(test)]
