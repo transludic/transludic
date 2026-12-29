@@ -218,6 +218,7 @@ fn enum_devices_passes_the_whole_pvref() {
                 let hr = call_win64(ctx, IDirectInput8::EnumDevices_win64, &args);
                 assert_eq!(hr as u32, DI_OK);
                 // DI8DEVTYPE_KEYBOARD, then DI8DEVTYPE_MOUSE.
+                // Recording: dinput64.c "EnumDevices.cb".
                 let all = [(0x13, PV_REF), (0x12, PV_REF)];
                 assert_eq!(*calls.borrow(), all[..count]);
             }
@@ -280,6 +281,7 @@ fn app_data_is_8_bytes() {
         for (dik, vkey) in KEYS {
             key(dik, vkey, true);
         }
+        // Recording: dinput64.c "data ofs=".
         assert_eq!(
             device_data(ctx, device),
             [(0, 0x80, value), (1, 0x80, PV_REF), (2, 0x80, u64::MAX)]

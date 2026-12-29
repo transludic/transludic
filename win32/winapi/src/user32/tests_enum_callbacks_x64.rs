@@ -65,6 +65,7 @@ fn monitor_enum_gets_whole_data() {
             let [monitor, hdc, rect, data] = seen[0];
             assert_ne!(monitor, 0);
             assert_eq!(hdc, 0, "a NULL hdc is passed on");
+            // Recording: doom_enums.c "whole=".
             assert_eq!(data, DATA);
             assert_eq!(ctx.memory.read::<[i32; 4]>(rect as u32), [0, 0, 640, 480]);
 
@@ -142,6 +143,7 @@ fn window_enums_get_whole_lparam() {
                         .any(|a| a[0] == u64::from(window) && a[1] == DATA),
                     "{name}: {seen:x?}"
                 );
+                // Recording: doom_enums.c "whole=".
                 assert!(seen.iter().all(|a| a[1] == DATA), "{name}: {seen:x?}");
                 // EnumChildWindows's result isn't used (Microsoft's page).
                 if name != "EnumChildWindows" {

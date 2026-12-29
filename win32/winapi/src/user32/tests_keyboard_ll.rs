@@ -241,6 +241,7 @@ fn recorded_releases_64() {
 fn swallowed_and_passed(long: bool) {
     let (mut ctx, calls, _) = setup(long, &[VK_TAB]);
     let ctx = &mut ctx;
+    // Recording: doom_llkeys.c "case swallowed" (the messages and key state below).
     // The host's keys.
     host_key(VK_TAB, 0x0f, true);
     host_key(0x41, 0x1e, true);
@@ -298,6 +299,7 @@ fn alt_tab_is_seen_with_alt_down() {
             host_key(VK_LMENU, 0x38, true);
             host_key(VK_TAB, 0x0f, true);
             assert!(calls.borrow().is_empty(), "held until the thread looks");
+            // Recording: doom_llkeys.c "case alt_tab_swallowed" (this message and the flags).
             assert_eq!(peek_key(ctx), Some((WM_SYSKEYDOWN, 0x12)));
             assert_eq!(peek_key(ctx), None);
             let seen: Vec<_> = calls
