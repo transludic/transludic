@@ -343,8 +343,8 @@ fn mouse_coords_in(st: &State, hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
 }
 
 /// The message of key `vkey` going down or up; `alt`, `ctrl`: Alt and Ctrl are down once it
-/// has; `alt_used`: since Alt went down a key other than Ctrl went down, or a key went up
-/// (input.rs note_alt).
+/// has; `alt_used`: Alt went down with Ctrl down, or since then a key other than Ctrl went down
+/// or a key went up (input.rs note_alt).
 pub(super) fn key_message(vkey: u8, down: bool, alt: bool, ctrl: bool, alt_used: bool) -> WM {
     // "System" keys: F10, keys with Alt held, and Alt itself (Microsoft's WM_SYSKEYDOWN
     // page), but none that leaves Ctrl down (AltGr is Ctrl with Alt; Windows: Wine's

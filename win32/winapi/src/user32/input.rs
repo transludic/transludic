@@ -853,11 +853,12 @@ impl Input {
     }
 
     /// Key `vkey` went down or up (before the key state has it): whether Alt, once pressed,
-    /// was used meanwhile. Ctrl going down doesn't use it, its release does.
+    /// was used meanwhile. Ctrl going down doesn't use it, its release does. Alt pressed with
+    /// Ctrl down counts as used (recorded: testdata/doom_llalt.wine.txt).
     pub(super) fn note_alt(&mut self, vkey: u8, down: bool) {
         if matches!(vkey, 0x12 | 0xa4 | 0xa5) {
             if down && !self.key_down(0x12) {
-                self.alt_used = false;
+                self.alt_used = self.key_down(0x11);
             }
         } else if !(down && matches!(vkey, 0x11 | 0xa2 | 0xa3)) {
             self.alt_used = true;

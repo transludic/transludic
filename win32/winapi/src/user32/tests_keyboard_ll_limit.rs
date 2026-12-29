@@ -334,3 +334,38 @@ fn alt_let_go_while_ctrl_is_down() {
         },
     );
 }
+
+/// Every row of testdata/doom_llalt.wine.txt (probe doom_llalt.c; 64-bit the same): keys with
+/// Alt, Shift, Ctrl and F10 in several orders. Each row lets go of all its keys.
+#[test]
+fn the_recorded_orders_of_alt() {
+    in_own_process(
+        concat!(module_path!(), "::the_recorded_orders_of_alt"),
+        || {
+            let mut keys = Vec::new();
+            for line in include_str!("testdata/doom_llalt.wine.txt").lines() {
+                let Some(row) = line.strip_prefix(" hook ") else {
+                    continue;
+                };
+                for key in row.split_whitespace() {
+                    let (vk, message) = key.split_once(':').unwrap();
+                    let vk = u32::from_str_radix(vk, 16).unwrap();
+                    let message = u32::from_str_radix(message, 16).unwrap();
+                    let scan = match vk {
+                        0x41 => 0x1e,
+                        0x73 => 0x3e,
+                        0x79 => 0x44,
+                        0xa0 => 0x2a,
+                        0xa2 => 0x1d,
+                        0xa4 => 0x38,
+                        _ => panic!("key {vk:#x}"),
+                    };
+                    let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    keys.push(((vk, scan), down, message));
+                }
+            }
+            assert_eq!(keys.len(), 64);
+            told_and_posted(&keys);
+        },
+    );
+}
