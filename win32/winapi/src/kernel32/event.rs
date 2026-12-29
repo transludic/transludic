@@ -315,6 +315,9 @@ pub enum Object {
     Snapshot(crate::kernel32::toolhelp::Snapshot),
     /// The NUL bit-bucket device (file.rs).
     Nul(u32),
+    /// A socket on the host's network (ws2_32/net/sock.rs).
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    Socket(crate::ws2_32::net::sock::SocketRef),
 }
 
 impl Object {
@@ -332,6 +335,8 @@ impl Object {
             Object::Process(p) => Some(&mut p.refs),
             Object::Mailslot(m) => Some(&mut m.refs),
             Object::Nul(r) => Some(r),
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            Object::Socket(s) => Some(&mut s.refs),
             _ => None,
         }
     }
@@ -809,7 +814,14 @@ fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Obje
                     }
                 }
             }
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            let mut closed_socket = None;
             let (shared, released_file) = match k.objects.remove(handle) {
+                #[cfg(all(unix, not(target_family = "wasm")))]
+                Some(Object::Socket(s)) => {
+                    closed_socket = Some(s.sock);
+                    (None, None)
+                }
                 Some(Object::FileMapping(m)) => {
                     super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
@@ -840,6 +852,10 @@ fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Obje
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            if let Some(sock) = closed_socket {
+                crate::ws2_32::net::sock::teardown(&sock);
+            }
             crate::kernel32::drop_file_locks(handle.to_raw());
             if let Some(kept) = released_file {
                 super::file::finish_mapped_file_close(kept.to_raw());
@@ -850,6 +866,54 @@ fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Obje
             true
         }
     }
+}
+
+/// A new handle for a socket.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn add_socket(sock: Arc<crate::ws2_32::net::sock::Socket>) -> HANDLE {
+    let entry = crate::ws2_32::net::sock::SocketRef { sock, refs: 1 };
+    lock().objects.add(Object::Socket(entry))
+}
+
+/// The socket `h` names.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn socket_of(h: HANDLE) -> Option<Arc<crate::ws2_32::net::sock::Socket>> {
+    match lock().objects.get(h) {
+        Some(Object::Socket(s)) => Some(s.sock.clone()),
+        _ => None,
+    }
+}
+
+/// closesocket: close `h` if it is a socket's handle.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn close_socket(h: HANDLE) -> bool {
+    let k = lock();
+    if !matches!(k.objects.get(h), Some(Object::Socket(_))) {
+        return false;
+    }
+    let closed = close_deferred_with(k, h, &mut None);
+    if closed {
+        // As CloseHandle does: the next handle of this value starts with no flags.
+        super::handleinfo::forget_flags(h.to_raw() & !3);
+    }
+    closed
+}
+
+/// Every socket's own handle.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn socket_handles() -> Vec<HANDLE> {
+    lock()
+        .objects
+        .iter()
+        .filter(|(_, o)| matches!(o, Object::Socket(_)))
+        .map(|(h, _)| h)
+        .collect()
+}
+
+/// HANDLE_FLAG_INHERIT of a handle just made.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn handle_inherits(raw: u32, inherit: bool) {
+    super::handleinfo::set_flags(raw, u32::from(inherit));
 }
 
 const WAIT_OBJECT_0: u32 = 0;
@@ -1576,15 +1640,26 @@ impl WaitRegistration<'_> {
 }
 
 /// wait_keys (a wait for any of them) under `outer`, a registration from
-/// `wait_registration` over the same handles, rather than one of its own.
+/// `wait_registration` over the same handles, rather than one of its own. It also ends, as
+/// timed out, once `ended` says so (asked at each gil::signal, when no handle is ready).
 pub(crate) fn wait_handles_registered(
     ctx: &mut Context,
     handles: &[HANDLE],
     ms: u32,
     outer: &WaitRegistration,
+    ended: &dyn Fn() -> bool,
 ) -> u32 {
     let held = WaitRefs::take(handles);
-    wait_handles_held(ctx, handles, false, ms, false, held, Some(&outer.waiter))
+    wait_handles_until(
+        ctx,
+        handles,
+        false,
+        ms,
+        false,
+        held,
+        Some(&outer.waiter),
+        ended,
+    )
 }
 
 /// The references a wait holds on its objects, released when the wait ends (before its APCs
@@ -1748,8 +1823,25 @@ fn wait_handles_held(
     held: WaitRefs,
     outer: Option<&EventWaiter>,
 ) -> u32 {
+    wait_handles_until(ctx, handles, all, ms, alertable, held, outer, &|| false)
+}
+
+/// wait_handles_held, which `ended` can end early (wait_handles_registered; a wait for any).
+#[allow(clippy::too_many_arguments)]
+fn wait_handles_until(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+    held: WaitRefs,
+    outer: Option<&EventWaiter>,
+    ended: &dyn Fn() -> bool,
+) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
+    // Whether `ended` ended the wait.
+    let mut stopped = false;
     let mut first = true;
     let timers = !crate::kernel32::in_critical_section();
     // A wait for any of several looks at all of them before it takes one's signal: a bad handle
@@ -1840,6 +1932,10 @@ fn wait_handles_held(
             if alertable && crate::kernel32::apc_pending(tid) {
                 return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
             }
+            if ended() {
+                stopped = true;
+                return Some(Ok(WAIT_TIMEOUT));
+            }
             outer.unwrap_or(&registered).register(&mut k);
             None
         },
@@ -1870,6 +1966,8 @@ fn wait_handles_held(
             [winmm, due, child].into_iter().flatten().min()
         },
     );
+    // From here on the same as a wait whose time ran out.
+    let r = if stopped { None } else { r };
     // A grant made after the last look at the handles, as the deadline passed, still satisfied
     // the wait (it was made while the thread was registered, which ends only here). Only a host
     // thread can make one then (signal_event: dsound's mixer), between wait_until's `ready` and

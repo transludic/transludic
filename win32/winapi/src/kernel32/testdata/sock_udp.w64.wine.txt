@@ -1,0 +1,141 @@
+# wine: wine-12.0-rc1
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 00006F9455AC0000: builtin
+# wsock32: build_module Loaded L"C:\\windows\\system32\\wsock32.dll" at 00006F94554A0000: builtin
+getsockname unbound udp: ret -1 err 10022 len 16 family ffffcccc port other addr cccccccc zero cc
+sendto from unbound: ret 3 err 0
+after sendto: bound 1
+getsockname after sendto: ret 0 err 0 len 16 family 0002 port same addr 00000000 zero 0
+recvfrom it: ret 3 err 0 buf 616263cccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+send unconnected: ret -1 err 10057
+sendto NULL address: ret -1 err 10057
+sendto NULL address len 16: ret -1 err 10057
+sendto port 0: ret 1 err 0
+sendto 0.0.0.0: ret 1 err 0
+sendto tolen 0: ret -1 err 10014
+sendto tolen 8: ret -1 err 10014
+sendto tolen 15: ret -1 err 10014
+sendto tolen 128: ret 1 err 0
+sendto family 23: ret -1 err 10014
+sendto family 0: ret -1 err 10022
+sendto NULL buffer len 4: ret -1 err 10014
+sendto NULL buffer len 0: ret 0 err 0
+sendto MSG_OOB: ret -1 err 10045
+sendto MSG_DONTROUTE: ret 1 err 0
+sendto flag 0x100: ret 1 err 0
+recvfrom unbound non-blocking: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+recv unbound non-blocking: ret -1 err 10035 buf cc
+recvfrom unbound blocking: still blocked after 2 s
+recvfrom unbound blocking: ret -1 err 10022
+recvfrom len 3 of 6: ret -1 err 10040 buf 616263cccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+the next recvfrom: ret 2 err 0 buf 5859cccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+then: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+recvfrom MSG_PEEK len 3 of 6: ret -1 err 10040 buf 616263cccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom MSG_PEEK len 16: ret 6 err 0 buf 616263646566cccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom after the peeks: ret 6 err 0 buf 616263646566cccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom len 0: ret -1 err 10040 buf cccccccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+after len 0: ret 2 err 0 buf 5859cccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+recv len 3 of 6: ret -1 err 10040 buf 616263cc
+recv the next: ret 2 err 0 buf 5859cc
+recvfrom NULL from, NULL fromlen: ret 6 err 0 buf 616263646566cc
+recvfrom NULL from, fromlen 16: ret 6 err 0 len 16
+recvfrom fromlen 8: ret 6 err 0 buf 616263646566cccc len -1 family ffffcccc port other addr cccccccc zero cc
+after fromlen 8: ret 2 err 0 buf 5859cccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom fromlen 32: ret 6 err 0 buf 616263646566cccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom NULL buffer: ret -1 err 10014
+after NULL buffer: ret 6 err 0 buf 616263646566cccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom MSG_OOB: ret 6 err 0 buf 616263646566cccc len 16 family 0002 port same addr 7f000001 zero 0
+recvfrom flag 0x100: ret 2 err 0 buf 5859cccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+FIONREAD with 6 and 2 queued: 6
+sendto len 0: ret 0 err 0
+empty datagram: readable 1
+empty datagram: FIONREAD 0
+recvfrom the empty datagram: ret 0 err 0 buf cccccccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+after the empty datagram: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+recv len 16 of an empty datagram: ret 0 err 0 buf cc
+SO_RCVTIMEO 300: recvfrom: ret -1 err 10060 within 200..5000 ms
+recvfrom after the timeout: ret 1 err 0 buf 74cccccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+blocking recvfrom, nothing there: returned 0
+blocking recvfrom woken by a datagram: ret 4 err 0
+udp connect unbound: ret 0 err 4660
+udp getsockname connected: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+udp getpeername: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+udp send connected: ret 1 err 0
+peer got it: ret 1 err 0 buf 61cccccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+udp sendto connected, NULL address: ret 1 err 0
+peer got that: ret 1 err 0 buf 62cccccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+udp sendto connected, other address: ret 1 err 0
+the other address got it 1, the peer 0
+datagram from a third socket to a connected one: readable 0
+recvfrom then: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+datagram from the peer: ret 2 err 0 buf 6f6bcccccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+udp connect again to another: ret 0 err 4660
+udp getpeername after that: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+udp getsockname after that: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+udp connect port 0: ret 0 err 4660
+udp getpeername after port 0: ret 0 err 0 len 16 family 0002 port 0 addr 7f000001 zero 0
+udp connect 0.0.0.0:0: ret 0 err 4660
+udp getpeername after 0.0.0.0:0: ret 0 err 0 len 16 family 0002 port 0 addr 00000000 zero 0
+udp send after 0.0.0.0:0: ret 1 err 0
+udp connect AF_UNSPEC: ret 0 err 4660
+udp getpeername after AF_UNSPEC: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+udp send after AF_UNSPEC: ret -1 err 10057
+udp getsockname after AF_UNSPEC: ret 0 err 0 len 16 family 0002 port 0 addr 00000000 zero 0
+datagram after disconnect: readable 0
+queued from a third before connect: ret 5 err 0 buf 6561726c79cccccc len 16 family 0002 port same addr 7f000001 zero 0
+default: send to a closed port: ret 1 err 0
+default: select then: ret 1 err 0 read 0 write 1 except 0
+default: recvfrom: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+default: recvfrom again: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+default: a second sendto with the report unread: ret 1 err 0
+default: report and a datagram: first: ret 4 err 0 buf 6c697665cccccccc len 16 family 0002 port same addr 7f000001 zero 0
+default: report and a datagram: second: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+SIO_UDP_CONNRESET FALSE: ret 0 err 0 bytes 00000000
+CONNRESET off: send to a closed port: ret 1 err 0
+CONNRESET off: select then: ret 1 err 0 read 0 write 1 except 0
+CONNRESET off: recvfrom: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+CONNRESET off: recvfrom again: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+CONNRESET off: a second sendto with the report unread: ret 1 err 0
+CONNRESET off: report and a datagram: first: ret 4 err 0 buf 6c697665cccccccc len 16 family 0002 port same addr 7f000001 zero 0
+CONNRESET off: report and a datagram: second: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+SIO_UDP_CONNRESET FALSE first: ret 0 err 0 bytes 00000000
+SIO_UDP_CONNRESET TRUE: ret 0 err 0 bytes 00000000
+CONNRESET on: send to a closed port: ret 1 err 0
+CONNRESET on: select then: ret 1 err 0 read 0 write 1 except 0
+CONNRESET on: recvfrom: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+CONNRESET on: recvfrom again: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+CONNRESET on: a second sendto with the report unread: ret 1 err 0
+CONNRESET on: report and a datagram: first: ret 4 err 0 buf 6c697665cccccccc len 16 family 0002 port same addr 7f000001 zero 0
+CONNRESET on: report and a datagram: second: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+connected: send to a closed port: ret 1 err 0
+connected: select then: ret 1 err 0 read 0 write 1 except 0
+connected: recvfrom: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+connected: recvfrom again: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+connected: a second sendto with the report unread: ret 1 err 0
+connected: report and a datagram: first: ret -1 err 10061 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+connected: report and a datagram: second: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+SO_MAX_MSG_SIZE: ret 0 err 4660 value 65507 len 4
+sendto 65507 bytes: ret 65507 err 0
+recvfrom after 65507: ret 65507 err 4660
+sendto 65508 bytes: ret -1 err 10040
+recvfrom after 65508: ret -1 err 4660
+sendto 65536 bytes: ret -1 err 10040
+recvfrom after 65536: ret -1 err 4660
+sendto 70000 bytes: ret -1 err 10040
+recvfrom after 70000: ret -1 err 4660
+SO_BROADCAST as created: ret 0 err 0 value 0 len 4
+sendto 255.255.255.255 without SO_BROADCAST: ret -1 err 10013
+sendto 127.255.255.255 without SO_BROADCAST: ret -1 err 10013
+connect 255.255.255.255 without SO_BROADCAST: ret 0 err 4660
+send then: ret 1 err 0
+getpeername then: ret 0 err 0 len 16 family 0002 port same addr ffffffff zero 0
+WSASendTo 2+4: ret 0 err 0 n 00000006
+WSASendTo NULL count: ret -1 err 10014
+WSASendTo count 0: ret 0 err 0 n 00000000
+WSASendTo no address, unconnected: ret -1 err 10057 n cccccccc
+WSARecvFrom 3+5 of 6: ret 0 err 0 n 00000006 flags 00000000 buf 616263646566cccc len 16 family 0002 port same addr 7f000001 zero 0
+WSARecvFrom 3 of 6: ret -1 err 10040 n cccccccc flags 00000000 buf 616263cccccccccc len 16 family 0002 port same addr 7f000001 zero 0
+WSARecvFrom nothing there: ret -1 err 10035 n cccccccc flags 00000000 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+recvfrom from, NULL fromlen: ret -1 err 10014 family ffffcccc port other addr cccccccc zero cc
+after NULL fromlen: ret -1 err 10035 buf cccccccccccccccc len 16 family ffffcccc port other addr cccccccc zero cc
+sendto tolen -1: ret 1 err 0
+end

@@ -355,7 +355,10 @@ fn a_wait_outlives_the_handle_it_was_given() {
             let registered = wait_registration(ctx.thread_id, &keys, 1000).unwrap();
             assert!(CloseHandle(ctx, e));
             assert!(CloseHandle(ctx, d));
-            assert_eq!(wait_handles_registered(ctx, &keys, 0, &registered), 0);
+            assert_eq!(
+                wait_handles_registered(ctx, &keys, 0, &registered, &|| false),
+                0
+            );
             drop(registered);
             assert!(lock().objects.object(keys[0]).is_none(), "then it goes");
         },

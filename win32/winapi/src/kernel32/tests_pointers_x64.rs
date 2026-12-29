@@ -414,10 +414,11 @@ mod x64 {
             assert_eq!(stored(&ctx, OUT2, "affinity: system"), 1);
 
             // Read, a source that isn't mapped, a buffer that isn't: the count each time.
+            // (The source is in the heap: nothing below 64 KB can be read, tests_low_pointers.rs.)
             for (source, buffer, ok, count, what) in [
-                (0x4000, 0x5000, 1, 16, "read"),
+                (0x21_0000, 0x5000, 1, 16, "read"),
                 (0x18_0000, 0x5000, 0, 0, "bad source"),
-                (0x4000, 0x18_0000, 0, 0, "bad buffer"),
+                (0x21_0000, 0x18_0000, 0, 0, "bad buffer"),
             ] {
                 poison(&mut ctx);
                 let args = [PROCESS, source, buffer, 16, out];
@@ -427,7 +428,7 @@ mod x64 {
             }
             // A SIZE_T of 4 GB and 16 bytes is refused, not read as 16 bytes.
             poison(&mut ctx);
-            let args = [PROCESS, 0x4000, 0x5000, 0x1_0000_0010, out];
+            let args = [PROCESS, 0x21_0000, 0x5000, 0x1_0000_0010, out];
             assert_eq!(call_win64(&mut ctx, ReadProcessMemory_win64, &args), 0);
             assert_eq!(stored(&ctx, OUT, "4 GB"), 0);
 

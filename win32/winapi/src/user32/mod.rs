@@ -49,6 +49,7 @@ mod dialog;
 mod dialog_canvas;
 mod dialog_create;
 mod dialog_modal;
+pub(crate) use dialog_modal::unattended_of;
 mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
@@ -514,6 +515,12 @@ mod tests_load_accel_a;
 mod tests_mouse_params_c35;
 #[cfg(test)]
 mod tests_post_dead_thread_c36;
+#[cfg(test)]
+mod tests_post_wake;
+#[cfg(test)]
+mod tests_post_wake_more;
+#[cfg(test)]
+mod tests_post_wake_steps;
 #[cfg(test)]
 mod tests_stdctrl;
 #[cfg(test)]

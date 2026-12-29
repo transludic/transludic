@@ -47,6 +47,12 @@ fn not_a_socket() -> i32 {
 // Wine: dlls/ws2_32/socket.c WSAStartup
 #[win32_derive::dllexport]
 pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
+    crate::wsock32::log_network();
+    // On a host network ws2_32 starts it too, and counts with wsock32.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if crate::wsock32::real_network().is_some() {
+        return crate::wsock32::start_real(_ctx, wVersionRequested, lpWSAData) as i32;
+    }
     crate::faked::faked!(
         "ws2_32",
         "WSAStartup: WSASYSNOTREADY, no sockets in the browser (Wine succeeds)"
@@ -61,6 +67,16 @@ pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) ->
 #[win32_derive::dllexport]
 pub fn WSACleanup(_ctx: &mut Context) -> i32 {
     if crate::wsock32::end_startup() {
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if crate::wsock32::real_network().is_some() {
+            if !net::sock::on() {
+                // The last one (the closes leave the last error as it was).
+                let before = crate::last_error::read_last_error(_ctx);
+                net::sock::close_all(_ctx);
+                crate::kernel32::set_last_error(before);
+            }
+            return 0;
+        }
         if !crate::wsock32::null() {
             null_net::close_all(_ctx);
         }
@@ -102,6 +118,20 @@ pub fn WSAIoctl(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        let args = net::calls::Ioctl {
+            code: dwIoControlCode,
+            input: lpvInBuffer,
+            input_len: cbInBuffer,
+            output: lpvOutBuffer,
+            output_len: cbOutBuffer,
+            returned: lpcbBytesReturned,
+            overlapped: lpOverlapped,
+            completion: lpCompletionRoutine,
+        };
+        return net::calls::wsa_ioctl(_ctx, s, args);
+    }
     if crate::wsock32::null() {
         return null_net::ioctl(
             _ctx,
@@ -121,6 +151,10 @@ pub fn WSAIoctl(
 // Wine: dlls/ws2_32/socket.c WSASocketW (num_startup 0)
 #[win32_derive::dllexport]
 pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::sock::create(af, ty, protocol, true) as i32;
+    }
     fail_with(WSANOTINITIALISED)
 }
 /// closesocket: WSANOTINITIALISED (checked before the socket).
@@ -128,42 +162,70 @@ pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
 // Wine: dlls/ws2_32/socket.c closesocket (num_startup 0)
 #[win32_derive::dllexport]
 pub fn closesocket(_ctx: &mut Context, s: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::sock::close(s);
+    }
     fail_with(WSANOTINITIALISED)
 }
 // provenance: wine-informed dlls/ws2_32/socket.c bind
 // Wine: dlls/ws2_32/socket.c bind (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn bind(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::bind(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c connect
 // Wine: dlls/ws2_32/socket.c connect (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn connect(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::connect(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c listen
 // Wine: dlls/ws2_32/socket.c listen (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn listen(_ctx: &mut Context, s: u32, backlog: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::listen(_ctx, s, backlog);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c accept
 // Wine: dlls/ws2_32/socket.c accept (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn accept(_ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::accept(_ctx, s, addr, addrlen) as i32;
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c send
 // Wine: dlls/ws2_32/socket.c send (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn send(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::send(_ctx, s, buf, len, flags);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c recv
 // Wine: dlls/ws2_32/socket.c recv (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn recv(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::recv(_ctx, s, buf, len, flags);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c sendto
@@ -178,6 +240,10 @@ pub fn sendto(
     to: u32,
     tolen: i32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::sendto(_ctx, s, buf, len, flags, to, tolen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c recvfrom
@@ -192,6 +258,10 @@ pub fn recvfrom(
     from: u32,
     fromlen: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::recvfrom(_ctx, s, buf, len, flags, from, fromlen);
+    }
     not_a_socket()
 }
 /// select: WSAEINVAL when the sets hold no socket at all (NULL or empty), else WSAENOTSOCK for
@@ -207,6 +277,10 @@ pub fn select(
     exceptfds: u32,
     timeout: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::select::select(ctx, readfds, writefds, exceptfds, timeout);
+    }
     let held = [readfds, writefds, exceptfds]
         .into_iter()
         .any(|set| set != 0 && ctx.memory.read::<u32>(set) != 0);
@@ -218,6 +292,11 @@ pub fn select(
 // Wine: dlls/ws2_32/socket.c __WSAFDIsSet
 #[win32_derive::dllexport]
 pub fn __WSAFDIsSet(ctx: &mut Context, fd: Uptr, set: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        // (No socket's value has more than 32 bits.)
+        return u32::try_from(fd.0).is_ok_and(|fd| net::select::is_set(ctx, fd, set)) as i32;
+    }
     let Some(n) =
         crate::guest::user_bytes(&ctx.memory, set, 4).map(|_| ctx.memory.read::<u32>(set))
     else {
@@ -233,6 +312,10 @@ pub fn __WSAFDIsSet(ctx: &mut Context, fd: Uptr, set: u32) -> i32 {
 // Wine: dlls/ws2_32/socket.c ioctlsocket (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ioctlsocket(_ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::ioctlsocket(_ctx, s, cmd, argp);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c setsockopt
@@ -246,6 +329,10 @@ pub fn setsockopt(
     optval: u32,
     optlen: i32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::options::setsockopt(_ctx, s, level, optname, optval, optlen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c getsockopt
@@ -259,24 +346,40 @@ pub fn getsockopt(
     optval: u32,
     optlen: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::options::getsockopt(_ctx, s, level, optname, optval, optlen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c getsockname
 // Wine: dlls/ws2_32/socket.c getsockname (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getsockname(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::getsockname(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c getpeername
 // Wine: dlls/ws2_32/socket.c getpeername (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getpeername(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::getpeername(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c shutdown
 // Wine: dlls/ws2_32/socket.c shutdown (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn shutdown(_ctx: &mut Context, s: u32, how: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::shutdown(_ctx, s, how);
+    }
     not_a_socket()
 }
 #[win32_derive::dllexport]
@@ -294,6 +397,10 @@ pub fn ntohs(_ctx: &mut Context, netshort: u32) -> u32 {
 // Wine: dlls/ws2_32/protocol.c gethostname
 #[win32_derive::dllexport]
 pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::names::gethostname(ctx, name, namelen);
+    }
     const HOST: &[u8] = b"localhost\0";
     if name == 0 || namelen < HOST.len() as i32 {
         return fail_with(WSAEFAULT);
@@ -313,10 +420,23 @@ pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
 // Wine: dlls/ws2_32/protocol.c gethostbyname (num_startup 0)
 #[win32_derive::dllexport]
 pub fn gethostbyname(_ctx: &mut Context, name: u32) -> u32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::names::gethostbyname(_ctx, name);
+    }
     crate::kernel32::set_last_error(WSANOTINITIALISED);
     0
 }
-/// getaddrinfo before a successful WSAStartup (always, here): *ppResult NULL, then
+/// What a lookup that isn't done answers: WSANOTINITIALISED before WSAStartup, and on a host
+/// network, where WSAStartup succeeded, WSANO_RECOVERY: a failure asking again doesn't mend.
+fn no_lookup_error() -> u32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return 11003; // WSANO_RECOVERY
+    }
+    WSANOTINITIALISED
+}
+/// getaddrinfo before a successful WSAStartup (always, without a host network): *ppResult NULL, then
 /// WSANOTINITIALISED, returned and as the last error, as Microsoft documents it. Wine starts
 /// with `*info = NULL` too and fails no-name-no-service with WSAHOST_NOT_FOUND, but resolves
 /// names without WSAStartup (refused through faked!). Issue 1104: *ppResult was left unset.
@@ -337,15 +457,21 @@ pub fn getaddrinfo(
     // checks startup first). Wine fails no name and no service with WSAHOST_NOT_FOUND before
     // anything else, and resolves names without WSAStartup.
     if pNodeName == 0 && pServiceName == 0 {
-        crate::kernel32::set_last_error(WSANOTINITIALISED);
-        return WSANOTINITIALISED as i32;
+        const WSAHOST_NOT_FOUND: u32 = 11001;
+        let error = match no_lookup_error() {
+            WSANOTINITIALISED => WSANOTINITIALISED,
+            _ => WSAHOST_NOT_FOUND, // started: neither name (Microsoft's EAI_NONAME)
+        };
+        crate::kernel32::set_last_error(error);
+        return error as i32;
     }
+    let error = no_lookup_error();
     crate::faked::faked!(
         "ws2_32",
-        "getaddrinfo: WSANOTINITIALISED, no name is resolved (Wine resolves without WSAStartup)"
+        "getaddrinfo: no name is resolved (WSANOTINITIALISED, or WSANO_RECOVERY on a host network)"
     );
-    crate::kernel32::set_last_error(WSANOTINITIALISED);
-    WSANOTINITIALISED as i32
+    crate::kernel32::set_last_error(error);
+    error as i32
 }
 /// freeaddrinfo: getaddrinfo never hands out a list here, so there is nothing to free.
 // Wine: dlls/ws2_32/protocol.c freeaddrinfo (walks and frees the list; NULL is nothing)
@@ -356,7 +482,7 @@ pub fn freeaddrinfo(_ctx: &mut Context, pAddrInfo: u32) {
     }
 }
 /// getnameinfo before WSAStartup: WSANOTINITIALISED (Microsoft's documented error), set as the
-/// last error too; no lookup is made (Wine's goes to the host: refused through faked!).
+/// last error too (`no_lookup_error`); no lookup is made (Wine's goes to the host: refused through faked!).
 // Wine: dlls/ws2_32/protocol.c getnameinfo
 #[win32_derive::dllexport]
 pub fn getnameinfo(
@@ -369,12 +495,13 @@ pub fn getnameinfo(
     ServiceBufferSize: u32,
     Flags: i32,
 ) -> i32 {
+    let error = no_lookup_error();
     crate::faked::faked!(
         "ws2_32",
-        "getnameinfo: WSANOTINITIALISED, no lookup (Wine looks up without WSAStartup)"
+        "getnameinfo: no lookup (WSANOTINITIALISED, or WSANO_RECOVERY on a host network)"
     );
-    crate::kernel32::set_last_error(WSANOTINITIALISED);
-    WSANOTINITIALISED as i32
+    crate::kernel32::set_last_error(error);
+    error as i32
 }
 
 // The WSAAsync* calls (wsock32 exports them too). Wine answers each request by posting the
@@ -397,7 +524,8 @@ fn next_async_handle() -> u32 {
 
 /// WSAAsyncGetHostByName: a request handle, then the reply (wParam the handle, lParam
 /// WSAMAKEASYNCREPLY(0, WSANOTINITIALISED): gethostbyname before WSAStartup); the buffer is
-/// untouched.
+/// untouched. On a host network the reply's error is WSANO_RECOVERY, a failure that asking
+/// again doesn't mend (faked).
 // provenance: wine-informed dlls/ws2_32/async.c WSAAsyncGetHostByName async_gethostbyname copy_he
 // Wine: dlls/ws2_32/async.c WSAAsyncGetHostByName
 #[win32_derive::dllexport]
@@ -409,6 +537,15 @@ pub fn WSAAsyncGetHostByName(
     buf: u32,
     buflen: i32,
 ) -> u32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        const WSANO_RECOVERY: u32 = 11003;
+        crate::faked::faked!(
+            "ws2_32",
+            "WSAAsyncGetHostByName on a host network: the reply is WSANO_RECOVERY"
+        );
+        return post_async_reply(hWnd, wMsg, WSANO_RECOVERY << 16);
+    }
     post_async_reply(hWnd, wMsg, WSANOTINITIALISED << 16) // MAKELPARAM(0, error)
 }
 
@@ -429,11 +566,19 @@ pub fn WSACancelAsyncRequest(_ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
     0
 }
 
-/// WSAAsyncSelect: the socket isn't one, WSAENOTSOCK.
+/// WSAAsyncSelect: the socket isn't one, WSAENOTSOCK. A host socket: WSAEOPNOTSUPP (faked).
 // provenance: wine-informed dlls/ws2_32/socket.c WSAAsyncSelect
 // Wine: dlls/ws2_32/socket.c WSAAsyncSelect
 #[win32_derive::dllexport]
 pub fn WSAAsyncSelect(_ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if net::sock::get(s).is_none() {
+            return FAIL;
+        }
+        crate::faked::faked!("ws2_32", "WSAAsyncSelect on a host socket: WSAEOPNOTSUPP");
+        return fail_with(net::errors::WSAEOPNOTSUPP);
+    }
     not_a_socket()
 }
 
@@ -567,6 +712,16 @@ pub fn WSASocketW(
     g: u32,
     dwFlags: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+        let inherit = dwFlags & WSA_FLAG_NO_HANDLE_INHERIT == 0;
+        if lpProtocolInfo != 0 {
+            return net::wsa::socket_from_info(_ctx, af, ty, protocol, lpProtocolInfo, inherit)
+                as i32;
+        }
+        return net::sock::create(af, ty, protocol, inherit) as i32;
+    }
     fail_with(WSANOTINITIALISED)
 }
 
@@ -585,6 +740,26 @@ pub fn WSASend(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSASend with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        return net::wsa::send(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesSent,
+            dwFlags,
+            None,
+        );
+    }
     if crate::wsock32::null() {
         return null_net::send(
             _ctx,
@@ -617,6 +792,26 @@ pub fn WSARecv(
 ) -> i32 {
     if dwBufferCount == 0 {
         return fail_with(WSAEINVAL);
+    }
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSARecv with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        return net::wsa::recv(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesRecvd,
+            lpFlags,
+            None,
+        );
     }
     if crate::wsock32::null() {
         return null_net::recv(_ctx, s, dwBufferCount, lpOverlapped, lpCompletionRoutine);
@@ -692,6 +887,18 @@ pub fn WSAGetOverlappedResult(
     if crate::wsock32::null() {
         return null_net::overlapped_result(_ctx, s, lpOverlapped, lpcbTransfer, fWait, lpdwFlags);
     }
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if net::sock::get(s).is_some() {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSAGetOverlappedResult on a host socket: WSAEOPNOTSUPP (overlapped I/O isn't \
+                 done yet)"
+            );
+            fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        return false;
+    }
     not_a_socket();
     false
 }
@@ -716,6 +923,30 @@ pub fn WSARecvFrom(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSARecvFrom with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        if dwBufferCount == 0 {
+            return fail_with(WSAEINVAL);
+        }
+        let from = (lpFrom != 0).then_some((lpFrom, lpFromlen));
+        return net::wsa::recv(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesRecvd,
+            lpFlags,
+            from,
+        );
+    }
     if crate::wsock32::null() {
         if dwBufferCount == 0 {
             return fail_with(WSAEINVAL);
@@ -742,6 +973,27 @@ pub fn WSASendTo(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        if lpOverlapped != 0 || lpCompletionRoutine != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSASendTo with an OVERLAPPED or a completion routine: WSAEOPNOTSUPP (overlapped \
+                 I/O isn't done yet)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        let to = (lpTo != 0).then_some((lpTo, iTolen as u32));
+        return net::wsa::send(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesSent,
+            dwFlags,
+            to,
+        );
+    }
     if crate::wsock32::null() {
         return null_net::send(
             _ctx,
@@ -754,6 +1006,79 @@ pub fn WSASendTo(
         );
     }
     not_a_socket()
+}
+
+/// WSAAccept: accept, asking the program's condition function about the connection first.
+// Wine: dlls/ws2_32/socket.c WSAAccept
+#[win32_derive::dllexport]
+pub fn WSAAccept(
+    ctx: &mut Context,
+    s: u32,
+    addr: u32,
+    addrlen: u32,
+    lpfnCondition: u32,
+    dwCallbackData: Uptr,
+) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() && lpfnCondition != 0 {
+        return net::wsa::accept(ctx, s, addr, addrlen, lpfnCondition, dwCallbackData.0) as i32;
+    }
+    accept(ctx, s, addr, addrlen)
+}
+
+/// WSAConnect: connect. TCP carries no data with a connect, so the caller's and callee's
+/// buffers and the quality of service are not used (sock_tcp: it succeeds with them).
+#[win32_derive::dllexport]
+pub fn WSAConnect(
+    ctx: &mut Context,
+    s: u32,
+    name: u32,
+    namelen: i32,
+    lpCallerData: u32,
+    lpCalleeData: u32,
+    lpSQOS: u32,
+    lpGQOS: u32,
+) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() && (lpCallerData != 0 || lpCalleeData != 0 || lpSQOS | lpGQOS != 0) {
+        crate::faked::faked!(
+            "ws2_32",
+            "WSAConnect's connect data and quality of service: ignored"
+        );
+    }
+    connect(ctx, s, name, namelen)
+}
+
+fn duplicate(ctx: &mut Context, s: u32, process: u32, info: u32, wide: bool) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::wsa::duplicate(ctx, s, process, info, wide);
+    }
+    not_a_socket()
+}
+
+/// WSADuplicateSocketA: what WSASocket needs to share socket `s` (within this process).
+// Wine: dlls/ws2_32/socket.c WSADuplicateSocketA
+#[win32_derive::dllexport]
+pub fn WSADuplicateSocketA(
+    ctx: &mut Context,
+    s: u32,
+    dwProcessId: u32,
+    lpProtocolInfo: u32,
+) -> i32 {
+    duplicate(ctx, s, dwProcessId, lpProtocolInfo, false)
+}
+
+/// WSADuplicateSocketW: WSADuplicateSocketA with a WSAPROTOCOL_INFOW.
+// Wine: dlls/ws2_32/socket.c WSADuplicateSocketW
+#[win32_derive::dllexport]
+pub fn WSADuplicateSocketW(
+    ctx: &mut Context,
+    s: u32,
+    dwProcessId: u32,
+    lpProtocolInfo: u32,
+) -> i32 {
+    duplicate(ctx, s, dwProcessId, lpProtocolInfo, true)
 }
 
 /// inet_addr: an IPv4 address in dotted form ("a.b.c.d", or "a.b.c" with c a 16-bit part,
@@ -913,8 +1238,49 @@ pub fn ordinal151(ctx: &mut Context, s: Uptr, set: u32) -> i32 {
     __WSAFDIsSet(ctx, s, set)
 }
 
+// (Which network a launched program gets.)
+pub(crate) mod choice;
 // gethostbyaddr, getservbyname, getservbyport: ws2_32/resolve.rs.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) mod net;
 mod resolve;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_close;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_errors;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_mode;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_names;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_life;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_opt;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_select;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_tcp;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_replay_udp;
+#[cfg(test)]
+mod tests_net_review;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_udp;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_util;
+
+/// Thread `tid` has ended: whatever it was blocked in here is over.
+pub(crate) fn thread_ended(tid: u32) {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    {
+        net::wait::thread_ended(tid);
+        net::names::thread_ended(tid);
+    }
+    #[cfg(not(all(unix, not(target_family = "wasm"))))]
+    let _ = tid;
+}
 
 // The null network's sockets, for wsock32's calls and ws2_32's WSAIoctl, WSASend, WSARecv,
 // WSASendTo, WSARecvFrom and WSAGetOverlappedResult.

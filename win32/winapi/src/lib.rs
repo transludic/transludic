@@ -143,6 +143,7 @@ pub mod webgpu;
 pub mod wing32;
 pub mod winmm;
 pub mod ws2_32;
+pub use ws2_32::choice::launcher_asks_for_network;
 pub mod wsock32;
 
 /// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
@@ -540,6 +541,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let mut mappings = Mappings::default();
     mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    cpu_info::init(&memory, exe.image_base); // the machine the program sees
     // The single-image loader has exactly one translated module. Its init registers lock
     // semantics before any kernel32 lock or diagnostic can choose a mode.
     crate::gil::note_translated_modules(1);
@@ -742,12 +744,18 @@ pub mod test_util {
     pub const CALLBACK_64: u32 = 0x1700;
     #[cfg(feature = "x64")]
     pub const SEEN_64: u32 = 0x3800;
+    /// While set, a thread in the routine at CALLBACK_64 stays there (asleep, so others run).
+    #[cfg(feature = "x64")]
+    pub static HOLD_64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(feature = "x64")]
     fn callback_64(ctx: &mut Context) -> Cont {
         let r = &ctx.cpu64.regs;
         let args = [r.rcx, r.rdx, r.r8, r.r9];
         for (k, v) in (0u32..).zip(args) {
             ctx.memory.write::<u64>(SEEN_64 + 8 * k, v);
+        }
+        while HOLD_64.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::kernel32::SleepEx(ctx, 1, false);
         }
         ctx.cpu64.regs.rax = 1;
         let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
