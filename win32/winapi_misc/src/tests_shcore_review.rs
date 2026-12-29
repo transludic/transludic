@@ -14,7 +14,7 @@ fn dpi_of_what_is_no_monitor() {
             let mut ctx = crate::test_util::context();
             let ctx = &mut ctx;
             crate::kernel32::init_state(0, 0..0);
-            let real = crate::user32::MonitorFromPoint(ctx, 0, 0, 1);
+            let real = crate::user32::MonitorFromPoint(ctx, 0, 1);
             assert_eq!(
                 GetDpiForMonitor(ctx, real, 0, Ptr::new(X), Ptr::new(Y)),
                 S_OK

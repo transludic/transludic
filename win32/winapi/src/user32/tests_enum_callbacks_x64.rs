@@ -10,7 +10,7 @@
 use runtime::Context;
 
 use crate::{
-    Ptr,
+    FromABIParam, Ptr,
     kernel32::{GetLastError, SetLastError},
     test_util::{CALLBACK_4, CALLBACK_64, ON_CALLBACK, call_win64, context_of, in_own_process},
     user32::*,

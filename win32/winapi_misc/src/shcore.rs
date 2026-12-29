@@ -62,7 +62,7 @@ pub fn GetDpiForMonitor(
 ) -> u32 {
     // (There is one monitor.)
     const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
-    let monitor = crate::user32::MonitorFromPoint(ctx, 0, 0, MONITOR_DEFAULTTOPRIMARY);
+    let monitor = crate::user32::MonitorFromPoint(ctx, 0, MONITOR_DEFAULTTOPRIMARY);
     if hmonitor != monitor || dpiType > 2 {
         return E_INVALIDARG;
     }
