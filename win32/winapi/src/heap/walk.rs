@@ -14,7 +14,7 @@
 use runtime::Memory;
 
 use super::lfh::GROUP_SLOTS;
-use super::{BINNED, Core, SLACK};
+use super::{BINNED, Core};
 
 /// PROCESS_HEAP_REGION, PROCESS_HEAP_UNCOMMITTED_RANGE, PROCESS_HEAP_ENTRY_BUSY.
 pub const REGION: u16 = 0x1;
@@ -71,9 +71,9 @@ impl Core {
         let first = if r.contains(&f.first) {
             f.first
         } else {
-            r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK)
+            self.rounding.first_header(r.start)
         };
-        let blocks_end = first.wrapping_add(r.end.saturating_sub(first) & !SLACK);
+        let blocks_end = first.wrapping_add(self.rounding.block_size(r.end.saturating_sub(first)));
         // The free node that ends the segment's blocks, if one does.
         let tail = f
             .nodes
@@ -107,7 +107,7 @@ impl Core {
             return Some(n.size);
         }
         let header = mem.read::<u32>(h);
-        (header & BINNED != 0).then_some(header & !BINNED & !SLACK)
+        (header & BINNED != 0).then_some(self.rounding.block_size(header) & !BINNED)
     }
 
     /// The end of the run of free and binned blocks starting at `h`.
@@ -146,7 +146,7 @@ impl Core {
 
     fn walk_big(&self, mem: &Memory, a: u32) -> WalkEntry {
         let header = mem.read::<u32>(a.wrapping_sub(4));
-        let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
+        let size = self.rounding.requested(header);
         WalkEntry::new(a, size, 0, 64, BUSY)
     }
 
@@ -182,7 +182,7 @@ impl Core {
         if self.lfh_group(data).is_some() {
             return self.walk_group(mem, k, data, 0);
         }
-        let block = mem.read::<u32>(h) & !SLACK;
+        let block = self.rounding.block_size(mem.read::<u32>(h));
         if self.freelist.borrow().large.contains(&h) {
             // A large block: Windows' are regions of their own, reported with iRegionIndex 64
             // and no overhead (heap.c 720-723).
@@ -206,8 +206,9 @@ impl Core {
 
     fn size_of_block(&self, mem: &Memory, addr: u32) -> u32 {
         let header = mem.read::<u32>(addr.wrapping_sub(4)) & !BINNED;
-        let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
-        size.saturating_sub(self.padding(addr))
+        self.rounding
+            .requested(header)
+            .saturating_sub(self.padding(addr))
     }
 
     /// The entry for LFH block `i` (or the first after it) of the group at `g`, or what
@@ -216,10 +217,12 @@ impl Core {
         let (slot, free, sizes) = self.lfh_group(g).ok_or(ERROR_INVALID_PARAMETER)?;
         if i >= GROUP_SLOTS {
             // The group is a block of the free list's: its header just before g.
-            let block = mem.read::<u32>(g.wrapping_sub(4)) & !SLACK;
+            let block = self.rounding.block_size(mem.read::<u32>(g.wrapping_sub(4)));
             return self.walk_from(mem, k, g.wrapping_sub(4).saturating_add(block.max(8)));
         }
-        let data = g.wrapping_add(8).wrapping_add(i.wrapping_mul(slot));
+        let data = g
+            .wrapping_add(self.rounding.align())
+            .wrapping_add(i.wrapping_mul(slot));
         if free & super::lfh::bit(i) != 0 {
             return Ok(WalkEntry::new(
                 data,
@@ -348,7 +351,7 @@ impl Core {
         let next = match self.walk_free_step(mem, h) {
             Some(_) => self.walk_run_end(mem, &s, h),
             None => {
-                let block = mem.read::<u32>(h) & !SLACK;
+                let block = self.rounding.block_size(mem.read::<u32>(h));
                 if block < 8 {
                     return Err(ERROR_INVALID_PARAMETER);
                 }

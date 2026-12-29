@@ -75,7 +75,7 @@ fn a_segment_whose_range_is_hidden_stays() {
             // empty one).
             assert!(h.free_live(&mut mem, last));
             assert_eq!(h.segments.borrow().len(), 2);
-            let Some(all) = h.segments.borrow().get(1).map(Core::segment_blocks) else {
+            let Some(all) = h.segments.borrow().get(1).map(|r| h.segment_blocks(r)) else {
                 panic!("the second segment");
             };
             {

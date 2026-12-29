@@ -326,6 +326,10 @@ mod tests_hardlink;
 #[cfg(test)]
 mod tests_hardlink2;
 #[cfg(test)]
+mod tests_heap_addresses32;
+#[cfg(test)]
+mod tests_heap_align;
+#[cfg(test)]
 mod tests_heap_fragmented;
 #[cfg(test)]
 mod tests_heap_grow;

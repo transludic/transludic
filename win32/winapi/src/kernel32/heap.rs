@@ -351,8 +351,8 @@ fn core_alloc(heap: &Core, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
 
 /// The bytes HEAP_ZERO_MEMORY clears in a block of `bytes`: up to the next multiple of
 /// sizeof(void *), the block's tail slack included, so no stale data shows past the size
-/// (kernel32 tests heap.c 3478-3494, issue 2258). Every block has room for it: blocks are
-/// carved in ALIGN units (crate::heap).
+/// (kernel32 tests heap.c 3478-3494, issue 2258). Every block has room for it: the data of a
+/// block ends a multiple of 4 past its start (crate::heap).
 // Wine: dlls/ntdll/heap.c initialize_block (zeroes the block's whole rounded user size)
 fn zeroed_size(bytes: u32) -> u32 {
     bytes.checked_add(3).map_or(bytes, |n| n & !3)
@@ -482,7 +482,8 @@ pub fn HeapCreate(
         growable,
         prot,
     )
-    .with_create_flags(flOptions & 0x1 != 0); // HEAP_NO_SERIALIZE
+    .with_create_flags(flOptions & 0x1 != 0) // HEAP_NO_SERIALIZE
+    .for_program(ctx.cpu.long_mode());
     kernel32::lock().heaps.insert(heap);
     let mut gen_exc = GENERATE_EXCEPTIONS
         .lock()

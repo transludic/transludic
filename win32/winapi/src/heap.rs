@@ -53,6 +53,8 @@ pub struct Core {
     /// HeapCreate's heaps: each grown segment is a reservation of its own that VirtualQuery
     /// reports with this protection (kernel32::vprot), as Wine's subheaps are.
     segment_prot: Option<u32>,
+    /// The alignment of the blocks, as the free list has it too.
+    rounding: Rounding,
     /// HeapCreate with a maximum size: the heap isn't HEAP_GROWABLE (Windows refuses what
     /// doesn't fit, and large blocks).
     fixed: bool,
@@ -193,6 +195,7 @@ impl Core {
             has_padded: Default::default(),
             next_grow: None,
             segment_prot: None,
+            rounding: Rounding::default(),
             fixed: false,
             no_serialize: false,
             refused: false,
@@ -247,6 +250,27 @@ impl Core {
             )),
             ..Core::new(addr, size)
         }
+    }
+
+    /// The heap as the program that makes it needs it: its blocks at multiples of
+    /// MEMORY_ALLOCATION_ALIGNMENT, 8 for a 32-bit program and 16 for a 64-bit one (`long_mode`).
+    /// Only for a heap that has given out no block; heaps of winapi's own need no call.
+    #[cfg_attr(not(feature = "x64"), allow(unused_mut))]
+    pub fn for_program(mut self, long_mode: bool) -> Self {
+        #[cfg(feature = "x64")]
+        if long_mode {
+            let rounding = Rounding { mask: 15 };
+            let end = self.segments.borrow().first().map_or(0, |r| r.end);
+            let list = self.freelist.get_mut();
+            let used_to = list.segs.first().map_or(0, |s| s.used_to);
+            let base = list.base;
+            *list = FreeList::rounded(base, end.saturating_sub(base), rounding);
+            list.last_segment_used_to(used_to);
+            self.rounding = rounding;
+        }
+        #[cfg(not(feature = "x64"))]
+        let _ = long_mode;
+        self
     }
 
     /// What takes the place of the heap `desc` at `addr` after a panic under its lock
@@ -359,9 +383,9 @@ impl Core {
     fn grow_segment(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
-        const ROOM: u32 = 4 + 2 * ALIGN;
-        const LARGE_ROOM: u32 = ROOM + 2 * LARGE_ALIGN;
-        let need = size.checked_add(if comes_zeroed(size) { LARGE_ROOM } else { ROOM })?;
+        let room = (self.rounding.align() << 1).wrapping_add(4);
+        let large_room = room.wrapping_add(self.rounding.large_align() << 1);
+        let need = size.checked_add(if comes_zeroed(size) { large_room } else { room })?;
         let grow = self.next_grow.as_ref().map_or(self.grow, |g| g.get());
         let mut seg = runtime::round_to_page(need.max(grow));
         let (addr, used_to) = if let Some(addr) = pool_take(seg, mem) {
@@ -418,14 +442,15 @@ impl Core {
     }
 
     /// A block of BIG bytes or more in a range of its own: from POOL if a freed range fits,
-    /// otherwise newly mapped. Laid out as the free list's blocks are (the header at 4 mod 8,
-    /// the data 8-aligned), so that size() and shrink() read it the same way.
+    /// otherwise newly mapped. Laid out as the free list's blocks are (the header, then the
+    /// aligned data), so that size() and shrink() read it the same way.
     fn alloc_big(&self, mem: &mut Memory, requested: u32) -> Option<u32> {
-        let block = requested.checked_add(4 + SLACK)? & !SLACK;
+        let block = self.rounding.round_up(requested)?;
         // (Rounded up with a checked add: round_to_page wrapped a request near 4 GB to a 0-byte
         // range, handed out as a block.)
-        // The data at start + 32 (its header just before), as a large block's (LARGE_ALIGN).
-        let range_size = block.checked_add(LARGE_HEADER_AT)?.checked_add(0xfff)? & !0xfff;
+        // The data at start + large_align (its header just before), as a large block's.
+        let header_at = self.rounding.large_header_at();
+        let range_size = block.checked_add(header_at)?.checked_add(0xfff)? & !0xfff;
         let start = match pool_take(range_size, mem) {
             Some(addr) => addr,
             None => {
@@ -467,7 +492,7 @@ impl Core {
                 );
             }
         }
-        let header = start.wrapping_add(LARGE_HEADER_AT);
+        let header = start.wrapping_add(header_at);
         mem.write::<u32>(header, block | (block - 4 - requested));
         self.big.borrow_mut().insert(
             header.wrapping_add(4),
@@ -499,7 +524,7 @@ impl Core {
     }
 
     fn live_block(&self, mem: &Memory, addr: u32) -> Option<LiveBlock> {
-        if addr & SLACK != 0 || addr < 4 {
+        if addr & (ALIGN - 1) != 0 || addr < 4 {
             return None;
         }
         if self.has_big.get() && self.big.borrow().contains_key(&addr) {
@@ -515,7 +540,7 @@ impl Core {
         if header & BINNED != 0 {
             return None;
         }
-        let size = header & !SLACK;
+        let size = self.rounding.block_size(header);
         if size < ALIGN || at.checked_add(size).is_none_or(|end| end > seg_end) {
             return None;
         }
@@ -549,9 +574,11 @@ impl Core {
             return (size.saturating_sub(pad), pad != 0);
         }
         let header = mem.read::<u32>(addr.wrapping_sub(4)) & !BINNED;
-        let size = (header & !SLACK)
+        let size = self
+            .rounding
+            .block_size(header)
             .saturating_sub(4)
-            .saturating_sub(header & SLACK);
+            .saturating_sub(self.rounding.spare(header));
         (size.saturating_sub(pad), pad != 0)
     }
 
@@ -621,7 +648,7 @@ impl Core {
     /// The bytes of the live blocks, each its size as HeapSize reports it (HeapSummary's
     /// cbAllocated), and the bytes of the heap's memory (its segments and big blocks' ranges).
     /// Walks the blocks: each segment holds free list nodes, binned blocks and live blocks back
-    /// to back from its first header at 4 mod 8, each starting with its size header (adjacent
+    /// to back from its first header on, each starting with its size header (adjacent
     /// segments don't share blocks: each starts with its alignment gap).
     pub fn summary(&self, mem: &mut Memory) -> (u64, u64) {
         let merged = self.segments.borrow().clone();
@@ -638,19 +665,19 @@ impl Core {
             .collect();
         let mut live = Vec::new();
         for r in &merged {
-            // The first header: at 4 mod 8 (FreeList::new / add_segment), past HeapCreate's
+            // The first header: as FreeList::rounded / add_segment place it, past HeapCreate's
             // header in the first segment.
             let mut at = if r.contains(&self.freelist.borrow().first) {
                 self.freelist.borrow().first
             } else {
-                r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK)
+                self.rounding.first_header(r.start)
             };
-            while u64::from(at) + 8 <= u64::from(r.end) {
+            while u64::from(at) + u64::from(self.rounding.align()) <= u64::from(r.end) {
                 let step = if let Some(&size) = free.get(&at) {
                     size
                 } else {
                     let header = mem.read::<u32>(at);
-                    let size = header & !BINNED & !SLACK;
+                    let size = self.rounding.block_size(header) & !BINNED;
                     if size < ALIGN {
                         log::error!("heap {:#x}: no block header at {at:#x}", self.addr);
                         break;
@@ -692,7 +719,7 @@ impl Core {
     /// Shrink the block at `addr` to `size` bytes where it is (HeapReAlloc's
     /// HEAP_REALLOC_IN_PLACE_ONLY, msvcrt's _expand): `size` must not exceed the block's
     /// current size. The header is rewritten so `size()` reports the new size, and the
-    /// whole 8-byte units no longer needed go back to the free list.
+    /// whole units of the alignment no longer needed go back to the free list.
     pub fn shrink(&self, mem: &mut Memory, addr: u32, size: u32) {
         // A HEAP_ADD_USER_INFO block keeps its padding past the new size.
         let size = size.saturating_add(self.padding(addr));
@@ -701,8 +728,8 @@ impl Core {
             return;
         }
         let at = addr - 4;
-        let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
-        let new_block = (size + 4 + SLACK) & !SLACK;
+        let old_block = self.rounding.block_size(mem.read::<u32>(at)) & !BINNED;
+        let new_block = self.rounding.round_up(size).unwrap_or(u32::MAX);
         assert!(
             new_block <= old_block,
             "shrink to {size:#x} grows the block"
@@ -727,7 +754,7 @@ impl Core {
     }
 
     /// Grow the block at `addr` to `size` bytes where it is (HeapReAlloc's
-    /// HEAP_REALLOC_IN_PLACE_ONLY): within its 8-byte units, or into the free space right after
+    /// HEAP_REALLOC_IN_PLACE_ONLY): within its own units, or into the free space right after
     /// it (FreeList::grow_in_place). False, the block untouched, when it can't; a big block
     /// (BIG) never grows. The new bytes are left as they were.
     pub fn grow_in_place(&self, mem: &mut Memory, addr: u32, size: u32) -> bool {
@@ -739,7 +766,7 @@ impl Core {
         if header & BINNED != 0 {
             return false; // (a freed block: callers check is_live first)
         }
-        let old_block = header & !SLACK;
+        let old_block = self.rounding.block_size(header);
         // A HEAP_ADD_USER_INFO block keeps its padding past the new size.
         let Some(size) = size.checked_add(self.padding(addr)) else {
             return false;
@@ -748,7 +775,7 @@ impl Core {
         if let Some(grown) = self.lfh_resize(addr, size) {
             return grown;
         }
-        let Some(new_block) = size.checked_add(4 + SLACK).map(|b| b & !SLACK) else {
+        let Some(new_block) = self.rounding.round_up(size) else {
             return false;
         };
         if new_block > old_block
@@ -768,7 +795,7 @@ impl Core {
     /// Retain the classification locally so a regular block needn't repeat
     /// the ownership, LFH and header checks.
     pub(crate) fn free_live(&self, mem: &mut Memory, addr: u32) -> bool {
-        if addr & SLACK != 0 || addr < 4 {
+        if addr & (ALIGN - 1) != 0 || addr < 4 {
             return false;
         }
         if self.has_big.get() && self.big.borrow().contains_key(&addr) {
@@ -791,7 +818,7 @@ impl Core {
             if header & BINNED != 0 {
                 return false;
             }
-            let size = header & !SLACK;
+            let size = self.rounding.block_size(header);
             if size < ALIGN || at.checked_add(size).is_none_or(|end| end > seg_end) {
                 return false;
             }
@@ -815,7 +842,7 @@ impl Core {
             (header, segment, release_check)
         };
         if self.lfh.is_some() {
-            let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
+            let size = self.rounding.requested(header);
             self.lfh_count(size, false);
         }
         if let Some((large, freed)) = release_check {
@@ -846,7 +873,7 @@ impl Core {
                 return;
             }
         }
-        if addr & SLACK != 0 || addr < 4 {
+        if addr & (ALIGN - 1) != 0 || addr < 4 {
             log::error!("free of addr not on heap");
             return;
         }
@@ -865,7 +892,7 @@ impl Core {
     fn free_regular(&self, mem: &mut Memory, addr: u32, header: u32, segment: Option<usize>) {
         if header & BINNED == 0 {
             // (The size it was allocated with: Wine counts a bin's frees by its block size.)
-            let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
+            let size = self.rounding.requested(header);
             self.lfh_count(size, false);
         }
         self.backend_free(mem, addr, header, segment);
@@ -913,7 +940,7 @@ impl Core {
         let Some(r) = segments.get(k) else {
             return;
         };
-        let all = Self::segment_blocks(r);
+        let all = self.segment_blocks(r);
         let node = match freed {
             Freed::Binned if segment.is_some() && all.range().contains(&at) => return,
             Freed::Range(node) if segment.is_some() && all.range().contains(&at) => {
@@ -932,19 +959,14 @@ impl Core {
         self.release_empty_segment(k, node, large);
     }
 
-    /// The space of segment `r`'s blocks, from its first header (at 4 mod 8) on: as a free range,
-    /// what an empty segment is.
-    fn segment_blocks(r: &std::ops::Range<u32>) -> FreeNode {
-        let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
-        FreeNode {
-            addr: first,
-            size: r.end.saturating_sub(first) & !SLACK,
-        }
+    /// `Rounding::segment_blocks`, with this heap's rounding.
+    fn segment_blocks(&self, r: &std::ops::Range<u32>) -> FreeNode {
+        self.rounding.segment_blocks(r)
     }
 
     /// The free list node that is all of grown segment `r` (it is empty).
     fn empty_segment_node(f: &FreeList, r: &std::ops::Range<u32>) -> Option<FreeNode> {
-        let all = Self::segment_blocks(r);
+        let all = f.rounding.segment_blocks(r);
         f.nodes
             .starting_at(all.addr)
             .map(|(_, n)| n)
@@ -1043,7 +1065,7 @@ impl Core {
 }
 
 /// Per-segment start-bit metadata: one bit per 8-byte granule from the segment's first
-/// 4-mod-8 header. A bit is set iff a regular block header at that address is currently live
+/// header. A bit is set iff a regular block header at that address is currently live
 /// or waiting in an exact-size bin (never inside a free range or in the interior of any block).
 struct SegStarts {
     first: u32,
@@ -1072,7 +1094,7 @@ impl SegStarts {
             return None;
         }
         let off = at.wrapping_sub(self.first);
-        if off & SLACK != 0 {
+        if off & (ALIGN - 1) != 0 {
             return None;
         }
         let idx = (off >> 3) as usize;
@@ -1125,6 +1147,8 @@ struct FreeList {
     binned_bytes: u32,
     /// Start-bit bitmaps, one per segment (1-to-1 with `Core::segments`).
     segs: Vec<SegStarts>,
+    /// The alignment of the blocks (`Core::rounding`).
+    rounding: Rounding,
     /// The headers of the live blocks allocated as large blocks (LARGE_BLOCK), which never grow
     /// in place (grow_in_place).
     large: std::collections::BTreeSet<u32>,
@@ -1150,12 +1174,109 @@ const MIN_BIN_BUDGET: u32 = 128 * 1024;
 /// Set in the size header of a block waiting in a bin, so that freeing it again is caught
 /// (the sorted list catches that by address; a bin would hand the block out twice).
 const BINNED: u32 = 1 << 31;
-/// Blocks are 8-byte aligned, as 32-bit Windows heaps guarantee (before, the data of most
-/// objects a program allocated sat at odd addresses): a block is its 4-byte size header, at
-/// 4 mod 8, then the data, and block sizes are multiples of 8. The header's low bits hold the slack, the bytes beyond the
-/// requested size, so that HeapSize is exact.
+/// The finest rounding a heap uses (a 32-bit program's). Block addresses, the start bitmaps
+/// and the bins are counted in it for every heap: a heap that rounds to more just leaves the
+/// places between unused.
 const ALIGN: u32 = 8;
-const SLACK: u32 = ALIGN - 1;
+
+/// How a heap rounds its blocks, chosen when the heap is made: their data is at multiples of
+/// MEMORY_ALLOCATION_ALIGNMENT, 8 in a 32-bit program and 16 in a 64-bit one. Microsoft's
+/// HeapAlloc (learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapalloc): "The
+/// alignment of memory returned by HeapAlloc is MEMORY_ALLOCATION_ALIGNMENT in WinNT.h".
+/// A block is its 4-byte size header,
+/// just below such a multiple, then the data; block sizes are multiples too, and the header's
+/// low bits hold the slack, the bytes beyond the requested size, so that HeapSize is exact.
+/// Without the x64 feature there is one rounding, and no field.
+#[derive(Clone, Copy)]
+struct Rounding {
+    /// The alignment less 1.
+    #[cfg(feature = "x64")]
+    mask: u32,
+}
+
+impl Default for Rounding {
+    /// A 32-bit program's, which winapi's own heaps have too.
+    fn default() -> Self {
+        Rounding {
+            #[cfg(feature = "x64")]
+            mask: ALIGN - 1,
+        }
+    }
+}
+
+impl Rounding {
+    /// The alignment less 1: the header's slack bits.
+    #[inline(always)]
+    fn mask(self) -> u32 {
+        #[cfg(feature = "x64")]
+        {
+            self.mask
+        }
+        #[cfg(not(feature = "x64"))]
+        {
+            ALIGN - 1
+        }
+    }
+
+    #[inline(always)]
+    fn align(self) -> u32 {
+        self.mask().wrapping_add(1)
+    }
+
+    /// The block's size, from its header (without BINNED).
+    #[inline(always)]
+    fn block_size(self, header: u32) -> u32 {
+        header & !self.mask()
+    }
+
+    /// The bytes of the block past its size and header, from its header.
+    #[inline(always)]
+    fn spare(self, header: u32) -> u32 {
+        header & self.mask()
+    }
+
+    /// The size the block with this header was allocated with.
+    #[inline(always)]
+    fn requested(self, header: u32) -> u32 {
+        self.block_size(header)
+            .saturating_sub(self.spare(header).saturating_add(4))
+    }
+
+    /// The size of the block that serves `requested` bytes (None past 32 bits).
+    #[inline(always)]
+    fn round_up(self, requested: u32) -> Option<u32> {
+        Some(requested.checked_add(self.mask().wrapping_add(4))? & !self.mask())
+    }
+
+    /// The first place for a block's header at or after `addr`.
+    #[inline(always)]
+    fn first_header(self, addr: u32) -> u32 {
+        addr.wrapping_add(addr.wrapping_add(4).wrapping_neg() & self.mask())
+    }
+
+    /// The space of segment `r`'s blocks, from its first header on: as a free range, what an
+    /// empty segment is.
+    fn segment_blocks(self, r: &std::ops::Range<u32>) -> FreeNode {
+        let first = self.first_header(r.start);
+        FreeNode {
+            addr: first,
+            size: self.block_size(r.end.saturating_sub(first)),
+        }
+    }
+
+    /// The alignment of a large block's data: 8 pointers (kernel32 tests heap.c 356).
+    #[inline(always)]
+    fn large_align(self) -> u32 {
+        self.align() << 2
+    }
+
+    /// Where a large block's header goes, modulo twice `large_align`, for its data to be at
+    /// `large_align` (not at twice that: heap.c 357).
+    #[inline(always)]
+    fn large_header_at(self) -> u32 {
+        self.large_align().wrapping_sub(4)
+    }
+}
 
 /// The bin of blocks of `size` bytes (header included, a multiple of ALIGN).
 fn bin_index(size: u32) -> usize {
@@ -1164,12 +1285,9 @@ fn bin_index(size: u32) -> usize {
 
 /// Blocks from this size on (with their header) are large blocks: Wine's
 /// HEAP_MIN_LARGE_BLOCK_SIZE on 32-bit (dlls/ntdll/heap.c: 0x10000 * BLOCK_ALIGN - 0x1000),
-/// which Windows and Wine allocate on their own with a 32-byte header, so their data is aligned
-/// to 8 pointers and sits at 32 mod 64 (kernel32 tests heap.c 349-357).
+/// which Windows and Wine allocate on their own with a header of 8 pointers, so their data is
+/// aligned to 8 pointers and not to 16 (kernel32 tests heap.c 349-357).
 const LARGE_BLOCK: u32 = 0x7_f000;
-const LARGE_ALIGN: u32 = 32;
-/// Where a large block's 4-byte header goes, mod 64, for its data to be at 32 mod 64.
-const LARGE_HEADER_AT: u32 = LARGE_ALIGN - 4;
 
 /// Whether a block of `requested` bytes comes zeroed: a large block, whatever HEAP_ZERO_MEMORY says.
 /// Microsoft's HeapCreate: a growable heap takes a block above the limit of a fixed one ("slightly
@@ -1182,8 +1300,12 @@ pub fn comes_zeroed(requested: u32) -> bool {
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
-        let start = addr.wrapping_add(4u32.wrapping_sub(addr) & SLACK);
-        let usable = size.saturating_sub(start.wrapping_sub(addr)) & !SLACK;
+        FreeList::rounded(addr, size, Rounding::default())
+    }
+
+    fn rounded(addr: u32, size: u32, rounding: Rounding) -> Self {
+        let start = rounding.first_header(addr);
+        let usable = rounding.block_size(size.saturating_sub(start.wrapping_sub(addr)));
         let mut nodes = Nodes::default();
         if usable > 0 {
             nodes.insert(
@@ -1199,6 +1321,7 @@ impl FreeList {
             bins: Default::default(),
             binned_bytes: 0,
             segs: vec![SegStarts::new(start, usable)],
+            rounding,
             large: Default::default(),
             base: addr,
             size: usable,
@@ -1210,8 +1333,10 @@ impl FreeList {
 
     /// Another range of the heap's: free, after the blocks' alignment.
     fn add_segment(&mut self, mem: &mut Memory, addr: u32, size: u32) {
-        let start = addr.wrapping_add(4u32.wrapping_sub(addr) & SLACK);
-        let usable = size.saturating_sub(start.wrapping_sub(addr)) & !SLACK;
+        let start = self.rounding.first_header(addr);
+        let usable = self
+            .rounding
+            .block_size(size.saturating_sub(start.wrapping_sub(addr)));
         self.size = self.size.saturating_add(usable);
         self.segs.push(SegStarts::new(start, usable));
         if usable > 0 {
@@ -1308,7 +1433,7 @@ impl FreeList {
 
     #[inline]
     fn alloc_fast(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
-        let size = requested.checked_add(4 + SLACK)? & !SLACK;
+        let size = self.rounding.round_up(requested)?;
         let addr = if size <= BIN_MAX
             && let Some(addr) = self.bins.get_mut(bin_index(size)).and_then(Vec::pop)
         {
@@ -1337,7 +1462,7 @@ impl FreeList {
     #[cold]
     #[inline(never)]
     fn alloc_slow(&mut self, mem: &mut Memory, requested: u32, fresh: bool) -> (Option<u32>, bool) {
-        let Some(size) = requested.checked_add(4 + SLACK).map(|s| s & !SLACK) else {
+        let Some(size) = self.rounding.round_up(requested) else {
             return (None, false);
         };
         let top = self.top;
@@ -1376,11 +1501,13 @@ impl FreeList {
     /// block size and return `(Some(header), drained_bins)`.
     #[cold]
     fn take_node(&mut self, mem: &mut Memory, size: u32) -> (Option<u32>, bool) {
-        // A large block's data is 32-byte aligned, at 32 mod 64 (pad: the free bytes left before
-        // its header); others take the first fit as it is.
+        // A large block's data is aligned to 8 pointers, and not to 16 (pad: the free bytes left
+        // before its header); others take the first fit as it is.
+        let header_at = self.rounding.large_header_at();
+        let period = (self.rounding.large_align() << 1).wrapping_sub(1);
         let pad = |a: u32| {
             if size >= LARGE_BLOCK {
-                LARGE_HEADER_AT.wrapping_sub(a) & (2 * LARGE_ALIGN - 1)
+                header_at.wrapping_sub(a) & period
             } else {
                 0
             }
@@ -1407,7 +1534,7 @@ impl FreeList {
             size: free.size.saturating_sub(gap).saturating_sub(size),
         };
         if gap > 0 {
-            // The pad stays a free block (a multiple of 8, as blocks are) before this one, and
+            // The pad stays a free block (a multiple of the alignment, as blocks are) before this one, and
             // what follows the block, if anything, is one after it.
             self.nodes.set(
                 pos,
@@ -1496,8 +1623,8 @@ impl FreeList {
         }
     }
 
-    /// Grow the block with its header at `at` from `old_block` to `new_block` bytes (8-byte
-    /// units, header included) where it is, taking the start of the free space right after it;
+    /// Grow the block with its header at `at` from `old_block` to `new_block` bytes (block
+    /// sizes, header included) where it is, taking the start of the free space right after it;
     /// false, the block untouched, when that space isn't free or is too small.
     // provenance: wine-informed dlls/ntdll/heap.c heap_resize_in_place, heap_resize_block
     // Wine grows a block in place only into the free block that follows it (the free blocks
@@ -1552,7 +1679,7 @@ impl FreeList {
             let s = header & !BINNED;
             // An arbitrary guest word must match the exact size, including
             // the zero low bits, before we remove any adjacent block.
-            if s & SLACK != 0 {
+            if self.rounding.spare(s) != 0 {
                 return false;
             }
             let Some(bin) = self.bins.get_mut(bin_index(s)) else {
@@ -1596,7 +1723,7 @@ impl FreeList {
             log::warn!("ignoring double free");
             return Freed::Ignored;
         }
-        let size = header & !SLACK;
+        let size = self.rounding.block_size(header);
         self.free_header_checked(mem, addr, size)
     }
 
@@ -1635,7 +1762,7 @@ impl FreeList {
     /// Return the block with its header at `addr` to the sorted list, coalescing.
     fn release(&mut self, mem: &mut Memory, addr: u32) -> Freed {
         self.clear_start(addr);
-        let size = mem.read::<u32>(addr) & !SLACK;
+        let size = self.rounding.block_size(mem.read::<u32>(addr));
         let at = self.nodes.upper_bound(addr);
         let before = self.nodes.prev(at);
         let prev = before.and_then(|pos| self.nodes.get(pos));
@@ -2164,11 +2291,11 @@ mod tests {
         while pool_stats().0 == before {
             blocks.push(b.alloc(&mut mem, 0x800));
         }
-        // (The big block's range started LARGE_ALIGN bytes before its data.)
+        // (The big block's range started large_align bytes before its data.)
         assert!(
             blocks
                 .iter()
-                .any(|&x| (big - LARGE_ALIGN..big + BIG).contains(&x))
+                .any(|&x| (big - Rounding::default().large_align()..big + BIG).contains(&x))
         );
         assert_eq!(pool_stats().0, before - 0x2000);
         // Heap stats count big blocks as reserved and in use.
