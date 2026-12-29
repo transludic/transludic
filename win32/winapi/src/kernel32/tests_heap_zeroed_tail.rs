@@ -51,6 +51,31 @@ fn tail_left(ctx: &mut Context, heap: u32, size: u32, pointer: u32) -> u32 {
     left
 }
 
+/// A HEAP_ZERO_MEMORY block changes nothing of the block after it, at sizes whose tail reaches
+/// up to where our heap has that block's header.
+fn neighbours_are_kept(ctx: &mut Context) {
+    for size in [9, 10, 12, 25, 28, 41, 44, 105, 1033, 4108] {
+        let heap = HeapCreate(ctx, 0, 0, 0);
+        assert_ne!(heap, 0);
+        let none = HEAP_FLAGS::empty();
+        let p = HeapAlloc(ctx, heap, none, size);
+        let next = HeapAlloc(ctx, heap, none, 40);
+        assert!(p != 0 && next > p);
+        for at in 0..40 {
+            ctx.memory.write::<u8>(next + at, 0x5a);
+        }
+        assert!(HeapFree(ctx, heap, 0, Ptr::new(p)));
+        let q = HeapAlloc(ctx, heap, HEAP_FLAGS::ZERO_MEMORY, size);
+        assert_eq!(q, p, "{size} bytes: the block before the neighbour again");
+        assert_eq!(HeapSize(ctx, heap, 0, Ptr::new(next)), 40, "{size} bytes");
+        assert!(HeapValidate(ctx, heap, 0, next), "{size} bytes");
+        let kept = (0..40).all(|at| ctx.memory.read::<u8>(next + at) == 0x5a);
+        assert!(kept, "{size} bytes: the neighbour changed");
+        assert!(HeapFree(ctx, heap, 0, Ptr::new(next)), "{size} bytes");
+        assert!(HeapDestroy(ctx, heap));
+    }
+}
+
 fn every_row(long_mode: bool) {
     let mut ctx = program(long_mode);
     let ctx = &mut ctx;
@@ -88,4 +113,17 @@ fn a_64_bit_program() {
     in_own_process(concat!(module_path!(), "::a_64_bit_program"), || {
         every_row(true);
     });
+}
+
+#[test]
+fn a_32_bit_programs_next_block_is_kept() {
+    let name = concat!(module_path!(), "::a_32_bit_programs_next_block_is_kept");
+    in_own_process(name, || neighbours_are_kept(&mut program(false)));
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn a_64_bit_programs_next_block_is_kept() {
+    let name = concat!(module_path!(), "::a_64_bit_programs_next_block_is_kept");
+    in_own_process(name, || neighbours_are_kept(&mut program(true)));
 }
