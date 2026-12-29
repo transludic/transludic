@@ -1571,7 +1571,7 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
     } = crate::ole32_stg::statstg(ctx);
     let st = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, len + 4);
+        .alloc(&mut ctx.memory, len.saturating_add(4));
     let hr = guest_method(ctx, plkbyt, 9, &[st, 1]).unwrap_or(0x8000_4005);
     let size = ctx.memory.read::<u32>(st.wrapping_add(cb_size));
     let mut out = hr;

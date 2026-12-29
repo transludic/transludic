@@ -73,10 +73,10 @@ bot.rs::tick::unwrap::BOT.lock().unwrap() 1
 bot.rs::wants_frame::unwrap::BOT.lock().unwrap() 1
 bot.rs::write_ppm::arith::(w*h) 1
 bot.rs::write_ppm::slice::p[..3] 1
+com.rs::build_table::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1 # moved from ensure_vtable_ptr and new_object: a layout that may lack the DLL goes through can_make first (issue 302)
 com.rs::ensure_vtable_ptr::arith::4*methods.len()asu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
 com.rs::ensure_vtable_ptr::arith::addr+4*iasu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
 com.rs::ensure_vtable_ptr::dyn-export::lookup_export(dll,name).unwrap_or_else 1 # as new_object: a layout that may lack the DLL goes through can_make first (issue 302)
-com.rs::ensure_vtable_ptr::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1 # as new_object: a layout that may lack the DLL goes through can_make first (issue 302)
 com.rs::ensure_vtable_ptr_optional::arith::4*methods.len()asu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
 com.rs::ensure_vtable_ptr_optional::arith::addr+4*iasu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
 com.rs::log_counts::arith::*merged.entry(name).or_insert(0)+=n 1

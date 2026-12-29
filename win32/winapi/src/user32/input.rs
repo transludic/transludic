@@ -904,7 +904,9 @@ impl Input {
         if key.repeat || (key.vkey == VK_PACKET && key.scancode == 0) {
             return;
         }
-        self.dik[dik as usize] = if down { KEY_DOWN } else { 0 };
+        if let Some(state) = self.dik.get_mut(dik as usize) {
+            *state = if down { KEY_DOWN } else { 0 };
+        }
         if down {
             if let Some(presses) = self.dik_presses.get_mut(dik as usize) {
                 *presses = presses.wrapping_add(1);
