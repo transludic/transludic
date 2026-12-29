@@ -133,8 +133,8 @@ fn get_queue_status() {
         assert_eq!(GetQueueStatus(ctx, QS_ALLINPUT), 0);
         assert_eq!(last_error(), DEADBEEF);
 
-        keybd_event(ctx, b'N' as u32, 0, 0, 0);
-        keybd_event(ctx, b'N' as u32, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(ctx, b'N' as u32, 0, 0, 0.into());
+        keybd_event(ctx, b'N' as u32, 0, KEYEVENTF_KEYUP, 0.into());
         assert_eq!(GetQueueStatus(ctx, QS_ALLINPUT), makelong(QS_KEY, QS_KEY));
 
         assert!(PostMessageA(ctx, hwnd, WM_CHAR, b'z' as u32, 0));

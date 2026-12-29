@@ -110,6 +110,7 @@ mod keystate_tests;
 mod layout;
 mod legacy;
 mod listbox;
+mod llkeys;
 #[cfg(test)]
 mod loadstring_tests;
 mod mdi;
@@ -240,6 +241,8 @@ mod tests_guest_ptrs;
 mod tests_host_focus_sent;
 #[cfg(test)]
 mod tests_key_state;
+#[cfg(test)]
+mod tests_keyboard_ll;
 #[cfg(test)]
 mod tests_layout_rtl;
 #[cfg(test)]

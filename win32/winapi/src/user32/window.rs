@@ -2832,6 +2832,10 @@ pub(super) fn msg_wait(
         let (wake, changed) = super::message::queue_bits(ctx);
         #[cfg(test)]
         super::message::after_look();
+        // Input held for this thread's low-level keyboard hook: run it and look again.
+        if super::llkeys::deliver(ctx) {
+            continue;
+        }
         let input = wake & wake_mask != 0 || changed & mask != 0;
         if wait_all {
             // Wine: the queue is the last handle of a wait for all of them: it ends when every

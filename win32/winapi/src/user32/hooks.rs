@@ -1,5 +1,5 @@
-//! Window hooks: the chains SetWindowsHookEx builds and calling them (WH_CBT, and WH_MOUSE_LL for
-//! injected mouse input).
+//! Window hooks: the chains SetWindowsHookEx builds and calling them (WH_CBT, WH_KEYBOARD_LL,
+//! and WH_MOUSE_LL for injected mouse input).
 // provenance-default: wine-informed
 
 use runtime::{Cont, Context};
@@ -70,6 +70,7 @@ pub(super) fn install(id: i32, proc_: u32, tid: u32, owner: u32, unicode: bool) 
                 unicode,
             },
         );
+        note_keyboard_owner(t);
         Some(handle)
     })
 }
@@ -78,6 +79,7 @@ pub(super) fn remove(handle: u32) -> bool {
     with_table(|t| {
         let before = t.hooks.len();
         t.hooks.retain(|h| h.handle != handle);
+        note_keyboard_owner(t);
         t.hooks.len() != before
     })
 }
@@ -85,7 +87,20 @@ pub(super) fn remove(handle: u32) -> bool {
 /// A thread ended: the hooks it installed and the hooks on it go (server/hook.c
 /// remove_thread_hooks: a hook whose thread or owner it is; a thread's own table goes with it).
 pub(crate) fn thread_ended(tid: u32) {
-    with_table(|t| t.hooks.retain(|h| h.owner != tid && h.tid != tid));
+    with_table(|t| {
+        t.hooks.retain(|h| h.owner != tid && h.tid != tid);
+        note_keyboard_owner(t);
+    });
+}
+
+/// Tell llkeys.rs whose thread keys wait for.
+fn note_keyboard_owner(t: &Table) {
+    const WH_KEYBOARD_LL: i32 = 13;
+    let newest = t
+        .hooks
+        .iter()
+        .find(|h| h.id == WH_KEYBOARD_LL && h.tid == 0);
+    super::llkeys::set_owner(newest.map_or(0, |h| h.owner));
 }
 
 /// The hooks of `id` that run on thread `tid`: its own, then the global ones, newest first in
@@ -182,9 +197,9 @@ pub(crate) fn ll_chain(ctx: &Context, id: i32) -> Vec<u32> {
 
 /// Call a chain from `ll_chain` with HC_ACTION (Wine: the hook thread's call_hooks for a
 /// MSG_HOOK_LL message); 0 with an empty chain.
-pub(crate) fn call_ll_hooks(ctx: &mut Context, chain: Vec<u32>, w: u32, l: u32) -> u32 {
+pub(crate) fn call_ll_hooks(ctx: &mut Context, chain: Vec<u32>, w: u32, l: u32) -> u64 {
     const HC_ACTION: i32 = 0;
-    call_from(ctx, chain, 0, HC_ACTION, w.into(), l.into()) as u32
+    call_from(ctx, chain, 0, HC_ACTION, w.into(), l.into())
 }
 
 /// Whether the first hook of `id` for this thread is a Unicode one (SetWindowsHookExW), for

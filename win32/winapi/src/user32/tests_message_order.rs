@@ -136,7 +136,7 @@ fn visible_window(ctx: &mut Context) -> u32 {
 }
 
 fn key(ctx: &mut Context, up: bool) {
-    keybd_event(ctx, b'N' as u32, 0x31, if up { 2 } else { 0 }, 0);
+    keybd_event(ctx, b'N' as u32, 0x31, if up { 2 } else { 0 }, 0.into());
 }
 
 /// msg.c 14551-14592: a key pressed before a message is posted is retrieved after it; a range

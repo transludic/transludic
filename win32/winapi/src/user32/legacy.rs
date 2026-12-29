@@ -400,11 +400,14 @@ fn set_windows_hook(
             "user32",
             "SetWindowsHookEx(WH_MOUSE_LL): called for injected mouse input only, not for the host's mouse"
         );
+    } else if id == WH_KEYBOARD_LL {
+        // (llkeys.rs calls it for the host's keys and injected ones.)
+        log::info!("{func}({id}): accepted");
     } else {
         log::info!("{func}({id}): accepted, not called");
         crate::faked::faked!(
             "user32",
-            "SetWindowsHookEx: a hook other than WH_CBT or WH_MOUSE_LL is accepted and never called"
+            "SetWindowsHookEx: a hook other than WH_CBT, WH_KEYBOARD_LL or WH_MOUSE_LL is accepted and never called"
         );
     }
     match super::hooks::install(id, proc_, tid, cur, unicode) {

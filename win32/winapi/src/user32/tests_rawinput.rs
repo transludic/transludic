@@ -222,7 +222,7 @@ fn wm_input_for_mouse_and_keyboard() {
             assert_eq!(kinds, [WM_INPUT]);
 
             // The keyboard: WM_INPUT, then WM_KEYDOWN.
-            keybd_event(ctx, 0x41, 0x1e, 0, 0);
+            keybd_event(ctx, 0x41, 0x1e, 0, 0.into());
             let got = drain(ctx);
             let kinds: Vec<u32> = got.iter().map(|m| m.0).collect();
             assert_eq!(kinds, [WM_INPUT, WM_KEYDOWN]);
@@ -466,7 +466,7 @@ fn keyboard_nolegacy_bit_and_right_shift() {
             devices(ctx, &[(1, 6, RIDEV_EXCLUDE, 0)]);
             assert!(RegisterRawInputDevices(ctx, DEVS, 1, 12));
             drain(ctx);
-            keybd_event(ctx, 0xa1, 0x36, KEYEVENTF_EXTENDEDKEY, 0);
+            keybd_event(ctx, 0xa1, 0x36, KEYEVENTF_EXTENDEDKEY, 0.into());
             let got = drain(ctx);
             let kinds: Vec<u32> = got.iter().map(|m| m.0).collect();
             assert_eq!(kinds, [WM_INPUT]);

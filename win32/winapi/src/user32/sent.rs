@@ -208,8 +208,11 @@ fn clear_changed_if_empty(q: &mut Queues, tid: u32) {
     }
 }
 
-/// Whether a sent message waits for thread `tid` (QS_SENDMESSAGE's wake bit).
+/// Whether a sent message, or a key for its low-level hook, waits for thread `tid` to run it.
 pub(crate) fn waiting(tid: u32) -> bool {
+    if super::llkeys::waiting(tid) {
+        return true;
+    }
     queues()
         .entries
         .iter()
@@ -358,9 +361,10 @@ pub(crate) fn send(
                     None => Some(Got::Failed),
                     Some(_) => {
                         if !block
-                            && q.entries
-                                .iter()
-                                .any(|e| e.to == me && e.state == State::Queued)
+                            && (super::llkeys::waiting(me)
+                                || q.entries
+                                    .iter()
+                                    .any(|e| e.to == me && e.state == State::Queued))
                         {
                             Some(Got::Incoming)
                         } else {
@@ -464,6 +468,8 @@ pub(crate) fn post(
 /// sent-message types: MSG_ASCII/UNICODE/OTHER_PROCESS ISMEX_SEND, MSG_NOTIFY ISMEX_NOTIFY,
 /// MSG_CALLBACK ISMEX_CALLBACK, MSG_CALLBACK_RESULT call_sendmsg_callback).
 pub(crate) fn process(ctx: &mut Context) -> bool {
+    // (A low-level keyboard hook is called as a sent message is.)
+    super::llkeys::deliver(ctx);
     let me = ctx.thread_id;
     let mut ran = false;
     loop {
