@@ -444,15 +444,20 @@ fn new_obj(ctx: &mut Context, class: usize, from: Option<&Obj>) -> Result<[u32; 
             crate::com::ensure_vtable_ptr_optional(ctx, DLL, vf, fx_methods),
         ]
     };
+    let size = crate::guest::ptr_size(ctx);
     let Some(base) = crate::kernel32::lock()
         .process_heap
-        .try_alloc(&mut ctx.memory, 12)
+        .try_alloc(&mut ctx.memory, size.wrapping_mul(3))
     else {
         return Err(E_OUTOFMEMORY);
     };
-    let ifaces = [base, base.wrapping_add(4), base.wrapping_add(8)];
+    let ifaces = [
+        base,
+        base.wrapping_add(size),
+        base.wrapping_add(size.wrapping_mul(2)),
+    ];
     for (i, t) in ifaces.iter().zip(tables) {
-        ctx.memory.write::<u32>(*i, t);
+        crate::guest::write_ptr(ctx, *i, t.into());
     }
     let fields = class_at(class).fields;
     objs().push(Obj {

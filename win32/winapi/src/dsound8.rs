@@ -40,13 +40,18 @@ const S_OK: u32 = 0;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 
 /// The vtable of `iface` (built on first use through its `new`).
-fn vtable(ctx: &mut Context, vtable: *mut u32, new: fn(&mut Context) -> u32) -> u32 {
-    let vt = com::load_vtable(vtable);
+fn vtable(
+    ctx: &mut Context,
+    vtable: *mut u32,
+    methods: &[&str],
+    new: fn(&mut Context) -> u32,
+) -> u32 {
+    let vt = com::built(ctx, vtable, DLL, methods);
     if vt != 0 {
         return vt;
     }
     new(ctx);
-    com::load_vtable(vtable)
+    com::built(ctx, vtable, DLL, methods)
 }
 
 /// Give the dsound.rs object at `obj` the IDirectSoundBuffer8 vtable.
@@ -54,6 +59,7 @@ fn upgrade_buffer(ctx: &mut Context, obj: u32) {
     let vt = vtable(
         ctx,
         std::ptr::addr_of_mut!(IDirectSoundBuffer8::VTABLE),
+        IDirectSoundBuffer8::EXPORTS,
         IDirectSoundBuffer8::new,
     );
     ctx.memory.write::<u32>(obj, vt);
@@ -70,6 +76,7 @@ pub(crate) fn upgrade_device(ctx: &mut Context, ds: u32) -> u32 {
     let vt = vtable(
         ctx,
         std::ptr::addr_of_mut!(IDirectSound8::VTABLE),
+        IDirectSound8::EXPORTS,
         IDirectSound8::new,
     );
     ctx.memory.write::<u32>(ds, vt);
@@ -110,7 +117,12 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
 // IDirectSoundNotifyImpl_QueryInterface (both the buffer's QueryInterface)
 // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_QueryInterface
 pub(crate) fn query_as_buffer(ctx: &mut Context, buffer: u32, riid: u32, ppv: u32) -> u32 {
-    let ds8 = com::load_vtable(std::ptr::addr_of!(IDirectSoundBuffer8::VTABLE));
+    let ds8 = com::built(
+        ctx,
+        std::ptr::addr_of!(IDirectSoundBuffer8::VTABLE),
+        DLL,
+        IDirectSoundBuffer8::EXPORTS,
+    );
     let is_ds8 = ds8 != 0 && crate::Ptr::<u32>::new(buffer).read(&ctx.memory) == Some(ds8);
     if is_ds8 {
         buffer_query(ctx, buffer, riid, ppv)
@@ -958,9 +970,7 @@ fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u
     if let Some(hr) = crate::dsdmo::call_media_object(ctx, obj, slot, args) {
         return Some(hr);
     }
-    let vtable = crate::Ptr::<u32>::new(obj).read(&ctx.memory)?;
-    let method =
-        crate::Ptr::<u32>::new(vtable.wrapping_add(slot.wrapping_mul(4))).read(&ctx.memory)?;
+    let method = crate::com::program_method(ctx, obj, slot)?;
     let f = ctx.try_indirect32(method)?;
     let all: Vec<u32> = std::iter::once(obj).chain(args.iter().copied()).collect();
     Some(ctx.call_guest(f, &all))

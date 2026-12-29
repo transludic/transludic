@@ -1185,7 +1185,12 @@ fn check_primary_format(
 /// Whether `obj` is an IDirectSound8 (made by DirectSoundCreate8: its vtable is IDirectSound8's).
 // Wine: dlls/dsound/dsound.c IDirectSoundImpl has_ds8
 fn has_ds8(ctx: &Context, obj: u32) -> bool {
-    let ds8_vtable = com::load_vtable(std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE));
+    let ds8_vtable = com::built(
+        ctx,
+        std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE),
+        crate::dsound8::DLL,
+        crate::dsound8::IDirectSound8::EXPORTS,
+    );
     ds8_vtable != 0
         && crate::guest::bytes(&ctx.memory, obj, 4).is_some_and(|b| b == ds8_vtable.to_le_bytes())
 }
@@ -1980,7 +1985,12 @@ pub fn try_create(ctx: &mut Context) -> Result<u32, u32> {
 /// methods can be handed out (dsound8_has), else as IDirectSound (faked: IDirectSound8 refused).
 pub(crate) fn try_create8(ctx: &mut Context) -> Result<u32, u32> {
     let ds = try_create(ctx)?;
-    let vt = com::load_vtable(std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE));
+    let vt = com::built(
+        ctx,
+        std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE),
+        crate::dsound8::DLL,
+        crate::dsound8::IDirectSound8::EXPORTS,
+    );
     if dsound8_has(vt, crate::dsound8::IDirectSound8::EXPORTS) {
         Ok(crate::dsound8::upgrade_device(ctx, ds))
     } else {
@@ -2928,9 +2938,12 @@ pub mod IDirectSoundBuffer {
                 }
                 (is_3d
                     && dsound8_has(
-                        com::load_vtable(std::ptr::addr_of!(
-                            crate::dsound8::IDirectSound3DBuffer::VTABLE
-                        )),
+                        com::built(
+                            ctx,
+                            std::ptr::addr_of!(crate::dsound8::IDirectSound3DBuffer::VTABLE),
+                            crate::dsound8::DLL,
+                            crate::dsound8::IDirectSound3DBuffer::EXPORTS,
+                        ),
                         crate::dsound8::IDirectSound3DBuffer::EXPORTS,
                     ))
                 .then(|| crate::dsound8::IDirectSound3DBuffer::of_buffer(ctx, this))
@@ -2947,9 +2960,12 @@ pub mod IDirectSoundBuffer {
                     return 0x8000_4002; // E_NOINTERFACE
                 }
                 dsound8_has(
-                    com::load_vtable(std::ptr::addr_of!(
-                        crate::dsound8::IDirectSoundNotify::VTABLE
-                    )),
+                    com::built(
+                        ctx,
+                        std::ptr::addr_of!(crate::dsound8::IDirectSoundNotify::VTABLE),
+                        crate::dsound8::DLL,
+                        crate::dsound8::IDirectSoundNotify::EXPORTS,
+                    ),
                     crate::dsound8::IDirectSoundNotify::EXPORTS,
                 )
                 .then(|| crate::dsound8::IDirectSoundNotify::of_buffer(ctx, this))
@@ -2969,9 +2985,12 @@ pub mod IDirectSoundBuffer {
                 }
                 (primary
                     && dsound8_has(
-                        com::load_vtable(std::ptr::addr_of!(
-                            crate::dsound8::IDirectSound3DListener::VTABLE
-                        )),
+                        com::built(
+                            ctx,
+                            std::ptr::addr_of!(crate::dsound8::IDirectSound3DListener::VTABLE),
+                            crate::dsound8::DLL,
+                            crate::dsound8::IDirectSound3DListener::EXPORTS,
+                        ),
                         crate::dsound8::IDirectSound3DListener::EXPORTS,
                     ))
                 .then(|| crate::dsound8::IDirectSound3DListener::new(ctx, this))

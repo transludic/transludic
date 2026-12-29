@@ -13,6 +13,8 @@ mod security;
 pub use security::*;
 #[cfg(test)]
 mod tests_app_calls;
+#[cfg(all(test, feature = "x64"))]
+mod tests_com64;
 #[cfg(test)]
 mod tests_com_misc;
 #[cfg(test)]
@@ -638,12 +640,36 @@ pub fn CoCreateInstance(
     riid: u32,
     ppv: u32,
 ) -> u32 /* HRESULT */ {
-    const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     const E_POINTER: u32 = 0x8000_4003;
     // Wine: dlls/combase/combase.c CoCreateInstance (no out-pointer: E_POINTER, checked first)
     if ppv == 0 {
         return E_POINTER;
     }
+    // A 64-bit program's *ppv is 8 bytes: cleared whole here, so that the makers below, which
+    // store the object's address (below 4 GB) or 0 in its low half, leave it whole.
+    if ctx.cpu.long_mode() {
+        crate::guest::write_ptr(ctx, ppv, 0);
+    }
+    let hr = create_class(ctx, rclsid, pUnkOuter, dwClsContext, riid, ppv);
+    if hr & 0x8000_0000 != 0 {
+        let class = crate::guest::bytes(&ctx.memory, rclsid, 16)
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .map_or_else(String::new, |g| crate::faked::guid_text(&g));
+        log::warn!("CoCreateInstance: class {class} refused, {hr:#010x}");
+    }
+    hr
+}
+
+/// CoCreateInstance's object, stored at `ppv` (which isn't NULL).
+fn create_class(
+    ctx: &mut Context,
+    rclsid: u32,
+    pUnkOuter: u32,
+    dwClsContext: u32,
+    riid: u32,
+    ppv: u32,
+) -> u32 {
+    const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     // Wine refuses a thread outside any apartment (CO_E_NOTINITIALIZED, unless an MTA gives it
     // the implicit one: tools/wineprobe/ole32_misccov.wine.txt "CoCreateInstance uninitialised:
     // 0x800401f0"); winapi makes the object anyway, so programs that never called CoInitialize
@@ -1101,13 +1127,7 @@ pub fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Opt
 }
 
 fn try_guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
-    let read = |ctx: &Context, addr: u32| {
-        crate::guest::bytes(&ctx.memory, addr, 4)
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-            .map(u32::from_le_bytes)
-    };
-    let vtable = read(ctx, obj)?;
-    let method = read(ctx, vtable.checked_add(slot.checked_mul(4)?)?)?;
+    let method = crate::com::program_method(ctx, obj, slot)?;
     let mut all = vec![obj];
     all.extend_from_slice(args);
     // A slot that isn't code (NULL, or data) is None, not a panic.

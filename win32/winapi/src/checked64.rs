@@ -350,7 +350,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("msvcrt::wcslen", State64::Right),
     ("msvcrt::wcstombs", State64::Right),
     ("ntdll::RtlInterlockedPushListSList", State64::Right),
-    ("ole32::CoCreateInstance", State64::Wrong),
+    ("ole32::CoCreateInstance", State64::Right),
     ("ole32::CoLockObjectExternal", State64::Wrong),
     ("ole32::CoTaskMemAlloc", State64::Read),
     ("ole32::CreateStreamOnHGlobal", State64::Wrong),

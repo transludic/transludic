@@ -181,7 +181,7 @@ pub mod IDirectDrawClipper {
     /// todo_wine there). The program's own Release only; surfaces drop theirs directly.
     #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        let vtable = com::load_vtable(std::ptr::addr_of!(VTABLE));
+        let vtable = com::built(ctx, std::ptr::addr_of!(VTABLE), "ddraw", EXPORTS);
         if crate::guest::bytes(&ctx.memory, this, 4).is_some()
             && ctx.memory.read::<u32>(this) != vtable
             && lock().clippers.contains_key(&this)

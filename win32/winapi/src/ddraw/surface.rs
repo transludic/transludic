@@ -892,10 +892,8 @@ fn guid(ctx: &Context, addr: u32) -> Option<[u8; 16]> {
 
 /// Call a guest COM object's AddRef (vtable slot 1) or Release (slot 2).
 fn com_call(ctx: &mut Context, obj: u32, release: bool) {
-    let Some(vtable) = get_u32(ctx, obj) else {
-        return;
-    };
-    let Some(method) = get_u32(ctx, vtable.wrapping_add(if release { 8 } else { 4 })) else {
+    let slot = if release { 2 } else { 1 };
+    let Some(method) = crate::com::program_method(ctx, obj, slot) else {
         return;
     };
     let f = ctx.indirect32(method);
