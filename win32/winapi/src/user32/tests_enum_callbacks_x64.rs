@@ -74,11 +74,22 @@ fn monitor_enum_gets_whole_data() {
             crate::user32::set_mode(Some((640, 480, 32)));
             let args = [0, 0, CALLBACK_64.into(), DATA];
 
-            let calls = record(TRUE64);
+            // The rectangle is the callback's only until it returns.
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let seen = calls.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, _| {
+                    assert_eq!(addr, CALLBACK_64);
+                    let r = &mut ctx.cpu64.regs;
+                    let rect = ctx.memory.read::<[i32; 4]>(r.r8 as u32);
+                    seen.borrow_mut().push((r.rcx, r.rdx, rect, r.r9));
+                    r.rax = TRUE64;
+                }))
+            });
             assert_eq!(call_win64(ctx, EnumDisplayMonitors_win64, &args) as u32, 1);
             let seen = calls.borrow().clone();
             assert_eq!(seen.len(), 1);
-            let [monitor, hdc, rect, data] = seen[0];
+            let (monitor, hdc, rect, data) = seen[0];
             assert_ne!(monitor, 0);
             assert_eq!(hdc, 0, "a NULL hdc is passed on");
             // The callback answered TRUE, as the probe's did.
@@ -86,7 +97,7 @@ fn monitor_enum_gets_whole_data() {
             assert_eq!(whole, 1);
             assert_eq!(data, DATA);
             assert_eq!(ret, 1);
-            assert_eq!(ctx.memory.read::<[i32; 4]>(rect as u32), [0, 0, 640, 480]);
+            assert_eq!(rect, [0, 0, 640, 480]);
 
             record(FALSE64);
             SetLastError(ctx, 0x1234);

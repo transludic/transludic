@@ -171,6 +171,9 @@ fn a_release_stays_behind_its_press_in_a_slow_hook() {
             while let Some(m) = peek_key(ctx) {
                 messages.push(m);
             }
+            // (The first call after a tap tells of the tap: input.rs async_key_state. A key that
+            // is stuck stays down.)
+            is_down(ctx, 0x42);
             assert!(!is_down(ctx, 0x42), "the key is stuck down: {messages:x?}");
             assert_eq!(messages, [(WM_KEYDOWN, 0x42), (WM_KEYUP, 0x42)]);
         },
