@@ -6,13 +6,15 @@ pub(crate) struct Reader<'a> {
     data: &'a [u8],
     /// The file offset of data[0].
     base: usize,
-    /// How many more items (string bytes, type members) may be built from this chunk. Records may
-    /// share a string, so the sum isn't bounded by the chunk's size on its own.
+    /// How many more bytes of memory may be asked for on behalf of this chunk.
     budget: usize,
 }
 
-/// Records are 12 bytes and more, and share names of a few dozen characters at most; 64 times the
-/// chunk's size is far above what a compiler writes and still linear in the input.
+/// The offsets in a chunk may name the same bytes any number of times, so its size alone bounds nothing.
+/// What is built from it is charged by `vec`, `copy` and `string` before it is allocated, and past this
+/// many bytes for each byte of the chunk decoding ends in an error. The largest record for its size is a
+/// type of model 4.0 (16 bytes in the file, 220 here with the tables of the walk), so without sharing no
+/// chunk gets to a quarter of it. Recorded ones stay below a tenth (tests/memory.rs).
 const BUDGET_PER_BYTE: usize = 64;
 
 impl<'a> Reader<'a> {
@@ -67,11 +69,28 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    pub fn spend(&mut self, items: usize, at: usize) -> Result<()> {
-        self.budget = self.budget.checked_sub(items).ok_or(Error::TooMuchData {
+    /// Charges `count` values of `T` to the budget.
+    pub fn charge<T>(&mut self, count: usize, at: usize) -> Result<()> {
+        let bytes = count.saturating_mul(size_of::<T>());
+        self.budget = self.budget.checked_sub(bytes).ok_or(Error::TooMuchData {
             offset: self.file_offset(at),
         })?;
         Ok(())
+    }
+
+    /// An empty Vec with room for `count` values, charged to the budget. The table they come from has to
+    /// be checked before.
+    pub fn vec<T>(&mut self, count: usize, at: usize) -> Result<Vec<T>> {
+        self.charge::<T>(count, at)?;
+        Ok(Vec::with_capacity(count))
+    }
+
+    /// The bytes themselves, charged to the budget.
+    pub fn copy(&mut self, at: usize, len: usize, what: &'static str) -> Result<Vec<u8>> {
+        let bytes = self.bytes(at, len, what)?;
+        let mut out = self.vec(len, at)?;
+        out.extend_from_slice(bytes);
+        Ok(out)
     }
 
     /// The zero-terminated string at `at`. Each byte becomes the character of the same number, so
@@ -84,7 +103,13 @@ impl<'a> Reader<'a> {
             offset: self.file_offset(at),
             what,
         })?;
-        self.spend(len, at)?;
-        Ok(rest.iter().take(len).map(|&b| char::from(b)).collect())
+        let bytes = rest.get(..len).unwrap_or_default();
+        // The upper half of the numbers takes two bytes in UTF-8.
+        let long = bytes.iter().filter(|b| !b.is_ascii()).count();
+        let size = len.saturating_add(long);
+        self.charge::<u8>(size, at)?;
+        let mut out = String::with_capacity(size);
+        out.extend(bytes.iter().map(|&b| char::from(b)));
+        Ok(out)
     }
 }

@@ -5,6 +5,11 @@
 //! tests/data/hand.txt. That includes the ones that look like slips, such as the trailing blanks, the
 //! `_sat` for a sync flag and the floats printed as hexadecimal numbers.
 //!
+//! In one thing it is ours: the indentation stops growing at a depth of 64, which is as deep as flow control
+//! may nest (the page of `if`: "Behavior of control flow instructions beyond 64 levels deep (per
+//! subroutine) is undefined"). That DLL goes on, and the text of a damaged program of 1 MB could take
+//! gigabytes.
+//!
 //! That DLL can't print opcodes from 210 on, model 5.1, minimum precision and 64-bit indices. Model 5.1
 //! follows the example on learn.microsoft.com/windows/win32/direct3dhlsl/bytecode-changes-in-sm5-1, which
 //! has textures and samplers; views and buffers are printed alike. The other lines are ours.
@@ -15,6 +20,8 @@ use crate::enums::*;
 use crate::opcode::{Opcode, OperandType};
 use crate::operands::{Components, Operand};
 use crate::program::*;
+
+const MAX_INDENT: usize = 64;
 
 pub fn disassemble(program: &Program) -> String {
     let stage = match program.stage {
@@ -58,7 +65,7 @@ pub fn disassemble(program: &Program) -> String {
                 instruction_text(&mut line, instruction, model_5_1);
             }
         }
-        for _ in 0..depth.saturating_sub(back) {
+        for _ in 0..depth.saturating_sub(back).min(MAX_INDENT) {
             out.push_str("  ");
         }
         out.push_str(&line);

@@ -390,7 +390,7 @@ pub(crate) fn parse(data: &[u8], base: usize) -> Result<Program> {
         });
     }
 
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(count(t));
     while t.left() != 0 {
         let offset = t.offset();
         items.push(Item {
@@ -406,9 +406,69 @@ pub(crate) fn parse(data: &[u8], base: usize) -> Result<Program> {
     })
 }
 
+/// How many tokens the item at the front of `t` has, and how many of them say so. The opcode token has
+/// seven bits for the length. Custom data has it in the next token, and so has an interface or a function
+/// table with bit 31 set: "There are no bounds to how many function table (ft#) choices can be listed" (the
+/// page of dcl_interface). Microsoft's compiler uses that form from 128 tokens on and leaves the length's
+/// low bits in the seven; its disassembler takes the form at any length and passes over the seven bits
+/// (tests/data/review1, tests/data/hand.txt). No other declaration has a list: each is a fixed number of
+/// tokens and operands, far below 128.
+fn extent(t: &Tokens) -> Result<(usize, u32)> {
+    let offset = t.offset();
+    let what = "an opcode";
+    let token = t.peek(0).ok_or(Error::Truncated { offset, what })?;
+    let what = if token & 0x7ff == Opcode::CustomData as u32 {
+        "custom data's length"
+    } else if is_long(token) {
+        "a long declaration's length"
+    } else {
+        return match token >> 24 & 0x7f {
+            0 => Err(Error::Length {
+                offset,
+                value: 0,
+                what: "length of an instruction",
+            }),
+            length => Ok((1, length)),
+        };
+    };
+    let offset = offset.saturating_add(4);
+    match t.peek(1).ok_or(Error::Truncated { offset, what })? {
+        value @ (0 | 1) => Err(Error::Length {
+            offset,
+            value,
+            what,
+        }),
+        length => Ok((2, length)),
+    }
+}
+
+/// A declaration whose length is in the token behind the opcode token.
+fn is_long(token: u32) -> bool {
+    let number = token & 0x7ff;
+    let has_list =
+        number == Opcode::DclInterface as u32 || number == Opcode::DclFunctionTable as u32;
+    has_list && token & EXTENDED != 0
+}
+
+/// How many items there are up to the end or to the first whose length can't be right, to reserve exactly
+/// their number: an item takes twenty times the memory of its shortest form in the file, and a Vec that grows
+/// holds up to three times what it needs.
+fn count(mut t: Tokens) -> usize {
+    let mut items = 0usize;
+    while let Ok((_, length)) = extent(&t) {
+        if t.take(length as usize, "an item").is_err() {
+            break;
+        }
+        items = items.saturating_add(1);
+    }
+    items
+}
+
 /// One opcode token with what belongs to it, taken out of the program at its length.
 struct Entry<'a> {
     token: u32,
+    /// In tokens, wherever it was stored.
+    length: u32,
     offset: usize,
     opcode: Opcode,
     body: Tokens<'a>,
@@ -442,10 +502,9 @@ impl Entry<'_> {
     /// The tokens must be used up.
     fn end(&self) -> Result<()> {
         if self.body.left() != 0 {
-            let value = self.token >> 24 & 0x7f;
             return Err(Error::Length {
                 offset: self.offset,
-                value,
+                value: self.length,
                 what: "length of its opcode",
             });
         }
@@ -465,34 +524,20 @@ fn item(t: &mut Tokens, model_5_1: bool) -> Result<ItemKind> {
         opcode: number,
     })?;
     let kind = opcode.info().kind;
+    let (head, length) = extent(t)?;
+    let end = if kind == Kind::CustomData {
+        "the end of custom data"
+    } else {
+        "the end of an instruction"
+    };
+    let mut body = t.take(length as usize, end)?;
+    body.take(head, "an opcode")?;
     if kind == Kind::CustomData {
-        let what = "custom data's length";
-        let offset = offset.saturating_add(4);
-        let length = t.peek(1).ok_or(Error::Truncated { offset, what })?;
-        let mut body = t.take(length as usize, "the end of custom data")?;
-        if length < 2 {
-            return Err(Error::Length {
-                offset,
-                value: length,
-                what,
-            });
-        }
-        body.take(2, what)?;
-        return custom_data(token >> 11, offset.saturating_sub(4), body);
+        return custom_data(token >> 11, offset, body);
     }
-
-    let length = token >> 24 & 0x7f;
-    let mut body = t.take(length as usize, "the end of an instruction")?;
-    if length == 0 {
-        return Err(Error::Length {
-            offset,
-            value: 0,
-            what: "length of an instruction",
-        });
-    }
-    body.next("an opcode")?;
     let mut entry = Entry {
         token,
+        length,
         offset,
         opcode,
         body,
@@ -511,7 +556,7 @@ fn item(t: &mut Tokens, model_5_1: bool) -> Result<ItemKind> {
         _ => ItemKind::Instruction(instruction(&mut entry)?),
     };
     entry.end()?;
-    if kind != Kind::Instruction && token & EXTENDED != 0 {
+    if kind != Kind::Instruction && token & EXTENDED != 0 && !is_long(token) {
         return Err(Error::ReservedBits {
             offset,
             token,
@@ -1115,16 +1160,21 @@ fn message(mut t: Tokens) -> Result<Message> {
     let count = t.next(what)?;
     let length = t.next(what)?;
     let mut body = t.take(length as usize, "the operands of a shader message")?;
-    let mut operands = Vec::new();
-    while body.left() != 0 {
+    let miscounted = Error::Length {
+        offset: count_offset,
+        value: count,
+        what: "count of a message's operands",
+    };
+    // Each has a token at least.
+    if count > length {
+        return Err(miscounted);
+    }
+    let mut operands = Vec::with_capacity(count as usize);
+    while body.left() != 0 && operands.len() < count as usize {
         operands.push(operand(&mut body)?);
     }
-    if operands.len() != count as usize {
-        return Err(Error::Length {
-            offset: count_offset,
-            value: count,
-            what: "count of a message's operands",
-        });
+    if body.left() != 0 || operands.len() != count as usize {
+        return Err(miscounted);
     }
     let text: Vec<u8> = t
         .rest()

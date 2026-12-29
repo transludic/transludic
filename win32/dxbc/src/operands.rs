@@ -26,7 +26,9 @@ pub enum Components {
 /// and a 64-bit form of the offset; which one the file used isn't kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
-    pub offset: u64,
+    /// Without `relative` the index itself, 0 to 0xffffffff in the 32-bit form. Beside a register it is
+    /// signed: D3DDisassemble prints 0xffffffff there as "+ -1" (tests/tests_review1_indices.rs).
+    pub offset: i64,
     /// The first component this operand selects is the index, as an integer.
     pub relative: Option<Box<Operand>>,
 }
@@ -170,15 +172,18 @@ fn nested(t: &mut Tokens, depth: u32) -> Result<Operand> {
         for _ in 0..words {
             value = value << 32 | u64::from(t.next("an operand's index")?);
         }
+        // One word beside a register has its sign in bit 31. Two are signed as a whole.
+        let offset = if relative && words == 1 {
+            i64::from((value as u32).cast_signed())
+        } else {
+            value.cast_signed()
+        };
         let relative = if relative {
             Some(Box::new(nested(t, depth.saturating_add(1))?))
         } else {
             None
         };
-        indices.push(Index {
-            offset: value,
-            relative,
-        });
+        indices.push(Index { offset, relative });
     }
 
     let words = match (file, components) {

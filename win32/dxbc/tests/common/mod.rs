@@ -188,7 +188,11 @@ fn parameters(out: &mut String, what: &str, elements: &[Element], pixel_output: 
     }
 }
 
+/// Down to depth 16, as the probe does.
 fn type_lines(out: &mut String, all: &Resources, ty: usize, member: &str, offset: u32, depth: u32) {
+    if depth > 16 {
+        return;
+    }
     let t = &all.types[ty];
     let name = |index: usize| all.types[index].name.as_deref().unwrap_or("");
     let (class, base) = (t.class as u32, t.base as u32);

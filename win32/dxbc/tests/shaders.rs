@@ -8,8 +8,8 @@ use common::*;
 use dxbc::{Error, Shader};
 
 /// The compiler stores another checksum in shaders with printf, errorf or abort, which run only on the
-/// debug layer. How it makes that one is unknown.
-const OTHER_CHECKSUM: [&str; 1] = ["ps_messages"];
+/// debug layer. How it makes that one is unknown, so `Shader::decode` refuses them by name.
+const OTHER_CHECKSUM: [&str; 2] = ["ps_abort", "ps_messages"];
 
 #[test]
 fn text_and_reflection_as_microsoft() {
@@ -22,10 +22,7 @@ fn text_and_reflection_as_microsoft() {
         let bytes = std::fs::read(file).unwrap();
         let checked = Shader::decode(&bytes);
         let shader = if OTHER_CHECKSUM.contains(&name) {
-            assert!(
-                matches!(checked, Err(Error::Checksum { offset: 4, .. })),
-                "{name}: {checked:?}"
-            );
+            assert_eq!(checked, Err(Error::DebugChecksum { offset: 4 }), "{name}");
             decode_unverified(&bytes)
         } else {
             checked
@@ -47,4 +44,27 @@ fn text_and_reflection_as_microsoft() {
         files.len(),
         wrong.join("\n")
     );
+}
+
+/// The error for a shader with messages is for nothing else: not for a damaged shader without any, and not
+/// for one with messages that doesn't decode.
+#[test]
+fn checksums_that_are_wrong() {
+    let read = |name: &str| std::fs::read(data().join("shaders").join(name)).unwrap();
+    let mut damaged = read("vs_nested_100.dxbc");
+    damaged[4] ^= 1;
+    assert!(matches!(
+        Shader::decode(&damaged),
+        Err(Error::Checksum { offset: 4, .. })
+    ));
+
+    let mut messages = read("ps_messages.dxbc");
+    let chunks = dxbc::Container::parse_unverified(&messages).unwrap().chunks;
+    let program = chunks.iter().find(|c| c.tag == *b"SHEX").unwrap().offset;
+    messages[program + 8] = 0xff;
+    assert!(decode_unverified(&messages).is_err());
+    assert!(matches!(
+        Shader::decode(&messages),
+        Err(Error::Checksum { offset: 4, .. })
+    ));
 }

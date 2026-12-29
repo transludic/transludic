@@ -66,7 +66,7 @@ pub(crate) fn parse(tag: [u8; 4], data: &[u8], base: usize) -> Result<Vec<Elemen
     let count = r.u32(0, "a signature's element count")?;
     let table = r.u32(4, "a signature's first element")?;
     r.check_table(table, count, stride, "a signature's elements")?;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = r.vec(count as usize, table as usize)?;
     for i in 0..count {
         let at = |field: u32| Reader::record(table, i, stride, first.saturating_add(field));
         let component = r.u32(at(12), "a component type")?;

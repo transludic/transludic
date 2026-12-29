@@ -2269,8 +2269,13 @@ d000036 1000f2 0 36f1fe46 1 10000a 3 2 10000a 3 3 10000a 3|mov r0.xyzw, g[r3.x +
 2000090 3|dcl_function_body fb3
 6000091 2 3 0 3 5|dcl_function_table ft2 = {fb0, fb3, fb5}
 3000091 7 0|dcl_function_table ft7 = {}
+80000091 6 2 2 0 3|dcl_function_table ft2 = {fb0, fb3}
 6000092 1 4 50002 2 7|dcl_interface fp1[5][4] = {ft2, ft7}
 6000892 1 4 50002 2 7|dcl_interface_dynamicindexed fp1[5][4] = {ft2, ft7}
+87000092 7 1 4 50002 2 7|dcl_interface fp1[5][4] = {ft2, ft7}
+83000092 7 1 4 50002 2 7|dcl_interface fp1[5][4] = {ft2, ft7}
+80000092 7 1 4 50002 2 7|dcl_interface fp1[5][4] = {ft2, ft7}
+80000892 7 1 4 50002 2 7|dcl_interface_dynamicindexed fp1[5][4] = {ft2, ft7}
 2035 9 200102 0 5 0 0 6c6c6568 6f|<unknown> "hello"
 2035 9 200103 0 5 0 0 6c6c6568 6f|<unknown> "hello"
 2035 9 200104 1 5 0 0 6c6c6568 6f|printf "hello"

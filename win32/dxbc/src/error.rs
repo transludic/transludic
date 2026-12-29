@@ -16,6 +16,10 @@ pub enum Error {
         stored: [u8; 16],
         computed: [u8; 16],
     },
+    /// The stored checksum is another one too, but the rest decodes, and the program has a printf, an
+    /// errorf or an abort: for those Microsoft's compiler stores a checksum of a kind no source describes
+    /// (see `Shader::decode`). Whether the file is as it was written can't be told.
+    DebugChecksum { offset: usize },
     /// Two chunks share bytes, or a chunk starts inside the header.
     ChunkOverlap { offset: usize },
     /// A second chunk of a kind a shader has once.
@@ -47,11 +51,13 @@ pub enum Error {
         expected: usize,
         found: usize,
     },
-    /// Names or type members that refer to the same bytes over and over: decoding them would take
+    /// Records, names or values that refer to the same bytes over and over: decoding them would take
     /// memory out of proportion to the file.
     TooMuchData { offset: usize },
-    /// Types or operand indices nested deeper than any compiler writes, or in a circle.
+    /// Operand indices nested deeper than any compiler writes.
     Nesting { offset: usize, what: &'static str },
+    /// The type at `offset` is made of itself.
+    CircularType { offset: usize },
 }
 
 impl fmt::Display for Error {
@@ -71,6 +77,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "{offset:#x}: the checksum is {stored:02x?}, the data's is {computed:02x?}"
+                )
+            }
+            Error::DebugChecksum { offset } => {
+                write!(
+                    f,
+                    "{offset:#x}: the checksum can't be checked: a shader with printf, errorf or abort"
                 )
             }
             Error::ChunkOverlap { offset } => {
@@ -115,6 +127,7 @@ impl fmt::Display for Error {
                 write!(f, "{offset:#x}: shared data repeated out of proportion")
             }
             Error::Nesting { offset, what } => write!(f, "{offset:#x}: {what} nested too deep"),
+            Error::CircularType { offset } => write!(f, "{offset:#x}: a type made of itself"),
         }
     }
 }

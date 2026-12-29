@@ -667,6 +667,86 @@ fn refusals() {
             assert_eq!(error, expected, "{tokens:x?}");
         }
     }
+    // The long form of a length.
+    let long = "a long declaration's length";
+    let cases: [(&[u32], Error); 9] = [
+        (
+            &[0x8000_0091],
+            Truncated {
+                offset: FIRST + 4,
+                what: long,
+            },
+        ),
+        (
+            &[0x8000_0091, 0, 2, 0],
+            Length {
+                offset: FIRST + 4,
+                value: 0,
+                what: long,
+            },
+        ),
+        (
+            &[0x8000_0092, 1, 2, 0],
+            Length {
+                offset: FIRST + 4,
+                value: 1,
+                what: long,
+            },
+        ),
+        // One token more than there is, and as many as there can be.
+        (
+            &[0x8000_0091, 5, 2, 0],
+            Truncated {
+                offset: FIRST,
+                what: "the end of an instruction",
+            },
+        ),
+        (
+            &[0x8000_0091, u32::MAX, 2, 0],
+            Truncated {
+                offset: FIRST,
+                what: "the end of an instruction",
+            },
+        ),
+        // The declaration's own counts say two entries, the length says one.
+        (
+            &[0x8000_0091, 5, 2, 2, 0],
+            Truncated {
+                offset: FIRST + 16,
+                what: "a list's end",
+            },
+        ),
+        // The length says three tokens more than the counts: Microsoft's text leaves them out.
+        (
+            &[0x8000_0091, 8, 2, 1, 0, 0, 0, 0],
+            Length {
+                offset: FIRST,
+                value: 8,
+                what: "length of its opcode",
+            },
+        ),
+        // No other declaration has the form, nor does an instruction.
+        (
+            &[0x8200_0068, 4],
+            ReservedBits {
+                offset: FIRST,
+                token: 0x8200_0068,
+                what: "opcode token of a declaration",
+            },
+        ),
+        (
+            &[0x8100_003e, 2],
+            Truncated {
+                offset: FIRST + 4,
+                what: "an extended opcode token",
+            },
+        ),
+    ];
+    for (tokens, expected) in cases {
+        let error = program(Stage::Pixel, 0x50, tokens).unwrap_err();
+        assert_eq!(error, expected, "{tokens:x?}");
+    }
+
     // An index in an index in an index...
     let mut tokens = vec![0x0010_00f2, 0];
     tokens.extend([0x0090_000a; 12]);
@@ -683,6 +763,78 @@ fn refusals() {
         ),
         "{error}"
     );
+}
+
+/// Function tables around the border of the seven bits: 127 tokens in the short form, and 127 to 129 in the
+/// long one with the seven bits as the compiler leaves them.
+#[test]
+fn lengths_around_127() {
+    let table = |head: &[u32], bodies: u32| {
+        let mut tokens = [head, &[2, bodies]].concat();
+        tokens.extend(0..bodies);
+        let Declaration::FunctionTable { id, bodies } = declaration(0x50, &tokens) else {
+            panic!("{tokens:x?}")
+        };
+        assert_eq!(id, 2);
+        bodies
+    };
+    assert_eq!(table(&[0x7f00_0091], 124), Vec::from_iter(0..124));
+    for length in [127, 128, 129] {
+        let head = [0x8000_0091 | (length & 0x7f) << 24, length];
+        assert_eq!(table(&head, length - 4), Vec::from_iter(0..length - 4));
+    }
+}
+
+/// The offset beside a register is signed, in one word as in two; alone it is a number of 32 or 64 bits.
+#[test]
+fn signed_offsets() {
+    let index = |form: u32, words: &[u32]| {
+        let tokens = [&[0x0010_0e46 | form << 22], words].concat();
+        let mov = [
+            &[54 | (tokens.len() as u32 + 3) << 24, 0x0010_00f2, 0],
+            &tokens[..],
+        ]
+        .concat();
+        instruction(&mov).operands[1].indices[0].clone()
+    };
+    let register = [0x0010_000a, 1];
+    for (words, expected) in [
+        (vec![0xffff_ffff], -1),
+        (vec![0x8000_0000], i64::from(i32::MIN)),
+        (vec![0x7fff_ffff], i64::from(i32::MAX)),
+        (vec![0xffff_ffff, 0xffff_fffe], -2),
+        (vec![0, 0xffff_ffff], 0xffff_ffff),
+    ] {
+        let form = if words.len() == 1 { 3 } else { 4 };
+        let index = index(form, &[&words[..], &register].concat());
+        assert_eq!((index.offset, index.constant()), (expected, None));
+        assert!(index.relative.is_some());
+    }
+    let alone = index(0, &[0xffff_ffff]);
+    assert_eq!(
+        (alone.offset, alone.constant()),
+        (0xffff_ffff, Some(u32::MAX))
+    );
+}
+
+/// Without a limit the text of a damaged file could be out of all proportion to it: at 300 levels Microsoft's
+/// has 598 blanks. "Behavior of control flow instructions beyond 64 levels deep (per subroutine) is
+/// undefined" (the page of if), so what is deeper is printed like the 64th.
+#[test]
+fn text_of_deep_nesting() {
+    let depth = 300;
+    let mut tokens = [0x0304_001f, 0x4001, 0].repeat(depth);
+    tokens.push(0x0100_003a);
+    tokens.extend(vec![0x0100_0015; depth]);
+    let text = disassemble(&program(Stage::Pixel, 0x50, &tokens).unwrap());
+    let blanks: Vec<usize> = text
+        .lines()
+        .skip(1)
+        .map(|line| line.len() - line.trim_start().len())
+        .collect();
+    let indent = |level: usize| 2 * level.min(64);
+    let expected: Vec<usize> = (0..=depth).chain((0..depth).rev()).map(indent).collect();
+    assert_eq!(blanks, expected);
 }
 
 #[test]

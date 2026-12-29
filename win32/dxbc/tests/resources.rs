@@ -108,13 +108,26 @@ fn types_in_a_circle() {
 
     words[24] = 76; // the member has the type it is in
     let error = parse(&bytes(&words)).unwrap_err();
-    assert_eq!(
-        error,
-        Error::Nesting {
-            offset: 76,
-            what: "types"
-        }
-    );
+    assert_eq!(error, Error::CircularType { offset: 76 });
+}
+
+/// A name's offset is 0 for no name; a type's name in the first byte would be the count of buffers.
+#[test]
+fn a_type_without_a_name() {
+    let (buffer, variable, ty, name) = (60, 84, 124, 160);
+    let mut words = vec![1, buffer, 0, 0, 0xffff_0500, 0, name];
+    words.extend([u32::from_le_bytes(*b"RD11"), 60, 24, 32, 40, 36, 12, 0]);
+    words.extend([name, 1, variable, 16, 0, 0]);
+    words.extend([name, 0, 4, 2, ty, 0, 0, 0, 0, 0]);
+    words.extend([3 << 16, 1 << 16 | 1, 0, 0, 0, 0, 0, 0, 0]);
+    words.push(AB);
+    let names = |words: &[u32]| {
+        let types = parse(&bytes(words)).unwrap().types;
+        types.into_iter().map(|ty| ty.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&words), [None]);
+    words[39] = name;
+    assert_eq!(names(&words), [Some("AB".into())]);
 }
 
 /// Many variables with one long name: the file has it once, the decoded data would have it every time.

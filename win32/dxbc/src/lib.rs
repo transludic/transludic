@@ -4,11 +4,39 @@
 //! bindings, and the compiler's counts as plain data. Nothing here knows a backend.
 //!
 //! The input is untrusted. Whatever the bytes are, the answer is a decoded shader or an error that names a
-//! file offset, and memory stays proportional to the input. What the format doesn't define is an error, not
-//! a guess; chunks this crate doesn't read are handed out in `Shader::others`.
+//! file offset. What the format doesn't define is an error, not a guess; chunks this crate doesn't read are
+//! handed out in `Shader::others`, among them IFCE, the class linkage, which stays raw.
 //!
 //! Nothing checks that the program makes sense: that registers are declared, that every if has its endif,
 //! that an operand fits its opcode. A translator has to.
+//!
+//! # Memory
+//!
+//! Decoding holds at most 64 bytes for each byte of the input at any moment, and a kilobyte: the result
+//! included, the allocator's own overhead not. Two reasons make it hold, one for each kind of chunk:
+//! - RDEF and the signatures work with offsets, which can name the same bytes any number of times: names,
+//!   default values, tables of variables, members and interfaces, types that share or overlap them. So all
+//!   that is built from them is charged to a budget of 64 times the chunk's size before it is allocated
+//!   (src/reader.rs), and input that asks for more is `Error::TooMuchData`. Chunks can't share bytes with each
+//!   other, so the budgets add up to 64 times the file.
+//! - Everything else is read from front to back, each byte once, and no count reserves anything before it is
+//!   checked against the bytes that are left. The bound follows from the sizes: the program costs most, and
+//!   there an instruction of two tokens with a single operand, 39 bytes for each byte of it.
+//!
+//! What Microsoft's compiler writes is far away. The most that a recorded chunk with a budget takes is 4 bytes
+//! for each byte of it, and a whole shader 12, a program of very short functions (tests/memory.rs has all these
+//! numbers).
+//!
+//! Nothing recurses but an operand's index inside an index, which ends after eight. The types are one table:
+//! dropping, comparing or printing them takes no more stack than it does for any other Vec.
+//!
+//! # Shaders with printf, errorf and abort
+//!
+//! Microsoft's compiler stores another checksum in these (tests/data/shaders: ps_messages, ps_abort). No
+//! source we may use says how it is made, and accepting them unchecked would mean accepting any damage to
+//! them. So `Shader::decode` refuses them, with an error of their own, `Error::DebugChecksum`: the caller can
+//! log the case by its name, and one who wants the shader all the same has `Container::parse_unverified` and
+//! `Shader::from_container`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -61,9 +89,16 @@ pub struct Shader<'a> {
 }
 
 impl<'a> Shader<'a> {
-    /// Checks the checksum, then decodes.
+    /// Checks the checksum, then decodes. A shader with printf, errorf or abort is `Error::DebugChecksum`
+    /// (see the crate's documentation).
     pub fn decode(data: &'a [u8]) -> Result<Self> {
-        Self::from_container(&Container::parse(data)?)
+        match Container::parse(data) {
+            Ok(container) => Self::from_container(&container),
+            Err(Error::Checksum { offset, .. }) if is_for_debugging(data) => {
+                Err(Error::DebugChecksum { offset })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn from_container(container: &Container<'a>) -> Result<Self> {
@@ -122,6 +157,21 @@ impl<'a> Shader<'a> {
         }
         Ok(shader)
     }
+}
+
+/// Whether the container decodes to a program with a printf, an errorf or an abort.
+fn is_for_debugging(data: &[u8]) -> bool {
+    let container = Container::parse_unverified(data);
+    let shader = container.and_then(|container| Shader::from_container(&container));
+    let items = shader.ok().and_then(|shader| shader.program);
+    items.iter().flat_map(|p| &p.items).any(|item| {
+        use program::ItemKind;
+        match &item.kind {
+            ItemKind::Message(_) => true,
+            ItemKind::Instruction(instruction) => instruction.opcode == opcode::Opcode::Abort,
+            _ => false,
+        }
+    })
 }
 
 /// Eight bytes in every recorded shader that has the chunk.
