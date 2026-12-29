@@ -9,8 +9,18 @@ const BASE: u64 = 0x40_0000;
 const SECTION: u32 = 0x1000;
 const CODE: u32 = 0x1100;
 
-/// A 64-bit exe with one TLS callback, at `callback`; at CODE is one: GetSystemTime(NULL).
-fn exe(callback: u64) -> Vec<u8> {
+/// sub rsp, 28h; xor ecx, ecx; call [GetSystemTime]; add rsp, 28h; ret
+const NULL_POINTER: &[u8] = &[
+    0x48, 0x83, 0xec, 0x28, 0x31, 0xc9, 0xff, 0x15, 0, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+];
+/// mov rsp, 100020000h; xor ecx, ecx; jmp [GetSystemTime]
+const FAR_STACK: &[u8] = &[
+    0x48, 0xbc, 0, 0, 2, 0, 1, 0, 0, 0, 0x31, 0xc9, 0xff, 0x25, 0, 0, 0, 0,
+];
+
+/// A 64-bit exe with one TLS callback, at `callback`; at CODE is `code`, whose first `ff` takes
+/// the import's slot as its operand.
+fn exe(callback: u64, code: &[u8]) -> Vec<u8> {
     let mut f = vec![0u8; 0x400];
     let mut put = |at: usize, b: &[u8]| f[at..at + b.len()].copy_from_slice(b);
     put(0, b"MZ");
@@ -64,19 +74,18 @@ fn exe(callback: u64) -> Vec<u8> {
     put(at(0x10b0), &(BASE + 0x10d8).to_le_bytes());
     put(at(0x10b8), &(BASE + 0x10c8).to_le_bytes());
     put(at(0x10c8), &callback.to_le_bytes());
-    let iat = (0x1050i32 - (CODE as i32 + 12)).to_le_bytes();
-    // sub rsp, 28h; xor ecx, ecx; call [the address table]; add rsp, 28h; ret
-    put(at(CODE), &[0x48, 0x83, 0xec, 0x28, 0x31, 0xc9, 0xff, 0x15]);
-    put(at(CODE) + 8, &iat);
-    put(at(CODE) + 12, &[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let operand = code.iter().position(|&b| b == 0xff).unwrap() + 2;
+    let slot = 0x1050i32 - (CODE as i32 + operand as i32 + 4);
+    put(at(CODE), code);
+    put(at(CODE) + operand, &slot.to_le_bytes());
     f
 }
 
-fn run(name: &str, callback: u64, engine: &str) -> Output {
+fn run(name: &str, callback: u64, code: &[u8], engine: &str) -> Output {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{engine}"));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("crash.exe");
-    std::fs::write(&path, exe(callback)).unwrap();
+    std::fs::write(&path, exe(callback, code)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_pe-interp"))
         .arg(&path)
         .current_dir(&dir)
@@ -95,7 +104,7 @@ fn run(name: &str, callback: u64, engine: &str) -> Output {
 #[test]
 fn a_crash_in_a_tls_callback_is_reported() {
     for engine in ["direct", "interp"] {
-        let out = run("tls-callback", BASE + CODE as u64, engine);
+        let out = run("tls-callback", BASE + CODE as u64, NULL_POINTER, engine);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(101), "{engine}: {err}");
         let want = "THESEUS_FAIL {\"kind\":\"exception\",\"signal\":11,\"at\":\"our code\",\
@@ -118,7 +127,27 @@ fn a_callback_at_a_small_address_is_named() {
             "INVALID at 0x2000 ([]): access violation: no code at 0x2000",
         ),
     ] {
-        let out = run("small-callback", 0x2000, engine);
+        let out = run("small-callback", 0x2000, NULL_POINTER, engine);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{engine}: {err}");
+        assert!(err.contains(want), "{engine}: {err}");
+    }
+}
+
+/// One of our functions entered with rsp above 4 GiB: neither engine goes on with its lower half.
+#[test]
+fn a_stack_above_4_gib_is_named() {
+    for (engine, want) in [
+        (
+            "direct",
+            "kernel32::GetSystemTime called with rsp = 0x100020000: no stack there",
+        ),
+        (
+            "interp",
+            "Jmp at 0x40110c ([ff, 25, 3e, ff, ff, ff]): access violation: read of 0x100020000",
+        ),
+    ] {
+        let out = run("far-stack", BASE + CODE as u64, FAR_STACK, engine);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(101), "{engine}: {err}");
         assert!(err.contains(want), "{engine}: {err}");

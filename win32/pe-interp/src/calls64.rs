@@ -128,6 +128,7 @@ impl Drop for Running {
 
 /// The name of the builtin that runs on this thread, for a signal handler: it allocates nothing and
 /// waits for no lock, so a missing import has no name here.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn running() -> Option<&'static str> {
     let at = RUNNING.get();
     if at == 0 {
