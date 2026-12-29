@@ -36,6 +36,7 @@ members = [
   "runtime",
   "tc",
   "win32/derive",
+  "win32/dxbc",
   "win32/extract",
   "win32/vk_host",
   "win32/vk_host/so",

@@ -1,0 +1,28 @@
+How the files here were made. Expected values come from Microsoft's D3DCompiler_43.dll, never from this
+crate.
+
+shaders/NAME.dxbc   what D3DCompile made of ../hlsl/NAME.hlsl (target, entry point and flags in its first line)
+shaders/NAME.asm    D3DDisassemble's text of it
+shaders/NAME.refl   what D3DReflect says, one line for each structure (../probe/d3dcompiler.c)
+hand.txt            tokens built by hand, with D3DDisassemble's line for each
+
+D3DCompiler_43.dll  9.29.952.3111, x64, 2526056 bytes, from Microsoft's JUN2010_D3DCompiler_43_x64.cab
+sha256              44c3a7e330b54a35a9efa015831392593aa02e7da1460be429d17c3644850e8a
+
+  probe/record.py prepare hlsl WORK        (or: prepare hand WORK)
+  probe/run.py WORK --dll D3DCompiler_43.dll
+  probe/record.py keep hlsl WORK           (or: keep hand WORK)
+
+run.py checks the sha256, and the probe refuses a module whose headers in memory aren't the file's, because
+Wine 12.0-rc1, under which this ran, loads a DLL of its own under the same name if it can. "%f" is the C
+runtime's work, and msvcrt.dll was Wine's: for numbers of more than 17 digits Microsoft's own may print
+others.
+
+The log of the last recording, the same for shaders and hand.txt but for the count (55 and 3128):
+
+  module ...\ms\D3DCompiler_43.dll
+  company Microsoft Corporation
+  version 9.29.952.3111
+  headers 1024 bytes, 0 differ from the file, timestamp 4bf70beb, wine marker no
+  done 55 bad 0
+  # sha256 44c3a7e330b54a35a9efa015831392593aa02e7da1460be429d17c3644850e8a D3DCompiler_43.dll

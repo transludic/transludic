@@ -1,0 +1,66 @@
+creator Microsoft (R) HLSL Shader Compiler 9.29.952.3111
+desc Version 196688
+desc Flags 256
+desc ConstantBuffers 1
+desc BoundResources 1
+desc InputParameters 2
+desc OutputParameters 2
+desc PatchConstantParameters 8
+desc InstructionCount 42
+desc TempRegisterCount 2
+desc TempArrayCount 0
+desc DefCount 3
+desc DclCount 8
+desc TextureNormalInstructions 0
+desc TextureLoadInstructions 0
+desc TextureCompInstructions 0
+desc TextureBiasInstructions 0
+desc TextureGradientInstructions 0
+desc FloatInstructionCount 4
+desc IntInstructionCount 1
+desc UintInstructionCount 1
+desc StaticFlowControlCount 1
+desc DynamicFlowControlCount 0
+desc MacroInstructionCount 0
+desc ArrayInstructionCount 0
+desc CutInstructionCount 0
+desc EmitInstructionCount 0
+desc GSOutputTopology 0
+desc GSMaxOutputVertexCount 0
+desc InputPrimitive 10
+desc cGSInstanceCount 0
+desc cControlPoints 3
+desc HSOutputPrimitive 3
+desc HSPartitioning 3
+desc TessellatorDomain 2
+desc cBarrierInstructions 0
+desc cInterlockedInstructions 0
+desc cTextureStoreInstructions 0
+desc Mov 3
+desc Movc 0
+desc Conversion 1
+desc Bitwise 0
+desc GSInputPrimitive 10
+desc SampleFrequency 0
+desc InterfaceSlots 0
+desc ThreadGroup 0,0,0
+in POSITION|0|0|0|3|7|7|0
+in TEXCOORD|0|1|0|3|3|3|0
+out POSITION|0|0|0|3|7|8|0
+out TEXCOORD|0|1|0|3|3|12|0
+patch SV_TessFactor|0|0|13|3|1|14|0
+patch ONE|0|0|0|3|14|1|0
+patch SV_TessFactor|1|1|13|3|1|14|0
+patch SV_TessFactor|2|2|13|3|1|14|0
+patch SV_InsideTessFactor|0|3|14|3|1|14|0
+patch EXTRA|0|4|0|3|15|0|0
+patch EXTRA|1|5|0|3|15|0|0
+patch EXTRA|2|6|0|3|15|0|0
+bind T|0|0|1|0|0|0|0
+cb T|0|3|128|0
+var edge|0|52|0|4294967295|0|4294967295|0|
+type 0||0|3|1|1|4|0|0|float
+var inside|52|4|2|4294967295|0|4294967295|0|
+type 0||0|3|1|1|0|0|0|float
+var m|64|64|2|4294967295|0|4294967295|0|
+type 0||3|3|4|4|0|0|0|float4x4

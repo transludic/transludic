@@ -1,0 +1,9 @@
+# Decoder for compiled Direct3D 10/11 shaders (DXBC containers, shader models 4.0 to 5.1): bytes in,
+# typed data out. No dependencies, no unsafe code, and it chooses no shader output.
+[package]
+name = "dxbc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
