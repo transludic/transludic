@@ -2487,10 +2487,6 @@ user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::now_ms::arith::(ns/1_000_000) 1 # division by a constant
-user32/rawinput.rs::GetRawInputBuffer::arith::(i+1)*4 1 # i < 4: four u32 into hdr_bytes' 16 bytes
-user32/rawinput.rs::GetRawInputBuffer::arith::i*4 1 # i < 4: four u32 into hdr_bytes' 16 bytes
-user32/rawinput.rs::GetRawInputBuffer::slice-api::.copy_from_slice(&w.to_le_bytes()) 1 # i < 4: four u32 into hdr_bytes' 16 bytes
-user32/rawinput.rs::GetRawInputBuffer::slice::hdr_bytes[i*4..(i+1)*4] 1 # i < 4: four u32 into hdr_bytes' 16 bytes
 user32/rect.rs::OffsetRect::arith::rect.bottom+=dy 1
 user32/rect.rs::OffsetRect::arith::rect.left+=dx 1
 user32/rect.rs::OffsetRect::arith::rect.right+=dx 1
@@ -2518,7 +2514,6 @@ user32/script.rs::key::str-slice::f[1..] 1
 user32/script.rs::pixel_wanted::unwrap::PIXEL_WANT.lock().unwrap() 1
 user32/script.rs::push::unwrap::SCRIPT.lock().unwrap() 1
 user32/script.rs::take_snap::guest-mem::mem[0x400000..0x700000] 1
-user32/window.rs::Window::ensure_pixels::arith::self.width*self.height*4 1
 user32/window.rs::Window::show_pixels::arith::(self.height*stride) 1
 user32/window.rs::Window::show_pixels::arith::self.width*4 1
 user32/window.rs::Window::show_pixels::slice::ctx.memory[pixels..][..(self.height*stride)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
@@ -2537,9 +2532,6 @@ user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
 user32/wnd.rs::register_class::arith::ex+4 1
 user32/wnd.rs::register_class::arith::ex+44 1
-user32/wnd.rs::register_class_ex::arith::oasusize/4 1
-user32/wnd.rs::register_class_ex::arith::p+4*i 1
-user32/wnd.rs::register_class_ex::index::f[oasusize/4] 1
 webgpu/native.rs::J::value::arith::*i+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
