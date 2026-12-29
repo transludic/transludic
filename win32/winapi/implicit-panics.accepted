@@ -74,16 +74,7 @@ bot.rs::wants_frame::unwrap::BOT.lock().unwrap() 1
 bot.rs::write_ppm::arith::(w*h) 1
 bot.rs::write_ppm::slice::p[..3] 1
 com.rs::build_table::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1 # moved from ensure_vtable_ptr and new_object: a layout that may lack the DLL goes through can_make first (issue 302)
-com.rs::ensure_vtable_ptr::arith::4*methods.len()asu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
-com.rs::ensure_vtable_ptr::arith::addr+4*iasu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
-com.rs::ensure_vtable_ptr::dyn-export::lookup_export(dll,name).unwrap_or_else 1 # as new_object: a layout that may lack the DLL goes through can_make first (issue 302)
-com.rs::ensure_vtable_ptr_optional::arith::4*methods.len()asu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
-com.rs::ensure_vtable_ptr_optional::arith::addr+4*iasu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
 com.rs::log_counts::arith::*merged.entry(name).or_insert(0)+=n 1
-com.rs::new_object::arith::4*methods.len()asu32 1
-com.rs::new_object::arith::addr+4*iasu32 1
-com.rs::new_object::dyn-export::lookup_export(dll,name).unwrap_or_else 1  # entry points whose DLL a layout may not have (CoCreateInstance) go through try_new_object/can_make first (issue 302); the rest are reached through the DLL's own exports
-com.rs::new_object::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1
 com.rs::note::arith::*n+=1 1
 com.rs::note::arith::*total+=1 1
 com.rs::note::unwrap::COUNTS.lock().unwrap() 1
@@ -1172,7 +1163,6 @@ heap.rs::Core::alloc_big::arith::(block-4-requested) 1 # block is requested + 4 
 heap.rs::Core::alloc_big::arith::start+range_size 1 # the end of a range the pool or the mappings just gave: inside guest address space (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::big_blocks::arith::r.end-r.start 1 # a big block's range: made as start..start + size, and shrink only moves its end down to a page boundary past the block's header (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::shrink::arith::(new_block-4-size) 1 # new_block is size + 4 rounded up to 8 (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::shrink::arith::(size+4+SLACK) 1 # HeapReAlloc calls shrink only with a size no larger than the live block's own, which is below the block's size (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::shrink::arith::addr-4 1 # HeapReAlloc checked the block live first: its header is the 4 bytes before it, inside the heap (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::shrink::arith::at+new_block 1 # inside the old block: new_block <= old_block is asserted above (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::stats::arith::f.size+self.big_blocks().1 1 # bytes of the heap's segments plus its big blocks' ranges: disjoint parts of a 4 GiB address space (heap.rs::Heap:: until ticket 2977 renamed the type)
@@ -2021,7 +2011,6 @@ user32/input.rs::GetKeyboardState::index::keys[vkeyasusize] 1 # vkey < 256, the 
 user32/input.rs::Input::key_down::index::self.keys[vkeyasusize] 1
 user32/input.rs::Input::key_state::index::self.keys[vkeyasusize] 1
 user32/input.rs::Input::msg_key_state::index::self.msg_keys[vkeyasusize] 1
-user32/input.rs::Input::on_key::index::self.dik[dikasusize] 1
 user32/input.rs::Input::set_buttons::arith::MOUSE_BUTTON_0+indexasu32 1
 user32/input.rs::Input::set_buttons::index::MOUSE_BUTTON_KEYS[index] 1
 user32/input.rs::Input::set_buttons::index::self.mouse.buttons[index] 2
