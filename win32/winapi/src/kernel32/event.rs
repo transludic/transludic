@@ -315,6 +315,9 @@ pub enum Object {
     Snapshot(crate::kernel32::toolhelp::Snapshot),
     /// The NUL bit-bucket device (file.rs).
     Nul(u32),
+    /// A socket on the host's network (ws2_32/net/sock.rs).
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    Socket(crate::ws2_32::net::sock::SocketRef),
 }
 
 impl Object {
@@ -332,6 +335,8 @@ impl Object {
             Object::Process(p) => Some(&mut p.refs),
             Object::Mailslot(m) => Some(&mut m.refs),
             Object::Nul(r) => Some(r),
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            Object::Socket(s) => Some(&mut s.refs),
             _ => None,
         }
     }
@@ -809,7 +814,14 @@ fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Obje
                     }
                 }
             }
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            let mut closed_socket = None;
             let (shared, released_file) = match k.objects.remove(handle) {
+                #[cfg(all(unix, not(target_family = "wasm")))]
+                Some(Object::Socket(s)) => {
+                    closed_socket = Some(s.sock);
+                    (None, None)
+                }
                 Some(Object::FileMapping(m)) => {
                     super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
@@ -840,6 +852,10 @@ fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Obje
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            if let Some(sock) = closed_socket {
+                crate::ws2_32::net::sock::teardown(&sock);
+            }
             crate::kernel32::drop_file_locks(handle.to_raw());
             if let Some(kept) = released_file {
                 super::file::finish_mapped_file_close(kept.to_raw());
@@ -850,6 +866,54 @@ fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Obje
             true
         }
     }
+}
+
+/// A new handle for a socket.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn add_socket(sock: Arc<crate::ws2_32::net::sock::Socket>) -> HANDLE {
+    let entry = crate::ws2_32::net::sock::SocketRef { sock, refs: 1 };
+    lock().objects.add(Object::Socket(entry))
+}
+
+/// The socket `h` names.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn socket_of(h: HANDLE) -> Option<Arc<crate::ws2_32::net::sock::Socket>> {
+    match lock().objects.get(h) {
+        Some(Object::Socket(s)) => Some(s.sock.clone()),
+        _ => None,
+    }
+}
+
+/// closesocket: close `h` if it is a socket's handle.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn close_socket(h: HANDLE) -> bool {
+    let k = lock();
+    if !matches!(k.objects.get(h), Some(Object::Socket(_))) {
+        return false;
+    }
+    let closed = close_deferred_with(k, h, &mut None);
+    if closed {
+        // As CloseHandle does: the next handle of this value starts with no flags.
+        super::handleinfo::forget_flags(h.to_raw() & !3);
+    }
+    closed
+}
+
+/// Every socket's own handle.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn socket_handles() -> Vec<HANDLE> {
+    lock()
+        .objects
+        .iter()
+        .filter(|(_, o)| matches!(o, Object::Socket(_)))
+        .map(|(h, _)| h)
+        .collect()
+}
+
+/// HANDLE_FLAG_INHERIT of a handle just made.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn handle_inherits(raw: u32, inherit: bool) {
+    super::handleinfo::set_flags(raw, u32::from(inherit));
 }
 
 const WAIT_OBJECT_0: u32 = 0;

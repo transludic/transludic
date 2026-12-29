@@ -32,6 +32,24 @@ pub fn StackArg(_ctx: &mut Context, _a: u32, _b: u32, _c: u32, _d: u32, e: u32) 
     e
 }
 
+#[sample_export]
+pub fn Mixed(_: &mut Context, _a: u64, _b: u32, _c: f32, _d: u32, _e: f64, _f: Uptr, _g: u32) {}
+
+#[sample_export]
+pub fn Sizes(_: &mut Context, _a: u32, #[size_t] _b: u32, #[size_t(nothing)] _c: u32, _d: u32) {}
+
+/// The bit is the argument's position in 64-bit code, where every argument takes one slot.
+#[cfg(feature = "x64")]
+#[test]
+fn which_arguments_are_cut() {
+    assert_eq!(PtrArgs_CUT64, 0b010);
+    assert_eq!(PtrStackArgs_CUT64, 0b0_1111);
+    assert_eq!(StackArg_CUT64, 0b1_1111);
+    assert_eq!(Mixed_CUT64, 0b100_1010);
+    // A marked size is read whole.
+    assert_eq!(Sizes_CUT64, 0b1001);
+}
+
 /// From 32-bit code: 4 bytes each, zeros or the sign above them, eax the low half, edx left
 /// alone (a 64-bit result would set it).
 #[test]

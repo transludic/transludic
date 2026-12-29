@@ -10,8 +10,8 @@
 /// macro classifies and this only enumerates. A path this gets wrong fails winapi's build.
 /// Hand-written builtins (`pub fn <func>_stdcall(ctx: &mut Context) -> Cont`) count as
 /// implemented. Sorted by name.
-fn export_kinds(srcs: &[PathBuf]) {
-    let (out, table) = export_tables(srcs);
+fn export_kinds(srcs: &[PathBuf], more: &[Row]) {
+    let (out, table) = export_tables(srcs, more);
     let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("export_kinds.rs");
     if std::fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
         std::fs::write(&path, out).unwrap();
@@ -22,9 +22,19 @@ fn export_kinds(srcs: &[PathBuf]) {
     }
 }
 
-/// export_kinds's two files (export_kinds.rs, builtin_table.rs) over `srcs`, as text: the keys of
-/// every root merged and sorted, a key defined under two roots a panic.
-fn export_tables(srcs: &[PathBuf]) -> (String, String) {
+/// A builtin that no source text shows: its name in the tables, and its functions' paths in the
+/// crate that includes the tables. Implemented; the bytes it pops: not known; it takes the arguments
+/// of 64-bit programs whole.
+#[derive(Clone)]
+struct Row {
+    key: String,
+    entry32: String,
+    entry64: String,
+}
+
+/// export_kinds's two files (export_kinds.rs, builtin_table.rs) over `srcs` and `more`, as text: the
+/// keys of every root merged and sorted, a key defined under two roots a panic.
+fn export_tables(srcs: &[PathBuf], more: &[Row]) -> (String, String) {
     let mut entries: Vec<(String, String, String)> = Vec::new();
     // The builtins with a 64-bit entry (`<func>_win64`): the derived ones, and those of the
     // hand-written ones that have one.
@@ -105,11 +115,25 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
                 }
                 root_of.insert(key.clone(), root);
                 if derived || text.contains(&format!("pub fn {func}_win64(ctx: &mut Context)")) {
+                    assert!(
+                        derived || text.contains(&format!("pub const {func}_CUT64: u32 =")),
+                        "winapi build.rs: {key}: `{func}_win64` is written by hand, so beside it has to \
+                         be `pub const {func}_CUT64: u32`: the arguments (bit 0: the first) of which it \
+                         takes 32 bits only"
+                    );
                     wide.insert(key.clone());
                 }
                 entries.push((key, value, pops));
             }
         }
+    }
+    let more: std::collections::HashMap<&str, &Row> =
+        more.iter().map(|r| (r.key.as_str(), r)).collect();
+    for key in more.keys() {
+        if root_of.contains_key(*key) {
+            panic!("builtin {key} is defined in the sources, and beside them");
+        }
+        entries.push((key.to_string(), "0".to_string(), "u16::MAX".to_string()));
     }
     entries.sort();
     entries.dedup_by(|a, b| a.0 == b.0);
@@ -141,8 +165,12 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
          pub const BUILTIN_TABLE: &[(&str, runtime::ContFn)] = &[\n",
     );
     for (key, ..) in &entries {
+        let entry = match more.get(key.as_str()) {
+            Some(r) => r.entry32.clone(),
+            None => format!("{key}_stdcall"),
+        };
         table.push_str(&format!(
-            "    ({key:?}, crate::{key}_stdcall as runtime::ContFn),\n"
+            "    ({key:?}, crate::{entry} as runtime::ContFn),\n"
         ));
     }
     table.push_str(
@@ -153,12 +181,29 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
          pub const BUILTIN_TABLE64: &[Option<runtime::ContFn>] = &[\n",
     );
     for (key, ..) in &entries {
-        if wide.contains(key) {
+        if let Some(r) = more.get(key.as_str()) {
+            let entry = &r.entry64;
+            table.push_str(&format!("    Some(crate::{entry} as runtime::ContFn),\n"));
+        } else if wide.contains(key) {
             table.push_str(&format!(
                 "    Some(crate::{key}_win64 as runtime::ContFn),\n"
             ));
         } else {
             table.push_str("    None,\n");
+        }
+    }
+    table.push_str(
+        "];\n\
+         /// By the same index, the arguments (bit 0: the first) of which the function takes 32 bits\n\
+         /// only from a 64-bit program (`<func>_CUT64`); u32::MAX: not known (printf's family).\n\
+         #[cfg(feature = \"x64\")]\n\
+         pub const BUILTIN_CUT64: &[u32] = &[\n",
+    );
+    for (key, ..) in &entries {
+        if wide.contains(key) {
+            table.push_str(&format!("    crate::{key}_CUT64,\n"));
+        } else {
+            table.push_str("    0,\n");
         }
     }
     table.push_str("];\n");

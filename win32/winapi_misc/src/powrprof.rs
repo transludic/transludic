@@ -9,12 +9,12 @@
 //! powrprof.dll: CallNtPowerInformation, which forwards to ntdll's NtPowerInformation. The
 //! answers are Wine's on a desktop without a battery (a browser exposes none): its XP-desktop
 //! power capabilities. The processor's speed is the one reported everywhere,
-//! cpu_info::TSC_MHZ.
+//! cpu_info::mhz.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
-use crate::cpu_info::TSC_MHZ;
+use crate::cpu_info::mhz;
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
@@ -118,7 +118,7 @@ pub fn CallNtPowerInformation(
             let mut info = Vec::new();
             for cpu in 0..CPU_COUNT {
                 // Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState.
-                for v in [cpu, TSC_MHZ, TSC_MHZ, TSC_MHZ, 0, 0] {
+                for v in [cpu, mhz(), mhz(), mhz(), 0, 0] {
                     info.extend_from_slice(&v.to_le_bytes());
                 }
             }
@@ -232,14 +232,14 @@ mod tests {
     #[test]
     fn levels() {
         let mut ctx = crate::test_util::context();
-        // ProcessorInformation: one CPU at 1000 MHz.
+        // ProcessorInformation: one CPU at the speed reported everywhere.
         assert_eq!(
             call(&mut ctx, PROCESSOR_INFORMATION, 0, 0x2000, 24),
             STATUS_SUCCESS
         );
         assert_eq!(
             ctx.memory.read::<[u32; 6]>(0x2000),
-            [0, 1000, 1000, 1000, 0, 0]
+            [0, mhz(), mhz(), mhz(), 0, 0]
         );
         assert_eq!(
             call(&mut ctx, PROCESSOR_INFORMATION, 0, 0x2000, 23),

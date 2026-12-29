@@ -70,7 +70,7 @@ fn load(built: &[&Built], funcs: &[Func], name: &str, extra: &[(&str, usize)]) -
 /// Cases that raise #DE on a processor (Intel SDM vol. 2, DIV and IDIV: "#DE: If the source
 /// operand (divisor) is 0. If the quotient is too large for the designated register."; for
 /// IDIV the quotient's range is the signed one of the register).
-fn faulting() -> Vec<(Case, Mnemonic)> {
+pub(crate) fn faulting() -> Vec<(Case, Mnemonic)> {
     use Mnemonic::{Div, Idiv};
     let c = |name: &str, m, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
         (
@@ -312,7 +312,7 @@ fn the_largest_quotients_that_fit_divide() {
 // ---- Trap instructions.
 
 thread_local! {
-    static TRAP_HANDLER: Cell<Option<fn(&mut Context, u32, u32) -> Option<u32>>> =
+    pub(crate) static TRAP_HANDLER: Cell<Option<fn(&mut Context, u32, u32) -> Option<u32>>> =
         const { Cell::new(None) };
     static LAST_TRAP: Cell<Option<(u32, u32, u64)>> = const { Cell::new(None) };
     static TRAP_RESUME: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
@@ -322,7 +322,7 @@ fn dispatch_trap_hook(ctx: &mut Context, code: u32, ip: u32) -> Option<u32> {
     TRAP_HANDLER.with(|h| h.get().and_then(|f| f(ctx, code, ip)))
 }
 
-fn ensure_trap_hook() {
+pub(crate) fn ensure_trap_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| runtime::set_trap64_hook(dispatch_trap_hook));
 }

@@ -102,6 +102,13 @@ pub fn AcceptEx(
         dwLocalAddressLength,
     );
     if !null() {
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if crate::ws2_32::net::sock::on() && crate::ws2_32::net::sock::get(sListenSocket).is_some()
+        {
+            crate::faked::faked!("wsock32", "AcceptEx on a host socket: WSAEOPNOTSUPP");
+            crate::kernel32::set_last_error(crate::ws2_32::net::errors::WSAEOPNOTSUPP);
+            return 0;
+        }
         crate::kernel32::set_last_error(WSAENOTSOCK);
         return 0;
     }

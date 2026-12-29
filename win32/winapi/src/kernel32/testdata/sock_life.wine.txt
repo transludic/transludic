@@ -1,0 +1,252 @@
+# wine: wine-12.0-rc1
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 7B030000: builtin
+# wsock32: build_module Loaded L"C:\\windows\\system32\\wsock32.dll" at 7ADA0000: builtin
+socket(2,1,0): socket err 0 info af 2 type 1 proto 6
+socket(2,1,6): socket err 0 info af 2 type 1 proto 6
+socket(2,2,0): socket err 0 info af 2 type 2 proto 17
+socket(2,2,17): socket err 0 info af 2 type 2 proto 17
+socket(2,0,0): socket err 0 info af 2 type 1 proto 6
+socket(2,0,6): socket err 0 info af 2 type 1 proto 6
+socket(2,0,17): socket err 0 info af 2 type 2 proto 17
+socket(0,1,6): socket err 0 info af 2 type 1 proto 6
+socket(0,2,17): socket err 0 info af 2 type 2 proto 17
+socket(0,0,6): socket err 0 info af 2 type 1 proto 6
+socket(2,1,17): invalid err 10043
+socket(2,2,6): invalid err 10043
+socket(2,3,0): invalid err 10043
+socket(2,3,255): invalid err 10013
+socket(2,3,1): invalid err 10013
+socket(23,1,6): socket err 0 info af 23 type 1 proto 6
+socket(23,2,17): socket err 0 info af 23 type 2 proto 17
+socket(6,1,0): invalid err 10047
+socket(6,2,1000): invalid err 10047
+socket(1,1,0): invalid err 10047
+socket(100,1,0): invalid err 10047
+socket(2,4,0): invalid err 10044
+socket(2,5,0): invalid err 10044
+socket(2,1,1): invalid err 10043
+socket(2,1,256): invalid err 10043
+socket(-1,-1,-1): invalid err 10047
+GetHandleInformation socket(): ret 1 err 4660 flags 00000001
+GetFileType socket: ret 3 err 4660
+WSASocketA flags 0: socket err 0
+GetHandleInformation WSASocket flags 0: ret 1 err 4660 flags 00000001
+WSASocketA flags OVERLAPPED|NO_HANDLE_INHERIT: socket err 0
+GetHandleInformation WSASocket NO_HANDLE_INHERIT: ret 1 err 4660 flags 00000000
+WSASocketA flags 0x100: socket err 0
+CloseHandle connected socket: ret 1 err 4660
+send after CloseHandle: ret -1 err 10038
+closesocket after CloseHandle: ret 0 err 6
+peer after CloseHandle: readable 1
+peer recv after CloseHandle: ret 0 err 0 buf cccccccc
+DuplicateHandle socket: ret 1 err 4660
+closesocket the original: ret 0 err 4660
+send on the duplicate: ret 2 err 0
+peer after duplicate send: readable 1
+peer recv after duplicate send: ret 2 err 0 buf 6162cccc
+closesocket the duplicate: ret 0 err 4660
+WriteFile on socket() handle: ret 1 err 4660 n 00000004
+ReadFile on accepted handle: ret 1 err 4660 n 00000007 buf 7778797a656e64cc
+WSADuplicateSocketA own process: ret 0 err 4660
+WSASocketA from the protocol info: socket err 4660
+WSADuplicateSocketA process 0: ret -1 err 10022
+WSADuplicateSocketA bad socket: ret -1 err 10038
+closesocket: ret 0 err 4660
+closesocket again: ret -1 err 10038
+closesocket 0: ret -1 err 10038
+closesocket INVALID_SOCKET: ret -1 err 10038
+closesocket bogus: ret -1 err 10038
+closesocket an event handle: ret -1 err 10038
+SetEvent after that: ret 1 err 4660
+closesocket a file handle: ret -1 err 10038
+closesocket listener under accept: ret 0 err 4660
+accept when its listener closed: ret -1 err 995
+closesocket under recv: ret 0 err 4660
+recv when its socket closed: ret -1 err 10022
+peer of a socket closed under recv: readable 1
+peer recv then: ret 0 err 0 buf cc
+closesocket under recvfrom: ret 0 err 4660
+recvfrom when its socket closed: ret -1 err 10022
+closesocket under send: ret 0 err 4660
+send when its socket closed: still blocked
+shutdown SD_RECEIVE under recv: ret 0 err 0
+recv after SD_RECEIVE from another thread: still blocked after 2 s
+recv after SD_RECEIVE from another thread: ret 0 err 0
+shutdown SD_SEND under recv: ret 0 err 0
+recv after SD_SEND from another thread: returned 0
+recv after SD_SEND, then data: ret 1 err 0
+shutdown SD_BOTH on listener under accept: ret -1 err 10057
+accept after shutdown of its listener: returned 0
+accept after shutdown, then close: ret -1 err 995
+SD_RECEIVE shutdown: ret 0 err 0
+SD_RECEIVE own send: ret 2 err 0
+SD_RECEIVE own recv: ret -1 err 10058 buf cccccccc
+SD_RECEIVE peer select: ret 2 err 0 read 1 write 1 except 0
+SD_RECEIVE peer recv: ret 2 err 0 buf 6162cccc
+SD_RECEIVE peer recv again: ret -1 err 10035 buf cccccccc
+SD_RECEIVE peer send: ret 2 err 0
+SD_RECEIVE own select after peer sent: ret 2 err 0 read 1 write 1 except 0
+SD_RECEIVE own recv after peer sent: ret -1 err 10058 buf cccccccc
+SD_RECEIVE peer send again: ret 2 err 0
+SD_RECEIVE peer recv at last: ret -1 err 10035 buf cccccccc
+SD_RECEIVE shutdown twice: ret 0 err 0
+SD_RECEIVE getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+SD_SEND shutdown: ret 0 err 0
+SD_SEND own send: ret -1 err 10058
+SD_SEND own recv: ret -1 err 10035 buf cccccccc
+SD_SEND peer select: ret 2 err 0 read 1 write 1 except 0
+SD_SEND peer recv: ret 0 err 0 buf cccccccc
+SD_SEND peer recv again: ret 0 err 0 buf cccccccc
+SD_SEND peer send: ret 2 err 0
+SD_SEND own select after peer sent: ret 2 err 0 read 1 write 1 except 0
+SD_SEND own recv after peer sent: ret 2 err 0 buf 7879cccc
+SD_SEND peer send again: ret 2 err 0
+SD_SEND peer recv at last: ret 0 err 0 buf cccccccc
+SD_SEND shutdown twice: ret 0 err 0
+SD_SEND getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+SD_BOTH shutdown: ret 0 err 0
+SD_BOTH own send: ret -1 err 10058
+SD_BOTH own recv: ret -1 err 10058 buf cccccccc
+SD_BOTH peer select: ret 2 err 0 read 1 write 1 except 0
+SD_BOTH peer recv: ret 0 err 0 buf cccccccc
+SD_BOTH peer recv again: ret 0 err 0 buf cccccccc
+SD_BOTH peer send: ret 2 err 0
+SD_BOTH own select after peer sent: ret 2 err 0 read 1 write 1 except 0
+SD_BOTH own recv after peer sent: ret -1 err 10058 buf cccccccc
+SD_BOTH peer send again: ret 2 err 0
+SD_BOTH peer recv at last: ret 0 err 0 buf cccccccc
+SD_BOTH shutdown twice: ret 0 err 0
+SD_BOTH getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+SD_RECEIVE with unread data: ret 0 err 0
+SD_RECEIVE with unread data: select: ret 2 err 0 read 1 write 1 except 0
+SD_RECEIVE with unread data: recv: ret -1 err 10058 buf cccccccc
+shutdown how 3: ret -1 err 10022
+shutdown how -1: ret -1 err 10022
+shutdown unconnected tcp: ret -1 err 10057
+shutdown unconnected tcp how 3: ret -1 err 10022
+shutdown bound tcp: ret -1 err 10057
+shutdown listener: ret -1 err 10057
+accept after shutdown of the listener: invalid err 10035
+shutdown unbound udp: ret 0 err 0
+shutdown bound udp SD_RECEIVE: ret 0 err 0
+recv after udp SD_RECEIVE: ret -1 err 10058 buf cccccccc
+shutdown bound udp SD_SEND: ret 0 err 0
+sendto after udp SD_SEND: ret -1 err 10058
+shutdown closed socket: ret -1 err 10038
+shutdown closed socket how 3: ret -1 err 10038
+graceful closesocket: ret 0 err 4660
+graceful: peer recv: ret 5 err 0 buf 68656c6c6fcc
+graceful: peer recv at end: ret 0 err 0 buf cc
+graceful: peer recv at end again: ret 0 err 0 buf cc
+graceful: peer select: ret 2 err 0 read 1 write 1 except 0
+graceful: peer send: ret 1 err 0
+graceful: peer send later: ret -1 err 10054
+graceful: peer recv after sends: ret -1 err 10054 buf cc
+graceful: peer SO_ERROR: ret 0 err 0 value 0
+abortive closesocket: ret 0 err 4660
+abortive: peer select: ret 2 err 0 read 1 write 1 except 0
+abortive: peer recv: ret -1 err 10054 buf cccc
+abortive: peer recv again: ret -1 err 10054 buf cccc
+abortive: peer recv third: ret -1 err 10054 buf cccc
+abortive: peer send: ret -1 err 10054
+abortive: peer SO_ERROR: ret 0 err 0 value 0
+abortive: peer getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+closesocket with unread data: ret 0 err 4660
+closed with unread data: peer recv: ret -1 err 10054 buf cc
+closed with unread data: peer send: ret -1 err 10054
+closesocket with linger 5, nothing unsent: ret 0 err 4660
+non-blocking closesocket, linger 1, unsent data: ret 0 err 4660
+the socket after that: ioctlsocket: ret -1 err 10038
+state fresh, recv: ret -1 err 10057 buf cc
+state fresh, send: ret -1 err 10054
+state fresh, listen: ret -1 err 10022
+state fresh, accept: invalid err 10022
+state fresh, connect: ret -1 err 10035
+state fresh, getsockname: ret -1 err 10022 len 16 family ffffcccc port other addr cccccccc zero cc
+state fresh, getpeername: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+state bound, recv: ret -1 err 10057 buf cc
+state bound, send: ret -1 err 10054
+state bound, listen: ret 0 err 0
+state bound, accept: invalid err 10022
+state bound, connect: ret -1 err 10035
+state bound, getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state bound, getpeername: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+state listening, recv: ret -1 err 10057 buf cc
+state listening, send: ret -1 err 10054
+state listening, listen: ret 0 err 0
+state listening, accept: invalid err 10035
+state listening, connect: ret -1 err 10022
+state listening, getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state listening, getpeername: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+state connected, recv: ret -1 err 10035 buf cc
+state connected, send: ret 1 err 0
+state connected, listen: ret -1 err 10022
+state connected, accept: invalid err 10022
+state connected, connect: ret -1 err 10056
+state connected, getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state connected, getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state shut down, recv: ret -1 err 10058 buf cc
+state shut down, send: ret -1 err 10058
+state shut down, listen: ret -1 err 10022
+state shut down, accept: invalid err 10022
+state shut down, connect: ret -1 err 10056
+state shut down, getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state shut down, getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state udp fresh, recv: ret -1 err 10035 buf cc
+state udp fresh, send: ret -1 err 10057
+state udp fresh, listen: ret -1 err 10045
+state udp fresh, accept: invalid err 10045
+state udp fresh, connect: ret 0 err 4660
+state udp fresh, getsockname: ret -1 err 10022 len 16 family ffffcccc port other addr cccccccc zero cc
+state udp fresh, getpeername: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+state udp bound, recv: ret -1 err 10035 buf cc
+state udp bound, send: ret -1 err 10057
+state udp bound, listen: ret -1 err 10045
+state udp bound, accept: invalid err 10045
+state udp bound, connect: ret 0 err 4660
+state udp bound, getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+state udp bound, getpeername: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+state socket 0, recv: ret -1 err 10038 buf cc
+state socket 0, send: ret -1 err 10038
+state socket 0, listen: ret -1 err 10038
+state socket 0, accept: invalid err 10038
+state socket 0, connect: ret -1 err 10038
+state socket 0, getsockname: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+state socket 0, getpeername: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+state INVALID_SOCKET, recv: ret -1 err 10038 buf cc
+state INVALID_SOCKET, send: ret -1 err 10038
+state INVALID_SOCKET, listen: ret -1 err 10038
+state INVALID_SOCKET, accept: invalid err 10038
+state INVALID_SOCKET, connect: ret -1 err 10038
+state INVALID_SOCKET, getsockname: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+state INVALID_SOCKET, getpeername: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+state file handle, recv: ret -1 err 10038 buf cc
+state file handle, send: ret -1 err 10038
+state file handle, listen: ret -1 err 10022
+state file handle, accept: invalid err 10022
+state file handle, connect: ret -1 err 10022
+state file handle, getsockname: ret -1 err 10022 len 16 family ffffcccc port other addr cccccccc zero cc
+state file handle, getpeername: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+state closed, recv: ret -1 err 10038 buf cc
+state closed, send: ret -1 err 10038
+state closed, listen: ret -1 err 10038
+state closed, accept: invalid err 10038
+state closed, connect: ret -1 err 10038
+state closed, getsockname: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+state closed, getpeername: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+second WSAStartup: ret 0 err 4660
+WSACleanup, one startup left: ret 0 err 4660
+getsockname after it: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+last WSACleanup: ret 0 err 6
+sendto after the last WSACleanup: ret -1 err 10038
+getsockname after the last WSACleanup: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+closesocket after the last WSACleanup: ret -1 err 10093
+socket after the last WSACleanup: invalid err 10093
+WSACleanup once more: ret -1 err 10093
+WSAStartup again: ret 0 err 4660
+getsockname of the old udp socket: ret -1 err 10038 len 16 family ffffcccc port other addr cccccccc zero cc
+closesocket of the old udp socket: ret -1 err 10038
+recv on the old accepted socket: ret -1 err 10038 buf cc
+bind the old socket's port again: ret 0 err 0
+WSADuplicateSocketA NULL info: ret -1 err 10038
+end

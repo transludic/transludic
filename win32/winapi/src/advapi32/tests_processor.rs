@@ -2,7 +2,7 @@
 //! HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0, the key Windows builds at every boot.
 //! Sources of the expected values:
 //! - the value's name ~MHz, asked for as ~mhz, ~Mhz and ~MHz, and KEY_READ: Prey's calls;
-//! - 1000: the rate rdtsc counts at (cpu_info::TSC_MHZ);
+//! - the speed: the rate rdtsc counts at (cpu_info::mhz), 1000 with no program given;
 //! - sizes, ERROR_MORE_DATA, a NULL data pointer: Microsoft's RegQueryValueExA page,
 //!   learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regqueryvalueexa;
 //! - the vendor, family, model and stepping: what runtime's cpuid reports (leaves 0 and 1);
@@ -99,7 +99,12 @@ fn speed_by_every_spelling() {
         for wide in [false, true] {
             assert_eq!(
                 query(&mut ctx, key, name, 4, wide),
-                (0, REG_DWORD, 4, 1000u32.to_le_bytes().to_vec()),
+                (
+                    0,
+                    REG_DWORD,
+                    4,
+                    crate::cpu_info::mhz().to_le_bytes().to_vec()
+                ),
                 "{name}, wide {wide}"
             );
         }

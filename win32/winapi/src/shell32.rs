@@ -1280,6 +1280,21 @@ pub fn SHGetMalloc(ctx: &mut Context, ppMalloc: u32) -> u32 {
     crate::ole32::CoGetMalloc(ctx, 1 /* MEMCTX_TASK */, ppMalloc)
 }
 
+/// SHGetDesktopFolder: E_NOTIMPL and a NULL folder; there is no shell namespace here.
+// provenance: clean (Microsoft's SHGetDesktopFolder page: an HRESULT; ppshf receives the folder)
+#[win32_derive::dllexport]
+pub fn SHGetDesktopFolder(ctx: &mut Context, ppshf: u32) -> u32 {
+    const E_NOTIMPL: u32 = 0x8000_4001;
+    crate::faked::faked!(
+        "shell32",
+        "SHGetDesktopFolder: E_NOTIMPL, no desktop folder object (no shell namespace here)"
+    );
+    if ppshf != 0 && !crate::guest::write_ptr(ctx, ppshf, 0) {
+        crate::guest::bad_pointer("SHGetDesktopFolder", ppshf);
+    }
+    E_NOTIMPL
+}
+
 /// The item list of a folder that isn't part of the file system: its GUID's item, for the control
 /// panel and the printers after My Computer's. None for any other CSIDL.
 ///

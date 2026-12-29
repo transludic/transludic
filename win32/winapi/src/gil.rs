@@ -365,6 +365,9 @@ pub mod lock_audit {
     pub const USER32_DDRAW: u8 = 30;
     /// `d3d6::STATE` / `d3d8::HANDLES` (calls `d3d9` (33) and `user32` (35)).
     pub const D3D6_D3D8: u8 = 31;
+    /// A socket's state (`ws2_32::net::sock`): never taken under `kernel32` (40), and nothing is
+    /// taken under it.
+    pub const SOCKET: u8 = 32;
     /// `d3d9` / `opengl32` / `dsound` / `winmm` (may query `user32` (35) and `gdi32` (36)).
     pub const D3D_GDI_AUDIO: u8 = 33;
     /// `dinput::STATE` (reads `user32` (35)).

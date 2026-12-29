@@ -93,6 +93,10 @@ mod tests_hostrun;
 #[cfg(test)]
 mod tests_hwrev;
 #[cfg(test)]
+mod tests_interp64;
+#[cfg(test)]
+mod tests_interp64_vec;
+#[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
 mod tests_jit_x87_g1;

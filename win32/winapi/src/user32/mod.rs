@@ -49,6 +49,7 @@ mod dialog;
 mod dialog_canvas;
 mod dialog_create;
 mod dialog_modal;
+pub(crate) use dialog_modal::unattended_of;
 mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
@@ -452,6 +453,36 @@ pub use wnd::*;
 // which take u32 and are what code inside winapi calls, stay where they were.
 mod wide;
 pub(crate) use wide::call_whole;
+#[cfg(feature = "x64")]
+pub use wide::{
+    AppendMenuA_CUT64, AppendMenuA_win64, AppendMenuW_CUT64, AppendMenuW_win64, BeginPaint_CUT64,
+    BeginPaint_win64, BroadcastSystemMessageA_CUT64, BroadcastSystemMessageA_win64,
+    BroadcastSystemMessageExA_CUT64, BroadcastSystemMessageExA_win64,
+    BroadcastSystemMessageExW_CUT64, BroadcastSystemMessageExW_win64,
+    BroadcastSystemMessageW_CUT64, BroadcastSystemMessageW_win64, CallNextHookEx_CUT64,
+    CallNextHookEx_win64, CallWindowProcA_CUT64, CallWindowProcA_win64, CallWindowProcW_CUT64,
+    CallWindowProcW_win64, CreateDialogIndirectParamA_CUT64, CreateDialogIndirectParamA_win64,
+    CreateDialogIndirectParamW_CUT64, CreateDialogIndirectParamW_win64, CreateDialogParamA_CUT64,
+    CreateDialogParamA_win64, CreateDialogParamW_CUT64, CreateDialogParamW_win64,
+    CreateWindowExA_CUT64, CreateWindowExA_win64, CreateWindowExW_CUT64, CreateWindowExW_win64,
+    DefDlgProcA_CUT64, DefDlgProcA_win64, DefDlgProcW_CUT64, DefDlgProcW_win64,
+    DefWindowProcA_CUT64, DefWindowProcA_win64, DefWindowProcW_CUT64, DefWindowProcW_win64,
+    DialogBoxIndirectParamA_CUT64, DialogBoxIndirectParamA_win64, DialogBoxParamA_CUT64,
+    DialogBoxParamA_win64, DialogBoxParamW_CUT64, DialogBoxParamW_win64, DispatchMessageA_CUT64,
+    DispatchMessageA_win64, DispatchMessageW_CUT64, DispatchMessageW_win64, EndDialog_CUT64,
+    EndDialog_win64, GetPropA_CUT64, GetPropA_win64, GetPropW_CUT64, GetPropW_win64,
+    InsertMenuA_CUT64, InsertMenuA_win64, InsertMenuW_CUT64, InsertMenuW_win64, ModifyMenuA_CUT64,
+    ModifyMenuA_win64, ModifyMenuW_CUT64, ModifyMenuW_win64, PostMessageA_CUT64,
+    PostMessageA_win64, PostMessageW_CUT64, PostMessageW_win64, PostThreadMessageA_CUT64,
+    PostThreadMessageA_win64, PostThreadMessageW_CUT64, PostThreadMessageW_win64,
+    RemovePropA_CUT64, RemovePropA_win64, RemovePropW_CUT64, RemovePropW_win64, ReplyMessage_CUT64,
+    ReplyMessage_win64, SendMessageA_CUT64, SendMessageA_win64, SendMessageCallbackA_CUT64,
+    SendMessageCallbackA_win64, SendMessageCallbackW_CUT64, SendMessageCallbackW_win64,
+    SendMessageTimeoutA_CUT64, SendMessageTimeoutA_win64, SendMessageTimeoutW_CUT64,
+    SendMessageTimeoutW_win64, SendMessageW_CUT64, SendMessageW_win64, SendNotifyMessageA_CUT64,
+    SendNotifyMessageA_win64, SendNotifyMessageW_CUT64, SendNotifyMessageW_win64, SetPropA_CUT64,
+    SetPropA_win64, SetPropW_CUT64, SetPropW_win64,
+};
 pub use wide::{
     AppendMenuA_POPS, AppendMenuA_STUB, AppendMenuA_stdcall, AppendMenuW_POPS, AppendMenuW_STUB,
     AppendMenuW_stdcall, BeginPaint_POPS, BeginPaint_STUB, BeginPaint_stdcall,
@@ -494,23 +525,6 @@ pub use wide::{
     SendNotifyMessageA_STUB, SendNotifyMessageA_stdcall, SendNotifyMessageW_POPS,
     SendNotifyMessageW_STUB, SendNotifyMessageW_stdcall, SetPropA_POPS, SetPropA_STUB,
     SetPropA_stdcall, SetPropW_POPS, SetPropW_STUB, SetPropW_stdcall,
-};
-#[cfg(feature = "x64")]
-pub use wide::{
-    AppendMenuA_win64, AppendMenuW_win64, BeginPaint_win64, BroadcastSystemMessageA_win64,
-    BroadcastSystemMessageExA_win64, BroadcastSystemMessageExW_win64,
-    BroadcastSystemMessageW_win64, CallNextHookEx_win64, CallWindowProcA_win64,
-    CallWindowProcW_win64, CreateDialogIndirectParamA_win64, CreateDialogIndirectParamW_win64,
-    CreateDialogParamA_win64, CreateDialogParamW_win64, CreateWindowExA_win64,
-    CreateWindowExW_win64, DefDlgProcA_win64, DefDlgProcW_win64, DefWindowProcA_win64,
-    DefWindowProcW_win64, DialogBoxIndirectParamA_win64, DialogBoxParamA_win64,
-    DialogBoxParamW_win64, DispatchMessageA_win64, DispatchMessageW_win64, EndDialog_win64,
-    GetPropA_win64, GetPropW_win64, InsertMenuA_win64, InsertMenuW_win64, ModifyMenuA_win64,
-    ModifyMenuW_win64, PostMessageA_win64, PostMessageW_win64, PostThreadMessageA_win64,
-    PostThreadMessageW_win64, RemovePropA_win64, RemovePropW_win64, ReplyMessage_win64,
-    SendMessageA_win64, SendMessageCallbackA_win64, SendMessageCallbackW_win64,
-    SendMessageTimeoutA_win64, SendMessageTimeoutW_win64, SendMessageW_win64,
-    SendNotifyMessageA_win64, SendNotifyMessageW_win64, SetPropA_win64, SetPropW_win64,
 };
 
 use crate::HANDLE;
