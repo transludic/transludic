@@ -10,7 +10,7 @@
 //! rows of coefficients, one per 1/256 of a frame, and positions between rows interpolate.
 //!
 //! Self-contained (no crate imports) so its tests run on their own:
-//! `rustc --edition 2024 --test -O win32/winapi/src/resample.rs && ./resample`.
+//! `rustc --edition 2024 --test -O win32/winapi_dsound/src/resample.rs && ./resample`.
 
 /// Rows of coefficients per frame of position.
 const ROWS: usize = 256;

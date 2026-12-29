@@ -67,6 +67,7 @@ mod tests {
                 ("THESEUS_STRICT_LOCKS", "1"),
             ],
             || {
+                // Strictly ascending order succeeds.
                 {
                     let _dd = ::winapi::ddraw::lock();
                     let _di = crate::dinput::lock();
