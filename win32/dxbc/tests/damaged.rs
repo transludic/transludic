@@ -42,12 +42,11 @@ fn step(whole: &[u8]) -> usize {
     if whole.len() > 8192 { 17 } else { 1 }
 }
 
-/// Runs `test` on every item, on half of the machine.
+/// Runs `test` on every item, on a few threads.
 fn each<T: Sync>(items: &[T], test: impl Fn(&T) + Sync) {
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
     std::thread::scope(|scope| {
-        for _ in 0..threads {
+        for _ in 0..4 {
             scope.spawn(|| {
                 while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     test(item);

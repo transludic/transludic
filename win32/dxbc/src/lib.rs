@@ -23,9 +23,9 @@
 //!   checked against the bytes that are left. The bound follows from the sizes: the program costs most, and
 //!   there an instruction of two tokens with a single operand, 39 bytes for each byte of it.
 //!
-//! What Microsoft's compiler writes is far away. The most that a recorded chunk with a budget takes is 4 bytes
-//! for each byte of it, and a whole shader 12, a program of very short functions (tests/memory.rs has all these
-//! numbers).
+//! What Microsoft's compiler writes is far away. Of the 64 bytes that a budget has for each byte, the recorded
+//! shaders are charged 5 at most; the charges are a little more than what is held, which is 4. A whole shader
+//! holds up to 11 bytes for each byte, one with many short functions (tests/memory.rs).
 //!
 //! Nothing recurses but an operand's index inside an index, which ends after eight. The types are one table:
 //! dropping, comparing or printing them takes no more stack than it does for any other Vec.

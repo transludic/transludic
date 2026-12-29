@@ -46,8 +46,8 @@ pub fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
 pub struct Most {
     /// Of whole containers.
     whole: f64,
-    /// Of the chunks that have a budget. This is the number that says how far a real shader is from
-    /// `Error::TooMuchData`; the others can't end in it.
+    /// Of the chunks that have a budget, the only ones that can end in `Error::TooMuchData`. The budget is
+    /// charged a little more than what is held, 5.0 where this is 3.8: Vecs that grow are charged in advance.
     with_budget: f64,
 }
 

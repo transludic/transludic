@@ -14,7 +14,8 @@ pub(crate) struct Reader<'a> {
 /// What is built from it is charged by `vec`, `copy` and `string` before it is allocated, and past this
 /// many bytes for each byte of the chunk decoding ends in an error. The largest record for its size is a
 /// type of model 4.0 (16 bytes in the file, 220 here with the tables of the walk), so without sharing no
-/// chunk gets to a quarter of it. Recorded ones stay below a tenth (tests/memory.rs).
+/// chunk gets to a quarter of it. The most that a recorded one is charged is 5, for structures nested a
+/// hundred deep (tests/data/shaders/vs_nested_100).
 const BUDGET_PER_BYTE: usize = 64;
 
 impl<'a> Reader<'a> {
