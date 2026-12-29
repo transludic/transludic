@@ -15,6 +15,8 @@ use runtime::Context;
 
 mod istream;
 pub use istream::*;
+mod kb_size;
+pub use kb_size::*;
 mod path;
 pub use path::*;
 mod path_wine;
@@ -26,6 +28,9 @@ pub use url_assoc::*;
 mod wide;
 pub use wide::*;
 
+#[cfg(test)]
+#[path = "shlwapi/tests_kb_size.rs"]
+mod kb_size_tests;
 #[cfg(test)]
 #[path = "shlwapi/tests_path_wine.rs"]
 mod path_wine_tests;

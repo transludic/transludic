@@ -352,7 +352,7 @@ pub fn __p__tzname(ctx: &mut Context) -> u32 {
 // that don't agree: EINVAL; no buffer and size 0: only the size; too small: buf[0] = 0, ERANGE
 // without errno).
 #[win32_derive::dllexport(cdecl)]
-pub fn _get_tzname(ctx: &mut Context, ret: u32, buf: u32, size: u32, index: i32) -> i32 {
+pub fn _get_tzname(ctx: &mut Context, ret: u32, buf: u32, #[size_t] size: u32, index: i32) -> i32 {
     let names = tzname_var(ctx);
     let ps = super::ptr_size(ctx);
     let name_at = match index {
@@ -371,7 +371,12 @@ pub fn _get_tzname(ctx: &mut Context, ret: u32, buf: u32, size: u32, index: i32)
     let need = u32::try_from(name.len())
         .unwrap_or(u32::MAX)
         .saturating_add(1);
-    ctx.memory.write::<u32>(ret, need);
+    // size_t*: 8 bytes for a 64-bit program.
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(ret, u64::from(need));
+    } else {
+        ctx.memory.write::<u32>(ret, need);
+    }
     if buf == 0 {
         return 0;
     }

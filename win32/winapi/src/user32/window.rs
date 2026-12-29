@@ -2027,7 +2027,7 @@ pub fn SetWindowPos(
 
 /// SetWindowPos but for SWP_SHOWWINDOW.
 #[allow(clippy::too_many_arguments)]
-fn set_window_pos(
+pub(super) fn set_window_pos(
     ctx: &mut Context,
     hWnd: HWND,
     _hWndInsertAfter: u32,
@@ -2667,16 +2667,23 @@ pub(super) fn msg_wait(
     } else {
         crate::kernel32::wait_registration(ctx.thread_id, &waitable, dwMilliseconds)
     };
-    let wait_any =
-        |ctx: &mut Context, ms: u32, registered: Option<&crate::kernel32::WaitRegistration>| {
-            match registered {
-                Some(r) => crate::kernel32::wait_handles_registered(ctx, &waitable, ms, r),
-                None => crate::kernel32::wait_keys(ctx, &waitable, false, ms),
-            }
-        };
+    // `ended`: a post came, so the nap is over (message::Waiting).
+    let wait_any = |ctx: &mut Context,
+                    ms: u32,
+                    registered: Option<&crate::kernel32::WaitRegistration>,
+                    ended: &dyn Fn() -> bool| {
+        match registered {
+            Some(r) => crate::kernel32::wait_handles_registered(ctx, &waitable, ms, r, ended),
+            None => crate::kernel32::wait_keys(ctx, &waitable, false, ms),
+        }
+    };
     let start = host::host().time();
     loop {
+        // Before the look at the queue: a post from here on ends the nap below.
+        let waiting = super::message::Waiting::napping(ctx.thread_id);
         let (wake, changed) = super::message::queue_bits(ctx);
+        #[cfg(test)]
+        super::message::after_look();
         let input = wake & wake_mask != 0 || changed & mask != 0;
         if wait_all {
             // Wine: the queue is the last handle of a wait for all of them: it ends when every
@@ -2691,7 +2698,7 @@ pub(super) fn msg_wait(
         } else {
             // A signalled handle comes before the queue (Wine: the queue is the last handle).
             if !waitable.is_empty() {
-                match wait_any(ctx, 0, registered.as_ref()) {
+                match wait_any(ctx, 0, registered.as_ref(), &|| false) {
                     WAIT_TIMEOUT => {}
                     r => return index(r),
                 }
@@ -2729,23 +2736,24 @@ pub(super) fn msg_wait(
         }
         // Meanwhile winapi's periodic work goes on (timer callbacks, the audio mixer), as a
         // message loop's would, and other threads run; input is looked for again at least
-        // every 10 ms.
+        // every 10 ms, and a post ends the nap at once.
         if ctx.thread_id == super::message::MAIN_THREAD_ID {
             super::message::pump_work(ctx);
         }
+        let nap = super::message::nap_ms();
         let left = if dwMilliseconds == INFINITE {
-            10
+            nap
         } else {
-            dwMilliseconds.saturating_sub(waited).min(10)
+            dwMilliseconds.saturating_sub(waited).min(nap)
         };
         if !wait_all && !waitable.is_empty() {
             // Blocked on the handles meanwhile, so a signalled one ends the wait at once.
-            match wait_any(ctx, left, registered.as_ref()) {
+            match wait_any(ctx, left, registered.as_ref(), &|| waiting.ended()) {
                 WAIT_TIMEOUT => {}
                 r => return index(r),
             }
         } else {
-            crate::kernel32::Sleep(ctx, left);
+            crate::kernel32::sleep_unless(ctx, left, Some(&|| waiting.ended()));
         }
     }
 }

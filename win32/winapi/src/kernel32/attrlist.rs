@@ -5,10 +5,12 @@
 //!
 //! The list is the caller's memory, laid out as Wine's struct _PROC_THREAD_ATTRIBUTE_LIST,
 //! which Wine's tests check field by field (dlls/kernel32/tests/process.c
-//! test_ProcThreadAttributeList; a 64-bit program gets the same layout here, its handles and
-//! pointers being 32-bit numbers inside): in a 32-bit process
+//! test_ProcThreadAttributeList, whose DWORD_PTR, SIZE_T and pointer fields have the caller's
+//! width): in a 32-bit process
 //!   +0 mask (one bit per attribute number in the list), +4 size (the slots), +8 count (used),
 //!   +12 pad, +16 unk (DWORD_PTR), +20 the entries, each { attr, size, value } (12 bytes).
+//! In a 64-bit one unk is 8 bytes, the entries start at +24 and each is 24 bytes: 48, 72 and 96
+//! bytes for 1, 2 and 3 slots (testdata/heap_info64.w64.wine.txt, "attribute list of N").
 //! CreateProcess checks a PROC_THREAD_ATTRIBUTE_PARENT_PROCESS handle as Wine's does; every
 //! other attribute is logged as ignored (faked!): a child here starts as the caller's child,
 //! inherits no handles, joins no job and gets no pseudo console from the list.
@@ -22,9 +24,11 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_OBJECT_NAME_EXISTS: u32 = 698;
 
-/// The header before the entries, and one entry, in a 32-bit process.
+/// The header before the entries, and one entry, in a 32-bit and in a 64-bit process.
 const HEADER: u32 = 20;
 const ENTRY: u32 = 12;
+const HEADER64: u32 = 24;
+const ENTRY64: u32 = 24;
 
 // Wine: include/winbase.h PROC_THREAD_ATTRIBUTE_* (the number | THREAD 0x10000 | INPUT 0x20000
 // | ADDITIVE 0x40000).
@@ -41,10 +45,15 @@ const DESKTOP_APP_POLICY: u32 = 0x0002_0012;
 const PSEUDOCONSOLE: u32 = 0x0002_0016;
 const MACHINE_TYPE: u32 = 0x0002_0019;
 
-/// FIELD_OFFSET(struct _PROC_THREAD_ATTRIBUTE_LIST, attrs[count]), in a 32-bit SIZE_T as
-/// Wine computes it (it wraps).
-fn needed(count: u32) -> u32 {
-    HEADER.wrapping_add(count.wrapping_mul(ENTRY))
+/// FIELD_OFFSET(struct _PROC_THREAD_ATTRIBUTE_LIST, attrs[count]) for a caller of this width
+/// (`long`: 64-bit), in a 32-bit number: it wraps, as a 32-bit program's SIZE_T does.
+fn needed(count: u32, long: bool) -> u32 {
+    let (header, entry) = if long {
+        (HEADER64, ENTRY64)
+    } else {
+        (HEADER, ENTRY)
+    };
+    header.wrapping_add(count.wrapping_mul(entry))
 }
 
 /// `v` (little-endian) into `buf` at `at`; nothing past its end.
@@ -71,22 +80,23 @@ pub fn InitializeProcThreadAttributeList(
     lpSize: u32,
 ) -> bool {
     let _ = dwFlags;
-    let need = if ctx.cpu.long_mode() {
+    let long = ctx.cpu.long_mode();
+    let need = if long {
         // Not wrapped: the SIZE_T holds it.
-        u64::from(HEADER)
-            .saturating_add(u64::from(dwAttributeCount).saturating_mul(u64::from(ENTRY)))
+        u64::from(HEADER64)
+            .saturating_add(u64::from(dwAttributeCount).saturating_mul(u64::from(ENTRY64)))
     } else {
-        u64::from(needed(dwAttributeCount))
+        u64::from(needed(dwAttributeCount, false))
     };
     let have = crate::guest::read_ptr(ctx, lpSize).unwrap_or(0);
     let ok = lpAttributeList != 0 && have >= need;
     if ok {
-        let mut header = [0u8; HEADER as usize];
+        let mut header = [0u8; HEADER64 as usize];
         put(&mut header, 4, dwAttributeCount);
         // pad (+12) is left as it was: Wine doesn't write it (the test's expect_list keeps
         // its 0xcc fill there).
         let mask_size_count = &header[0..12];
-        let unk = &header[16..20];
+        let unk = header.get(16..if long { 24 } else { 20 }).unwrap_or(&[]);
         let wrote = crate::guest::write_user(&mut ctx.memory, lpAttributeList, mask_size_count)
             && crate::guest::write_user(&mut ctx.memory, lpAttributeList.wrapping_add(16), unk);
         if !wrote {
@@ -155,7 +165,7 @@ pub fn UpdateProcThreadAttribute(
     }
     let pointer = u64::from(crate::guest::ptr_size(ctx));
     let err = validate(Attribute, cbSize.0, pointer);
-    // The entry keeps 32 bits of the size: a list of 4 GB or more is refused, not cut.
+    // A value of 4 GB or more is no list guest memory holds: refused.
     let (err, cbSize) = match u32::try_from(cbSize.0) {
         Ok(size) => (err, size),
         Err(_) => (if err != 0 { err } else { ERROR_BAD_LENGTH }, 0),
@@ -172,14 +182,18 @@ pub fn UpdateProcThreadAttribute(
         crate::last_error::set_last_error(ERROR_OBJECT_NAME_EXISTS);
         return false;
     }
-    let entry = list.wrapping_add(needed(count));
-    let mut e = [0u8; ENTRY as usize];
+    let long = ctx.cpu.long_mode();
+    let entry = list.wrapping_add(needed(count, long));
+    // attr, size and value, each of the caller's width (the upper halves stay 0).
+    let step = if long { 8 } else { 4 };
+    let mut e = [0u8; ENTRY64 as usize];
     put(&mut e, 0, Attribute);
-    put(&mut e, 4, cbSize);
-    put(&mut e, 8, lpValue);
+    put(&mut e, step, cbSize);
+    put(&mut e, step.saturating_mul(2), lpValue);
+    let e = e.get(..step.saturating_mul(3)).unwrap_or(&[]);
     let head = (mask | bit).to_le_bytes();
     let wrote = crate::guest::write_user(&mut ctx.memory, list, &head)
-        && crate::guest::write_user(&mut ctx.memory, entry, &e)
+        && crate::guest::write_user(&mut ctx.memory, entry, e)
         && crate::guest::write_user(
             &mut ctx.memory,
             list.wrapping_add(8),
@@ -232,10 +246,12 @@ pub(super) fn check_extended(ctx: &Context, flags: u32, startup: u32) -> Result<
         .read::<u32>(list.wrapping_add(8))
         .min(slots)
         .min(256);
+    let long = ctx.cpu.long_mode();
+    let value_at = if long { 16 } else { 8 };
     for i in 0..count {
-        let entry = list.wrapping_add(needed(i));
+        let entry = list.wrapping_add(needed(i, long));
         let attr = ctx.memory.read::<u32>(entry);
-        let value = ctx.memory.read::<u32>(entry.wrapping_add(8));
+        let value = ctx.memory.read::<u32>(entry.wrapping_add(value_at));
         if attr == PARENT_PROCESS {
             let parent = ctx.memory.read::<u32>(value);
             let is_process = super::selfproc::is_current(parent)

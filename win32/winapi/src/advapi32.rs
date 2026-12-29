@@ -145,7 +145,7 @@ mod registry {
             CPU_KEY,
             "~MHz",
             4, // REG_DWORD
-            crate::cpu_info::TSC_MHZ.to_le_bytes().to_vec(),
+            crate::cpu_info::mhz().to_le_bytes().to_vec(),
         );
         r
     }

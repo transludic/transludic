@@ -100,7 +100,8 @@ fn open_printer(ctx: &mut Context, name: u32, phPrinter: u32) -> bool {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    put_u32(ctx, phPrinter, 0);
+    // *phPrinter is a HANDLE: 8 bytes in a 64-bit program.
+    crate::guest::write_ptr(ctx, phPrinter, 0);
     if name == 0 {
         crate::faked::faked!(
             kind: "refused",

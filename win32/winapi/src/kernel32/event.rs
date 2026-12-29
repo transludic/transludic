@@ -1586,15 +1586,26 @@ impl WaitRegistration<'_> {
 }
 
 /// wait_keys (a wait for any of them) under `outer`, a registration from
-/// `wait_registration` over the same handles, rather than one of its own.
+/// `wait_registration` over the same handles, rather than one of its own. It also ends, as
+/// timed out, once `ended` says so (asked at each gil::signal, when no handle is ready).
 pub(crate) fn wait_handles_registered(
     ctx: &mut Context,
     handles: &[HANDLE],
     ms: u32,
     outer: &WaitRegistration,
+    ended: &dyn Fn() -> bool,
 ) -> u32 {
     let held = WaitRefs::take(handles);
-    wait_handles_held(ctx, handles, false, ms, false, held, Some(&outer.waiter))
+    wait_handles_until(
+        ctx,
+        handles,
+        false,
+        ms,
+        false,
+        held,
+        Some(&outer.waiter),
+        ended,
+    )
 }
 
 /// The references a wait holds on its objects, released when the wait ends (before its APCs
@@ -1758,8 +1769,25 @@ fn wait_handles_held(
     held: WaitRefs,
     outer: Option<&EventWaiter>,
 ) -> u32 {
+    wait_handles_until(ctx, handles, all, ms, alertable, held, outer, &|| false)
+}
+
+/// wait_handles_held, which `ended` can end early (wait_handles_registered; a wait for any).
+#[allow(clippy::too_many_arguments)]
+fn wait_handles_until(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+    held: WaitRefs,
+    outer: Option<&EventWaiter>,
+    ended: &dyn Fn() -> bool,
+) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
+    // Whether `ended` ended the wait.
+    let mut stopped = false;
     let mut first = true;
     let timers = !crate::kernel32::in_critical_section();
     // A wait for any of several looks at all of them before it takes one's signal: a bad handle
@@ -1850,6 +1878,10 @@ fn wait_handles_held(
             if alertable && crate::kernel32::apc_pending(tid) {
                 return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
             }
+            if ended() {
+                stopped = true;
+                return Some(Ok(WAIT_TIMEOUT));
+            }
             outer.unwrap_or(&registered).register(&mut k);
             None
         },
@@ -1883,6 +1915,8 @@ fn wait_handles_held(
             [winmm, due, child].into_iter().flatten().min()
         },
     );
+    // From here on the same as a wait whose time ran out.
+    let r = if stopped { None } else { r };
     // A grant made after the last look at the handles, as the deadline passed, still satisfied
     // the wait (it was made while the thread was registered, which ends only here). Only a host
     // thread can make one then (signal_event: dsound's mixer), between wait_until's `ready` and

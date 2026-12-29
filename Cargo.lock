@@ -1452,9 +1452,11 @@ dependencies = [
  "exe",
  "host",
  "log",
+ "png",
  "runtime",
  "win32-derive",
  "winapi 0.1.0",
+ "zune-jpeg",
 ]
 
 [[package]]

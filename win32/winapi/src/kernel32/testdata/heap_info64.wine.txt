@@ -1,0 +1,41 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7BA70000: builtin
+# ntdll: build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 7BBB0000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B5B0000: builtin
+begin, check only, word 0x4: 0, pending 7, last error 31, word 0x4, context 0x55
+begin, check only, word 0x1000: 0, pending 7, last error 31, word 0x1000, context 0x55
+begin, check only, word 0x1002: 1, pending 0, last error 3735928559, word 0x1002, context 0x1000
+begin, async, word 0x1002: 1, pending 0, last error 3735928559, word 0x1002, context 0x1000
+begin, async, word 0x1003: 1, pending 1, last error 3735928559, word 0x1003, context 0x55
+HeapSetInformation compatibility, length 0: 0 122
+HeapSetInformation compatibility, length 4: 1 3735928559
+HeapSetInformation compatibility, length 8: 0 31
+HeapSetInformation compatibility, length 12: 0 31
+HeapSetInformation termination: 1 3735928559
+HeapSetInformation class 77: 1 3735928559
+HeapQueryInformation, length 0: 0 122, value 0xaaaaaaaa 0xaaaaaaaa, needs 4
+HeapQueryInformation, length 4: 1 3735928559, value 0x2 0xaaaaaaaa, needs 4
+HeapQueryInformation, length 8: 1 3735928559, value 0x2 0xaaaaaaaa, needs 4
+PROCESS_HEAP_ENTRY: 28 bytes, cbData 4, cbOverhead 8, iRegionIndex 9, wFlags 10, Block 12
+HeapWalk block of 100 bytes, flags 0x4
+HeapWalk block of 33 bytes, flags 0x4
+HeapWalk ends with 259
+RtlWalkHeap 100-byte block after the address: 64000000 0c001140 00000100 00000000 80049100 00009200 00000000 00000000
+RtlWalkHeap 33-byte block after the address: 21000000 0f001140 00000100 00000000 80049100 00009200 00000000 00000000
+RtlWalkHeap ends with 0x8000001a
+attribute list of 1: 0 122, 32 bytes
+attribute list of 2: 0 122, 44 bytes
+attribute list of 3: 0 122, 56 bytes
+one byte short: 0 122, 56 bytes
+enough: 1
+parent process, size 4: 1 3735928559
+parent process, size 8: 0 24
+parent process, size 16: 0 24
+handle list, size 0: 1 3735928559
+handle list, size 4: 0 698
+handle list, size 12: 0 698
+handle list, size 16: 0 698
+mitigation, size 4: 1 3735928559
+mitigation, size 8: 0 31
+protection, size 4: 0 31
+protection, size 8: 0 31

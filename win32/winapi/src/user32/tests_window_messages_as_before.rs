@@ -61,6 +61,9 @@ fn messages_and_sizes() {
         let step = |ctx: &mut Context, what: &str| {
             // (Posted ones by number too: a posted message's procedure isn't called here.)
             for _ in 0..100 {
+                // (The host's events are looked for once in a while: after this wait by every call,
+                // so that the order doesn't hang on how fast the test runs.)
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 if !PeekMessageA(ctx, Ptr::new(MSG_AT), HWND::null(), 0, 0, 1) {
                     break;
                 }

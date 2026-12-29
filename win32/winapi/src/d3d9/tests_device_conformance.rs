@@ -244,7 +244,7 @@ fn cursor_properties_and_vidmem_accounting_per_device() {
                 Object {
                     kind: Some(Kind::Surface),
                     pool: D3DPOOL_DEFAULT,
-                    size: VIDMEM_BYTES,
+                    size: crate::cpu_info::video_memory(),
                     owner: 0xdead_0001,
                     ..Default::default()
                 },
@@ -256,7 +256,7 @@ fn cursor_properties_and_vidmem_accounting_per_device() {
                 Object {
                     kind: Some(Kind::Surface),
                     pool: D3DPOOL_DEFAULT,
-                    size: VIDMEM_BYTES,
+                    size: crate::cpu_info::video_memory(),
                     owner: dev,
                     owner_gen: 0,
                     ..Default::default()

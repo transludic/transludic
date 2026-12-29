@@ -158,7 +158,7 @@ fn system_inputs(ctx: &Context) -> tree_wine::SystemInputs {
     // Wine reads WMI's Win32_Processor (Name, NumberOfLogicalProcessors, MaxClockSpeed). The
     // cpuid here has no brand string: the name is the family/model/stepping GetSystemInfo
     // reports, as Windows' PROCESSOR_IDENTIFIER spells it. The clock is the one reported
-    // everywhere, cpu_info::TSC_MHZ.
+    // everywhere, cpu_info::mhz.
     crate::faked::faked!(
         "dxdiagn",
         "DxDiag_SystemInfo szProcessorEnglish: no CPU brand string"
@@ -183,7 +183,7 @@ fn system_inputs(ctx: &Context) -> tree_wine::SystemInputs {
         computer_name: k::COMPUTER_NAME.to_string(),
         cpu_name,
         cpu_count: k::NUMBER_OF_PROCESSORS,
-        cpu_mhz: crate::cpu_info::TSC_MHZ,
+        cpu_mhz: crate::cpu_info::mhz(),
         // The locale is en-US (kernel32 locale_data: LOCALE_SENGLANGUAGE "English").
         language: "English".to_string(),
         time: [t[0], t[1], t[2], t[3], t[4], t[5], t[6]],

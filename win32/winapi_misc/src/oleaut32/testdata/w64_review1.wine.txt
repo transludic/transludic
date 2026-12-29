@@ -1,0 +1,29 @@
+# wine: wine-12.0-rc1
+# oleaut32: build_module Loaded L"C:\\windows\\system32\\oleaut32.dll" at 7B250000: builtin
+descriptor of type 3: 0, element 4
+descriptor of type 8: 0, element 4
+descriptor of type 9: 0, element 4
+descriptor of type 12: 0, element 16
+descriptor of type 13: 0, element 4
+descriptor of type 14: 0, element 16
+descriptor of type 22: 0, element 4
+descriptor of type 37: 0, element 4
+descriptor of type 38: 0, element 4
+descriptor of type 20: 0, element 8
+descriptor of type 36: 0, element 32
+record array 0: 1, element 12, references 2
+  IRecordInfo pointer just before the descriptor: 1
+  SafeArrayGetRecordInfo: 0, same 1, references 3
+  SafeArrayCopy: 0, copy's pointer there 1, references 3
+  destroyed, references 1
+record array 1: 1, element 12, references 2
+  IRecordInfo pointer just before the descriptor: 1
+  SafeArrayGetRecordInfo: 0, same 1, references 3
+  SafeArrayCopy: 0, copy's pointer there 1, references 3
+  destroyed, references 1
+VariantCopy: 0, vt 3, value 4d2, upper 5a5a5a5a
+VariantChangeType VT_I4 to VT_I4: 0, vt 3, value 4d2, upper 5a5a5a5a
+VariantCopyInd by value: 0, vt 3, value 4d2, upper 5a5a5a5a
+VariantCopyInd by reference: 0, vt 3, value 4d2, upper 5a5a5a5a
+VariantClear: 0, vt 0, value 4d2, upper 5a5a5a5a
+VariantClear of a record: 0, references 0

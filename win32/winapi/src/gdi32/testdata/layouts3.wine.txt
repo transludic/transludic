@@ -1,0 +1,110 @@
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7A810000: builtin
+# advapi32: build_module Loaded L"C:\\windows\\system32\\advapi32.dll" at 7A760000: builtin
+# shell32: build_module Loaded L"C:\\windows\\system32\\shell32.dll" at 79770000: builtin
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7A980000: builtin
+SHFILEINFOA: 352 bytes
+  SHFILEINFOA.iIcon +4 (4)
+  SHFILEINFOA.dwAttributes +8 (4)
+  SHFILEINFOA.szDisplayName +12 (260)
+  SHFILEINFOA.szTypeName +272 (80)
+SHFILEINFOW: 692 bytes
+  SHFILEINFOW.szTypeName +532 (160)
+SHELLEXECUTEINFOA: 60 bytes
+  SHELLEXECUTEINFOA.hwnd +8 (4)
+  SHELLEXECUTEINFOA.lpVerb +12 (4)
+  SHELLEXECUTEINFOA.lpFile +16 (4)
+  SHELLEXECUTEINFOA.lpParameters +20 (4)
+  SHELLEXECUTEINFOA.lpDirectory +24 (4)
+  SHELLEXECUTEINFOA.nShow +28 (4)
+  SHELLEXECUTEINFOA.hInstApp +32 (4)
+  SHELLEXECUTEINFOA.lpIDList +36 (4)
+  SHELLEXECUTEINFOA.lpClass +40 (4)
+  SHELLEXECUTEINFOA.hkeyClass +44 (4)
+  SHELLEXECUTEINFOA.dwHotKey +48 (4)
+  SHELLEXECUTEINFOA.hProcess +56 (4)
+SP_DEVICE_INTERFACE_DATA: 28 bytes
+  SP_DEVICE_INTERFACE_DATA.Flags +20 (4)
+  SP_DEVICE_INTERFACE_DATA.Reserved +24 (4)
+SP_DEVICE_INTERFACE_DETAIL_DATA_A: 5 bytes
+SP_DEVICE_INTERFACE_DETAIL_DATA_W: 6 bytes
+SP_DEVINFO_DATA: 28 bytes
+  SP_DEVINFO_DATA.Reserved +24 (4)
+VARIANT: 16 bytes
+  VARIANT.lVal +8 (4)
+  VARIANT.pvRecord +8 (4)
+  VARIANT.pRecInfo +12 (4)
+SAFEARRAY: 24 bytes
+  SAFEARRAY.cbElements +4 (4)
+  SAFEARRAY.cLocks +8 (4)
+  SAFEARRAY.pvData +12 (4)
+  SAFEARRAY.rgsabound +16 (8)
+WSABUF: 8 bytes
+  WSABUF.buf +4 (4)
+fd_set: 260 bytes
+  fd_set.fd_array +4 (256)
+WSAOVERLAPPED: 20 bytes
+  WSAOVERLAPPED.hEvent +16 (4)
+ADDRINFOA: 32 bytes
+  ADDRINFOA.ai_addrlen +16 (4)
+  ADDRINFOA.ai_canonname +20 (4)
+  ADDRINFOA.ai_addr +24 (4)
+  ADDRINFOA.ai_next +28 (4)
+WSADATA: 400 bytes
+  WSADATA.szDescription +4 (257)
+  WSADATA.szSystemStatus +261 (129)
+  WSADATA.iMaxSockets +390 (2)
+  WSADATA.iMaxUdpDg +392 (2)
+  WSADATA.lpVendorInfo +396 (4)
+struct hostent: 16 bytes
+  struct hostent.h_aliases +4 (4)
+  struct hostent.h_addrtype +8 (2)
+  struct hostent.h_length +10 (2)
+  struct hostent.h_addr_list +12 (4)
+struct servent: 16 bytes
+  struct servent.s_aliases +4 (4)
+  struct servent.s_port +8 (2)
+  struct servent.s_proto +12 (4)
+PRINTER_DEFAULTSA: 12 bytes
+  PRINTER_DEFAULTSA.pDevMode +4 (4)
+  PRINTER_DEFAULTSA.DesiredAccess +8 (4)
+ICONINFO: 20 bytes
+  ICONINFO.xHotspot +4 (4)
+  ICONINFO.yHotspot +8 (4)
+  ICONINFO.hbmMask +12 (4)
+  ICONINFO.hbmColor +16 (4)
+DIBSECTION: 84 bytes
+  DIBSECTION.dsBmih +24 (40)
+  DIBSECTION.dsBitfields +64 (12)
+  DIBSECTION.dshSection +76 (4)
+  DIBSECTION.dsOffset +80 (4)
+BITMAP: 24 bytes
+  BITMAP.bmPlanes +16 (2)
+  BITMAP.bmBits +20 (4)
+LOGBRUSH: 12 bytes
+  LOGBRUSH.lbHatch +8 (4)
+COMBOBOXINFO: 52 bytes
+  COMBOBOXINFO.stateButton +36 (4)
+  COMBOBOXINFO.hwndCombo +40 (4)
+  COMBOBOXINFO.hwndItem +44 (4)
+  COMBOBOXINFO.hwndList +48 (4)
+STGMEDIUM: 12 bytes
+  STGMEDIUM.hGlobal +4 (4)
+  STGMEDIUM.pUnkForRelease +8 (4)
+TOKEN_USER: 8 bytes
+TOKEN_GROUPS: 12 bytes
+  TOKEN_GROUPS.Groups +4 (8)
+SID_AND_ATTRIBUTES: 8 bytes
+CryptAcquireContextW: 1, upper half none
+CryptCreateHash: 1, upper half none
+CryptHashData: 1
+CryptGetHashParam: 1, 20 bytes, a999
+CreateDIBSection: 1, upper half none
+GetObject BITMAP: 24, 5x3, stride 20, planes 1 bits 32, pixels the same 1
+GetObject DIBSECTION: 84, header 40, height 3, section 0, offset 0
+GetObject NULL: 24
+CreateDIBSection, 7 bits: 0, upper half none
+GetIconInfo: 1, fIcon 1, mask 1, color 1
+CreateIconIndirect: 1
+SHGetFileInfoA: 1, name "windows", type written 1
+SHGetSpecialFolderLocation: 1, upper half none

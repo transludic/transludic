@@ -185,6 +185,25 @@ pub enum NoNative {
     Driver,
 }
 
+/// A top-level window's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowState {
+    Normal,
+    Minimized,
+    Maximized,
+}
+
+/// Whose doing a state is that SDL told of (`VulkanWindow::heard`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateChange {
+    /// The user's or the window manager's.
+    Users,
+    /// The program's, or what came of a change it made.
+    Programs,
+    /// The window has another state by now, or is about to, and that is told next.
+    Past,
+}
+
 /// RGBA rows: a frame drawn before there was a renderer to show it, or what a surface holds.
 #[derive(Clone)]
 struct Frame {
@@ -223,6 +242,33 @@ struct View {
     size: Option<Asked>,
     /// Whether the user can change that.
     resizable: bool,
+    /// It has a caption: without one the host's has no frame, and covers the display if it has
+    /// that size.
+    caption: bool,
+    /// The native window is to cover the display (SDL's "fullscreen", without a display mode).
+    covers: bool,
+    /// It does so because the program's window did, not because the user made it.
+    ours: bool,
+    /// It hasn't got `size` yet.
+    sizing: bool,
+    /// The size `client_size` told of last, in SDL's units: SDL may know a newer one, which the user
+    /// gave it since. None: the program has changed the window's state after that.
+    told: Option<(i32, i32)>,
+    /// The state the program gave it, not carried out yet.
+    state: Option<WindowState>,
+    /// The size the program's window has maximized, if that wasn't the host's to say: `resize` with
+    /// it is no size that the program asks for.
+    maximized_as: Option<(u32, u32)>,
+    /// The state the user gave it last and `heard` told of, or that came of the program's changes.
+    settled: WindowState,
+    /// `arrange` is running; it was called again meanwhile.
+    arranging: bool,
+    again: bool,
+    /// `arrange` has more to do: once the window system has done what it was asked for, or the user
+    /// has brought the window back.
+    unfinished: bool,
+    /// Since when it waits for the window system, and the state the window had before.
+    waits: Option<(Instant, Option<WindowState>)>,
     /// Something was drawn in 2D while Vulkan draws in the window (`Window::take_hidden`).
     hidden: bool,
 }
@@ -271,6 +317,278 @@ impl Shared {
                 log::error!("SDL's thread can't be asked to change the window's picture");
             }
         }
+    }
+}
+
+/// What the window system hasn't done yet, though SDL has waited for it.
+struct NotYet;
+
+/// How long it is waited for beyond that, in all.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// The native window's frame, size and state. SDL allows its calls for them on its own thread only,
+/// and they are made without the lock: SDL sees to its events while it waits for the window system,
+/// and those may want the window (`make_renderer`).
+impl Shared {
+    /// Gives the native window what the program asked for last, now on SDL's thread, or when that
+    /// next looks for events. (Not waited for: the caller may hold `user32`'s lock.)
+    fn arrange_soon(self: &Arc<Self>) {
+        unsafe extern "C" fn posted(shared: *mut std::ffi::c_void) {
+            unsafe { Arc::from_raw(shared.cast_const().cast::<Shared>()) }.arrange();
+        }
+        if on_main_thread() {
+            self.arrange();
+        } else {
+            self.post(posted);
+        }
+    }
+
+    /// On SDL's thread.
+    fn arrange(&self) {
+        {
+            let mut v = lock(&self.view);
+            if v.window.is_null() {
+                return;
+            }
+            // (Posted, and run by SDL while it waits in a call of the one that is running.)
+            if std::mem::replace(&mut v.arranging, true) {
+                v.again = true;
+                return;
+            }
+        }
+        loop {
+            self.arrange_once();
+            let mut v = lock(&self.view);
+            if !std::mem::take(&mut v.again) {
+                v.arranging = false;
+                #[cfg(target_os = "macos")]
+                v.fit();
+                return;
+            }
+        }
+    }
+
+    fn arrange_once(&self) {
+        // SDL may not know yet what it or the user did just before.
+        self.sync();
+        let (since, before) = {
+            let mut v = lock(&self.view);
+            let now = v.state_now();
+            v.waits.take().unwrap_or_else(|| (Instant::now(), now))
+        };
+        let done = self.dress_and_state();
+        let mut v = lock(&self.view);
+        if done.is_err() {
+            if since.elapsed() < PATIENCE {
+                // (An event tells of it: `heard`, `client_size`.)
+                v.waits = Some((since, before));
+                v.unfinished = true;
+                return;
+            }
+            log::error!(
+                "the window system doesn't give the window what the program asked for: covering the display {}, {:?}",
+                v.covers,
+                v.state
+            );
+            v.covers = v.covering() && v.ours;
+            v.state = None;
+            v.sizing = false;
+            v.unfinished = false;
+        }
+        // What came of it isn't the user's doing. (But what the user did just before is yet to be
+        // told: `settled` stays what the program knows.)
+        let now = v.state_now();
+        if let Some(now) = now
+            && before != Some(now)
+            && before == Some(v.settled)
+        {
+            v.settled = now;
+        }
+    }
+
+    /// What `arrange` had to leave.
+    fn finish(&self) {
+        if lock(&self.view).unfinished {
+            self.arrange();
+        }
+    }
+
+    fn sync(&self) {
+        let window = lock(&self.view).window;
+        unsafe { sdl::video::SDL_SyncWindow(window) };
+    }
+
+    /// Waits for the window system, and says whether it has done it.
+    fn until(&self, done: impl Fn(&View) -> bool) -> Result<(), NotYet> {
+        self.sync();
+        // (SDL's drivers without a display do nothing.)
+        match !has_states() || done(&lock(&self.view)) {
+            true => Ok(()),
+            false => Err(NotYet),
+        }
+    }
+
+    fn dress_and_state(&self) -> Result<(), NotYet> {
+        use sdl::video as v;
+        let minimized = |v: &View| v.state_now() == Some(WindowState::Minimized);
+        let (window, state, was_minimized) = {
+            let mut v = lock(&self.view);
+            v.unfinished = false;
+            (v.window, v.state, minimized(&v))
+        };
+        if was_minimized && matches!(state, Some(WindowState::Normal | WindowState::Maximized)) {
+            self.said(unsafe { v::SDL_RestoreWindow(window) }, "be brought back");
+            self.until(|v| !minimized(v))?;
+        } else if was_minimized {
+            // SDL waits for ever for the window to be seen if it takes the frame off a minimized
+            // one (SDL_x11window.c X11_SetWindowBordered).
+            let mut v = lock(&self.view);
+            v.state = None;
+            v.unfinished = true;
+            return Ok(());
+        }
+        self.dress()?;
+        let (caption, resizable) = {
+            let v = lock(&self.view);
+            (v.caption, v.resizable)
+        };
+        let maximized = |v: &View| v.state_now() == Some(WindowState::Maximized);
+        let is_maximized = maximized(&lock(&self.view));
+        match state {
+            Some(WindowState::Minimized) => {
+                if self.said(unsafe { v::SDL_MinimizeWindow(window) }, "be minimized") {
+                    self.until(minimized)?;
+                }
+            }
+            // Without a caption its size alone makes it cover the display. (And one that the user
+            // can't size has no maximized state in SDL, only the size.)
+            Some(WindowState::Maximized) if caption && resizable && !is_maximized => {
+                if self.said(unsafe { v::SDL_MaximizeWindow(window) }, "be maximized") {
+                    self.until(maximized)?;
+                }
+            }
+            // (SDL brings one that was maximized before it was minimized back as that.)
+            Some(WindowState::Normal) if is_maximized => {
+                if self.said(unsafe { v::SDL_RestoreWindow(window) }, "be restored") {
+                    self.until(|v| !maximized(v))?;
+                }
+            }
+            _ => {}
+        }
+        let mut v = lock(&self.view);
+        // (Unless another thread gave it a new one, which is seen to next.)
+        if v.state == state {
+            v.state = None;
+        }
+        Ok(())
+    }
+
+    /// The frame, and the size the program asked for last: no frame, and the display's size, for a
+    /// window that covers the display.
+    fn dress(&self) -> Result<(), NotYet> {
+        let (window, caption, resizable, covers, change) = {
+            let mut v = lock(&self.view);
+            let covered = v.covering();
+            v.ours &= covered;
+            v.covers = !v.caption
+                && match v.size {
+                    Some(asked) => display().is_some_and(|d| asked.client == (d.width, d.height)),
+                    // (The window manager gave it the size it has.)
+                    None => covered,
+                };
+            // The user's own fullscreen stays, unless the program asks for what can't be with it.
+            let maximize = v.state == Some(WindowState::Maximized) && v.caption && v.resizable;
+            let undo = covered && !v.covers && (v.ours || v.sizing || maximize);
+            if v.covers {
+                v.sizing = false;
+                v.ours |= covered && v.size.is_some();
+            } else if v.ours {
+                v.sizing = v.size.is_some();
+            }
+            let change = undo || v.covers && !covered;
+            if change {
+                v.told = None;
+            }
+            (v.window, v.caption, v.resizable, v.covers, change)
+        };
+        unsafe {
+            self.said(
+                sdl::video::SDL_SetWindowResizable(window, resizable),
+                "be made one that the user can size, or can't",
+            );
+            if covers && change {
+                // The program's screen is the first display.
+                let first = sdl::video::SDL_GetPrimaryDisplay();
+                if sdl::video::SDL_GetDisplayForWindow(window) != first {
+                    let there = sdl::video::SDL_WINDOWPOS_CENTERED_DISPLAY(first);
+                    sdl::video::SDL_SetWindowPosition(window, there, there);
+                }
+            }
+            if change {
+                self.said(
+                    sdl::video::SDL_SetWindowFullscreen(window, covers),
+                    if covers {
+                        "cover the display"
+                    } else {
+                        "stop covering the display"
+                    },
+                );
+                // (Before the wait: it may take longer than that.)
+                lock(&self.view).ours |= covers;
+                self.until(|v| v.covering() == covers)?;
+            }
+            if covers {
+                return Ok(());
+            }
+            self.said(
+                sdl::video::SDL_SetWindowBordered(window, caption),
+                "change its frame",
+            );
+        }
+        let (size, maximized) = {
+            let v = lock(&self.view);
+            let maximized = v.flag(sdl::video::SDL_WindowFlags::MAXIMIZED);
+            let size = v.size.map(|a| a.sdl).filter(|_| v.sizing);
+            // (One that isn't maximized gets it even if SDL has it already: another size may still
+            // be on its way.)
+            (
+                size.filter(|&s| !maximized || v.sdl_size() != Some(s)),
+                maximized,
+            )
+        };
+        if let Some((w, h)) = size {
+            if maximized {
+                // SDL drops a size given to a maximized window. (One that was maximized before it
+                // covered the display is that again.)
+                self.said(
+                    unsafe { sdl::video::SDL_RestoreWindow(window) },
+                    "be restored",
+                );
+                self.until(|v| !v.flag(sdl::video::SDL_WindowFlags::MAXIMIZED))?;
+            }
+            self.said(
+                unsafe { sdl::video::SDL_SetWindowSize(window, w, h) },
+                "be sized",
+            );
+        }
+        let mut v = lock(&self.view);
+        // (Unless another thread gave it a new one, which is seen to next.)
+        if size.is_none_or(|s| v.size.is_some_and(|a| a.sdl == s)) {
+            v.sizing = false;
+        }
+        Ok(())
+    }
+
+    /// Whether SDL did it; an error is logged.
+    fn said(&self, done: bool, what: &str) -> bool {
+        if !done && has_states() {
+            let error = unsafe { std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()) };
+            log::error!(
+                "the host's window can't {what}: {}",
+                error.to_string_lossy()
+            );
+        }
+        done
     }
 }
 
@@ -348,13 +666,12 @@ fn on_x11() -> bool {
     !driver.is_null() && unsafe { std::ffi::CStr::from_ptr(driver) } == c"x11"
 }
 
-/// Gives the native window the size the program asked for last.
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn size_window(shared: *mut std::ffi::c_void) {
-    let shared = unsafe { Arc::from_raw(shared.cast_const().cast::<Shared>()) };
-    let v = lock(&shared.view);
-    v.size_window();
-    v.fit();
+/// SDL's video driver has windows with states. (Its drivers without a display keep none, and their
+/// flags say nothing.)
+fn has_states() -> bool {
+    let driver = unsafe { sdl::video::SDL_GetCurrentVideoDriver() };
+    !driver.is_null()
+        && ![c"dummy", c"offscreen"].contains(&unsafe { std::ffi::CStr::from_ptr(driver) })
 }
 
 impl View {
@@ -459,10 +776,16 @@ impl View {
         known.then_some((w, h))
     }
 
+    /// A size the program asked for is still to be given to the window.
+    fn coming(&self) -> bool {
+        self.sizing || self.waits.is_some()
+    }
+
     /// The client size in the program's units: the one it asked for, if the window has that.
+    /// (Or if it is about to have it.)
     fn client(&self) -> Option<(u32, u32)> {
         let now = self.sdl_size()?;
-        if let Some(asked) = self.size.filter(|a| a.sdl == now) {
+        if let Some(asked) = self.size.filter(|a| self.coming() || a.sdl == now) {
             return Some(asked.client);
         }
         let units = f32::from_bits(UNITS.load(Relaxed));
@@ -470,13 +793,33 @@ impl View {
         Some((client(now.0), client(now.1)))
     }
 
-    /// The size asked for last, if there is one.
-    fn size_window(&self) {
-        let Some(asked) = self.size else {
-            return;
-        };
-        let (w, h) = asked.sdl;
-        unsafe { check(sdl::video::SDL_SetWindowSize(self.window, w, h)) };
+    fn flag(&self, flag: sdl::video::SDL_WindowFlags) -> bool {
+        unsafe { sdl::video::SDL_GetWindowFlags(self.window) & flag != 0 }
+    }
+
+    /// The state the window has, as far as SDL has heard. None: not known.
+    fn state_now(&self) -> Option<WindowState> {
+        use sdl::video::SDL_WindowFlags as F;
+        if self.window.is_null() || !has_states() {
+            return None;
+        }
+        Some(if self.flag(F::MINIMIZED) {
+            WindowState::Minimized
+        } else if self.flag(F::MAXIMIZED) && !self.covering() {
+            // (Some window managers call one that covers the display maximized, too.)
+            WindowState::Maximized
+        } else {
+            WindowState::Normal
+        })
+    }
+
+    /// The native window covers the display, as far as SDL has heard: the window manager's own key
+    /// for it may have changed that.
+    fn covering(&self) -> bool {
+        match has_states() {
+            true => self.flag(sdl::video::SDL_WindowFlags::FULLSCREEN),
+            false => self.covers,
+        }
     }
 
     /// (null: an error.)
@@ -621,6 +964,18 @@ impl Window {
                 failed: false,
                 size: None,
                 resizable: false,
+                caption: true,
+                covers: false,
+                ours: false,
+                sizing: false,
+                told: None,
+                state: None,
+                maximized_as: None,
+                settled: WindowState::Normal,
+                arranging: false,
+                again: false,
+                unfinished: false,
+                waits: None,
                 hidden: false,
             }),
             ready: Condvar::new(),
@@ -665,21 +1020,22 @@ impl Window {
             client: (width, height),
             sdl: (sdl_size(width), sdl_size(height)),
         };
-        // The user may have given it this size, and still be at it. (Unless SDL has it from the
-        // time before a size that the program asked for and that is still on its way.)
-        let there = v.sdl_size() == Some(asked.sdl) && v.size.is_none_or(|s| s.sdl == asked.sdl);
-        v.size = Some(asked);
-        // (AppKit's windows are for SDL's thread only.)
-        #[cfg(target_os = "macos")]
-        if !on_main_thread() {
-            self.0.post(size_window);
+        // The user may have given it this size, and still be at it: SDL may know the next one.
+        // (Unless it had this one before a size that the program asked for and that is still on
+        // its way.)
+        let known = v.told.or_else(|| v.sdl_size());
+        let there = known == Some(asked.sdl) && v.size.is_none_or(|s| s.sdl == asked.sdl);
+        if v.maximized_as.take() == Some(asked.client) && v.caption {
+            // (Its own is the window manager's to say.)
             return;
         }
-        if !there {
-            v.size_window();
+        v.size = Some(asked);
+        v.sizing = !there;
+        if !there && v.state == Some(WindowState::Maximized) {
+            v.state = Some(WindowState::Normal);
         }
-        #[cfg(target_os = "macos")]
-        v.fit();
+        drop(v);
+        self.0.arrange_soon();
     }
 
     /// `VulkanWindow::client_size`.
@@ -687,13 +1043,10 @@ impl Window {
         self.vulkan().client_size()
     }
 
-    /// Whether the user can change the window's size; no window's can be until this says so.
-    pub fn set_resizable(&mut self, on: bool) {
-        let mut v = lock(&self.0.view);
-        if !v.window.is_null() {
-            unsafe { check(sdl::video::SDL_SetWindowResizable(v.window, on)) };
-            v.resizable = on;
-        }
+    /// The program's window has a caption, and a frame the user can size it by. No window can be
+    /// sized until this says so. For a program that uses Vulkan.
+    pub fn set_frame(&mut self, caption: bool, resizable: bool) {
+        self.vulkan().set_frame(caption, resizable);
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
@@ -746,10 +1099,12 @@ impl Window {
         }
     }
 
-    /// What `set_resizable` said. (For tests: SDL's dummy display doesn't keep it.)
+    /// What `set_frame` said, whether it is to cover the display, and `set_state`'s last if that isn't
+    /// carried out: there is no window. (For tests: SDL's dummy display keeps none of them.)
     #[doc(hidden)]
-    pub fn resizable(&self) -> bool {
-        lock(&self.0.view).resizable
+    pub fn frame(&self) -> (bool, bool, bool, Option<WindowState>) {
+        let v = lock(&self.0.view);
+        (v.caption, v.resizable, v.covers, v.state)
     }
 
     /// For user32's tests, which have no host window: as if a picture was drawn over Vulkan's.
@@ -786,9 +1141,13 @@ impl VulkanWindow {
         }
         // A size the program asked for may still be on its way to the window system, and until then
         // SDL has the one before. (On a timeout too: another event follows.)
-        unsafe { sdl::video::SDL_SyncWindow(window) };
+        self.0.sync();
+        self.0.finish();
         let mut v = lock(&self.0.view);
         let size = v.client();
+        if !v.coming() {
+            v.told = v.sdl_size();
+        }
         if v.size.map(|s| s.client) != size {
             // The user gave it another.
             v.size = None;
@@ -796,6 +1155,68 @@ impl VulkanWindow {
             v.fit();
         }
         size
+    }
+
+    /// `Window::set_frame`, without `user32`'s lock.
+    pub fn set_frame(&self, caption: bool, resizable: bool) {
+        let mut v = lock(&self.0.view);
+        // (Told with every size, too: then there is nothing to do, and the user's newest size isn't
+        // to be asked for in between.)
+        if (v.caption, v.resizable) == (caption, resizable) {
+            return;
+        }
+        (v.caption, v.resizable) = (caption, resizable);
+        if v.window.is_null() {
+            return;
+        }
+        drop(v);
+        self.0.arrange_soon();
+    }
+
+    /// The program gives its window this state. Without `user32`'s lock, as `client_size`.
+    pub fn set_state(&self, state: WindowState) {
+        let mut v = lock(&self.0.view);
+        v.state = Some(state);
+        v.maximized_as = None;
+        v.told = None;
+        if v.state_now().is_none() {
+            v.settled = state;
+        }
+        if v.window.is_null() {
+            return;
+        }
+        drop(v);
+        self.0.arrange_soon();
+    }
+
+    /// After `set_state(Maximized)`: the client size that the program's window has until the host
+    /// tells of its own. The next `Window::resize` with it isn't one the program asks for.
+    pub fn maximized_as(&self, width: u32, height: u32) {
+        lock(&self.0.view).maximized_as = Some((width, height));
+    }
+
+    /// SDL told that the window has this state now: whose doing it is. On SDL's thread, and without
+    /// `user32`'s lock, as `client_size`.
+    pub fn heard(&self, state: WindowState) -> StateChange {
+        if !lock(&self.0.view).window.is_null() {
+            self.0.sync();
+            self.0.finish();
+        }
+        let mut v = lock(&self.0.view);
+        if v.waits.is_some() || v.state_now().is_some_and(|now| now != state) {
+            return StateChange::Past;
+        }
+        if v.settled == state {
+            return StateChange::Programs;
+        }
+        v.settled = state;
+        v.state = None;
+        StateChange::Users
+    }
+
+    /// None: not known.
+    pub fn state(&self) -> Option<WindowState> {
+        lock(&self.0.view).state_now()
     }
 
     /// The native window, without a renderer until `release` is called as often. If it has one, that
@@ -872,6 +1293,9 @@ impl MainThread {
                 client: (width, height),
                 sdl: (width as i32, height as i32),
             });
+            if let Some(now) = v.state_now() {
+                v.settled = now;
+            }
             v.make_native();
             drop(v);
             let density = sdl::video::SDL_GetWindowPixelDensity(window);
@@ -887,3 +1311,7 @@ impl MainThread {
 #[cfg(test)]
 #[path = "sdl_tests_window_review.rs"]
 mod tests_review;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sdl_tests_state.rs"]
+mod tests_state;

@@ -606,8 +606,8 @@ fn static_paint_dc(
             {
                 let mem_dc = crate::gdi32::CreateCompatibleDC(ctx, hdc);
                 if !mem_dc.is_null() {
-                    let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 24], |ctx, at| {
-                        if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(hbmp), 24, at) != 0
+                    let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 32], |ctx, at| {
+                        if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(hbmp), 32, at) != 0
                         {
                             (
                                 ctx.memory.read::<i32>(at.wrapping_add(4)),
@@ -768,8 +768,8 @@ fn static_set_bitmap(ctx: &mut Context, hwnd: u32, hbmp: u32, full_style: u32) -
     }
     let prev = with_static(hwnd, |st| std::mem::replace(&mut st.image, hbmp));
     if hbmp != 0 && full_style & (SS_CENTERIMAGE | SS_REALSIZECONTROL) == 0 {
-        let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 24], |ctx, at| {
-            if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(hbmp), 24, at) != 0 {
+        let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 32], |ctx, at| {
+            if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(hbmp), 32, at) != 0 {
                 (
                     ctx.memory.read::<i32>(at.wrapping_add(4)),
                     ctx.memory.read::<i32>(at.wrapping_add(8)),
@@ -1240,8 +1240,8 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
             } else if style & BS_BITMAP != 0 && image != 0 {
                 let mem_dc = crate::gdi32::CreateCompatibleDC(ctx, hdc);
                 if !mem_dc.is_null() {
-                    let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 24], |ctx, at| {
-                        if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(image), 24, at)
+                    let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 32], |ctx, at| {
+                        if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(image), 32, at)
                             != 0
                         {
                             (

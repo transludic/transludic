@@ -1584,9 +1584,6 @@ modules.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1  # moved from progra
 modules.rs::is_loaded::unwrap::MODULES.lock().unwrap() 1  # moved from program.rs (crate split C1), unchanged: a poisoned module-table lock means a host panic already happened
 modules.rs::module_of::unwrap::MODULES.lock().unwrap() 1  # moved from program.rs (crate split C1), unchanged: a poisoned module-table lock means a host panic already happened
 msvcrt/heap.rs::_strdup::arith::bytes.len()asu32+1 1
-msvcrt/heap.rs::alloc::arith::(raw+8+15) 1
-msvcrt/heap.rs::alloc::arith::p-4 1
-msvcrt/heap.rs::alloc::arith::p-8 1
 msvcrt/heap.rs::realloc::arith::pasusize+n 1
 msvcrt/heap.rs::release::arith::p-8 1
 msvcrt/math.rs::math_error::arith::d+16 2
@@ -2588,16 +2585,7 @@ webgpu/rec.rs::Rec::handle::arith::self.handles.get()+1 1 # OpenGL front end / W
 webgpu/rec.rs::Rec::read_ptr::arith::(r.len()-1) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::Rec::send::arith::self.words.get()+c.len()asu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::json_str::arith::s.len()+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-wsock32.rs::localhost_hostent::arith::h+10 1
-wsock32.rs::localhost_hostent::arith::h+12 1
-wsock32.rs::localhost_hostent::arith::h+16 1
-wsock32.rs::localhost_hostent::arith::h+28 1
-wsock32.rs::localhost_hostent::arith::h+32 1
-wsock32.rs::localhost_hostent::arith::h+4 1
-wsock32.rs::localhost_hostent::arith::h+40 1
-wsock32.rs::localhost_hostent::arith::h+8 1
 wsock32.rs::localhost_hostent::arith::name+iasu32 1
-wsock32.rs::localhost_hostent::guest-mem::ctx.memory[h..][..64] 1
 d3d9/backend.rs::Backend::texture::arith::TEXTURE_CUBE_MAP_POSITIVE_X+face 1 # constant-bounded: face < 6 (TEXTURE_CUBE_MAP_POSITIVE_X + face), and a child count / 6 (division by the constant 6)
 d3d9/backend.rs::Backend::texture::arith::parts.len()asu32/6 1 # constant-bounded: face < 6 (TEXTURE_CUBE_MAP_POSITIVE_X + face), and a child count / 6 (division by the constant 6)
 d3d9/ffp_wgsl.rs::vertex::arith::vs::CLIP+n 1 # constant-bounded: vs::CLIP (109) + a plane number < 6

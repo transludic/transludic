@@ -11,7 +11,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
 const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
-const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_00b8;
+const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_0220;
 const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
 
 fn put_a(ctx: &mut runtime::Context, addr: u32, s: &str) {

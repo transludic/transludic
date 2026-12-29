@@ -1390,7 +1390,11 @@ pub fn read_fmt_user_type_stg(ctx: &mut Context, pstg: u32, pcf: u32, pp_user: u
     if pp_user != 0 {
         let user = strings.first().map(|b| to_w(b)).unwrap_or_default();
         let p = task_wstr(ctx, &user);
-        put32(ctx, pp_user, p);
+        if ctx.cpu.long_mode() {
+            crate::guest::write_ptr(ctx, pp_user, p.into());
+        } else {
+            put32(ctx, pp_user, p);
+        }
     }
     0
 }

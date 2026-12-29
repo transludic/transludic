@@ -395,7 +395,9 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;
-pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr};
+pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr, whole_size, win64_arg};
+#[cfg(feature = "x64")]
+pub use dllexport::{size32, size32_or_nothing};
 pub use handle::{HANDLE, Handles};
 // The type of the public `kernel32::State::process_heap` (com::new_object allocates from it).
 pub use heap::Heap;
@@ -529,6 +531,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let mut mappings = Mappings::default();
     mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    cpu_info::init(&memory, exe.image_base); // the machine the program sees
     // The single-image loader has exactly one translated module. Its init registers lock
     // semantics before any kernel32 lock or diagnostic can choose a mode.
     crate::gil::note_translated_modules(1);
@@ -619,6 +622,55 @@ pub fn run(exe: &EXEData) {
     start(&mut ctx, exe);
 }
 
+/// The recorded runs of ticket 3625 (Wine 12, 32- and 64-bit: the probes doom30.c, undec.c and
+/// more.c),
+/// for the tests of winapi and of the split-out crates.
+#[cfg(any(test, feature = "test-util"))]
+pub mod recorded3625 {
+    pub const DOOM: &str = include_str!("user32/testdata/doom30.wine.txt");
+    pub const DOOM64: &str = include_str!("user32/testdata/doom30.w64.wine.txt");
+    pub const UNDEC: &str = include_str!("user32/testdata/undec.wine.txt");
+    pub const UNDEC64: &str = include_str!("user32/testdata/undec.w64.wine.txt");
+    pub const MORE: &str = include_str!("user32/testdata/more.wine.txt");
+    pub const MORE64: &str = include_str!("user32/testdata/more.w64.wine.txt");
+
+    /// What follows "`label`: " on the `nth` line (from 0) that starts with it.
+    #[track_caller]
+    pub fn nth(text: &'static str, label: &str, nth: usize) -> &'static str {
+        let found = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(label)?.strip_prefix(": "))
+            .nth(nth);
+        match found {
+            Some(rest) => rest,
+            None => panic!("no row {label:?} number {nth}"),
+        }
+    }
+
+    /// What follows "`label`: " on the first line that starts with it.
+    #[track_caller]
+    pub fn row(text: &'static str, label: &str) -> &'static str {
+        nth(text, label, 0)
+    }
+
+    /// The picture under the row `label`: its 14 lines of 24 pixels.
+    #[track_caller]
+    pub fn picture(text: &'static str, label: &str) -> Vec<&'static str> {
+        let mut lines = text.lines();
+        let found = lines.any(|l| {
+            l.strip_prefix(label)
+                .is_some_and(|rest| rest.starts_with(": "))
+        });
+        assert!(found, "no row {label:?}");
+        let rows: Vec<&'static str> = lines.take(14).map(str::trim).collect();
+        assert!(
+            rows.len() == 14 && rows.iter().all(|r| r.len() == 24),
+            "no picture under {label:?}"
+        );
+        rows
+    }
+}
+
 /// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
 /// only code is a return address (`RET`) for the wrappers to jump to.
 // Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
@@ -682,12 +734,18 @@ pub mod test_util {
     pub const CALLBACK_64: u32 = 0x1700;
     #[cfg(feature = "x64")]
     pub const SEEN_64: u32 = 0x3800;
+    /// While set, a thread in the routine at CALLBACK_64 stays there (asleep, so others run).
+    #[cfg(feature = "x64")]
+    pub static HOLD_64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(feature = "x64")]
     fn callback_64(ctx: &mut Context) -> Cont {
         let r = &ctx.cpu64.regs;
         let args = [r.rcx, r.rdx, r.r8, r.r9];
         for (k, v) in (0u32..).zip(args) {
             ctx.memory.write::<u64>(SEEN_64 + 8 * k, v);
+        }
+        while HOLD_64.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::kernel32::SleepEx(ctx, 1, false);
         }
         ctx.cpu64.regs.rax = 1;
         let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());

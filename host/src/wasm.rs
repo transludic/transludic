@@ -304,11 +304,16 @@ impl Host {
     /// player does something, and every other thread's file reads, saves and audio calls take
     /// `chan`. The channel holds no state (each call has its own answer word); WAITING only
     /// keeps one waiter at a time, as the page's queue answers one (web/host.ts MessageQueue).
-    pub fn wait(&self) -> host::Message {
+    pub fn wait(&self) -> Option<host::Message> {
         static WAITING: Mutex<()> = Mutex::new(());
         let _one = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        WebHostSendChannel::new().wait_message()
+        Some(WebHostSendChannel::new().wait_message())
     }
+
+    /// Nothing here: the page answers `wait` when it has input (web/host.ts MessageQueue), and
+    /// no worker can end that wait, so a message posted meanwhile is seen at the next input
+    /// (ticket 3628). The caller reports it (winapi's faked! table).
+    pub fn wake(&self) {}
 
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
         Window::new(title, width, height)
