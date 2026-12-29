@@ -95,7 +95,7 @@ fn queue(port: u32, packet: Packet) -> bool {
 
 /// A new port: its handle (an event no one sets: see the module comment).
 fn new_port(ctx: &mut Context) -> u32 {
-    let saved = super::last_error();
+    let saved = crate::last_error::read_last_error(ctx);
     let h = super::CreateEventA(ctx, Ptr::new(0), true, false, Ptr::new(0)).to_raw();
     set_last_error(saved);
     if h != 0 {

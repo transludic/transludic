@@ -152,7 +152,8 @@ pub fn GetEnvironmentVariableA(
     lpBuffer: Ptr<u8>,
     nSize: u32,
 ) -> u32 {
-    let name = ctx.memory.read_str(lpName.addr).to_string();
+    // (A NULL name is no variable: ERROR_ENVVAR_NOT_FOUND, environ.c 180-190.)
+    let name = super::wide::astr(ctx, lpName);
     let Some(value) = env_get(&name) else {
         crate::kernel32::set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return 0;

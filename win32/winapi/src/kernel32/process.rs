@@ -236,7 +236,8 @@ impl kernel32::State {
 
         // Games of this era load whole asset archives into the process heap. It grows as they
         // do (heap.rs), in large segments to keep it mostly contiguous.
-        let process_heap = Heap::create("process heap", 32 << 20, 16 << 20);
+        let process_heap =
+            Heap::create("process heap", 32 << 20, 16 << 20).for_program(ctx.cpu.long_mode());
         peb.ProcessHeap = process_heap.addr;
         self.process_heap = process_heap;
 

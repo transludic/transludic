@@ -310,6 +310,8 @@ mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
+mod tests_format_wide;
+#[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_find_time;
@@ -326,6 +328,12 @@ mod tests_hardlink;
 #[cfg(test)]
 mod tests_hardlink2;
 #[cfg(test)]
+mod tests_heap_addresses32;
+#[cfg(test)]
+mod tests_heap_align;
+#[cfg(test)]
+mod tests_heap_fixed_widths;
+#[cfg(test)]
 mod tests_heap_fragmented;
 #[cfg(test)]
 mod tests_heap_grow;
@@ -341,6 +349,8 @@ mod tests_heap_ranges;
 mod tests_heap_rtl;
 #[cfg(test)]
 mod tests_heap_validate;
+#[cfg(test)]
+mod tests_heap_zeroed_tail;
 #[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
@@ -420,6 +430,8 @@ mod tests_nt_thread_priority;
 #[cfg(test)]
 mod tests_nul_device;
 #[cfg(test)]
+mod tests_null_strings;
+#[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
 mod tests_overlapped;
@@ -488,6 +500,10 @@ mod tests_sync_open;
 #[cfg(test)]
 mod tests_sysproc;
 #[cfg(test)]
+mod tests_teb64_error_kept;
+#[cfg(test)]
+mod tests_teb64_fields;
+#[cfg(test)]
 mod tests_teb_openthread;
 #[cfg(test)]
 mod tests_teblocale;
@@ -538,6 +554,8 @@ mod tests_vprot;
 #[cfg(test)]
 mod tests_vq;
 #[cfg(test)]
+mod tests_w64_module_entries;
+#[cfg(test)]
 mod tests_w64_programs;
 #[cfg(test)]
 mod tests_w64_review1;
@@ -557,6 +575,8 @@ mod tests_w64_sizes_r4;
 mod tests_w64_sizes_r5;
 #[cfg(all(test, feature = "x64"))]
 mod tests_w64_structs2;
+#[cfg(test)]
+mod tests_w64_toolhelp_layouts;
 #[cfg(test)]
 mod tests_waits_tagged;
 #[cfg(all(test, feature = "x64"))]

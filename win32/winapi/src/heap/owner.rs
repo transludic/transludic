@@ -284,6 +284,16 @@ impl Heap {
         self
     }
 
+    /// `Core::for_program`, for a heap that has given out no block.
+    pub fn for_program(self, long_mode: bool) -> Self {
+        {
+            let mut guard = self.shell.lock();
+            let core = std::mem::take(&mut guard.slot.core);
+            guard.slot.core = core.for_program(long_mode);
+        }
+        self
+    }
+
     /// The heap, locked for more than one call.
     #[inline(always)]
     pub(crate) fn lock(&self) -> Guard {

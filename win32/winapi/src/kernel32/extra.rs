@@ -1056,8 +1056,14 @@ pub fn GetDiskFreeSpaceW(
     )
 }
 
+// Recorded under Wine: tools/wineprobe null_strings.c (NULL for the string).
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableW(ctx: &mut Context, lpName: u32, lpValue: u32) -> bool {
+    if lpName == 0 {
+        // As recorded under Wine 12 (tools/wineprobe null_strings.c); environ.c 313-316 allows it.
+        super::set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
+        return false;
+    }
     let name = ctx.memory.read_wstr(lpName).to_string_lossy();
     let value = (lpValue != 0).then(|| ctx.memory.read_wstr(lpValue).to_string_lossy());
     super::env_set(&name, value);
@@ -1885,7 +1891,9 @@ pub(crate) fn rtl_unicode_string_to_integer(v: &str) -> i32 {
 /// Other programs aren't run: a failure (ERROR_FILE_NOT_FOUND, below 32).
 #[win32_derive::dllexport]
 pub fn WinExec(ctx: &mut Context, lpCmdLine: u32, _uCmdShow: u32) -> u32 {
-    log::warn!("WinExec({:?}): not run", ctx.memory.read_str(lpCmdLine));
+    let command = super::wide::astr(ctx, crate::Ptr::new(lpCmdLine));
+    log::warn!("WinExec({command:?}): not run");
+    crate::faked::faked!("kernel32", "WinExec: no other program is run");
     2
 }
 

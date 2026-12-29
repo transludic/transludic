@@ -7,8 +7,9 @@
 //! lists a group's blocks one by one, as Windows does (Wine lists the group as one block: a
 //! todo_wine in kernel32 tests heap.c 977-996).
 //!
-//! A group's blocks are laid out as the free list's (a 4-byte header at 4 mod 8, then the data):
-//! the group's data starts 8-aligned, block i's header at data + 4 + i * slot. The headers hold
+//! A group's blocks are laid out as the free list's (a 4-byte header, then the aligned data): the
+//! group's data is aligned too, block i's data at data + alignment + i * slot, its header just
+//! before. The headers hold
 //! the slot size; the size each block was allocated with is kept in the group (HeapSize).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +18,7 @@ use runtime::Memory;
 
 use crate::fxhash::FxHashMap;
 
-use super::{BINNED, Core, SLACK};
+use super::{BINNED, Core, Rounding};
 
 /// Blocks in a group (Wine: GROUP_BLOCK_COUNT, the bits of free_bits less GROUP_FLAG_FREE).
 pub(super) const GROUP_SLOTS: u32 = 31;
@@ -29,7 +30,7 @@ const LFH_MAX_BLOCK: u32 = 0x4000;
 const BIN_COUNT: usize = 0x81;
 
 pub(super) struct Group {
-    /// Each block's size with its header (a multiple of 8).
+    /// Each block's size with its header (a multiple of the heap's alignment).
     pub slot: u32,
     /// Bit i set: block i is free.
     pub free: u32,
@@ -44,14 +45,27 @@ pub(super) fn bit(i: u32) -> u32 {
 
 impl Group {
     /// The group's bytes from its data address (`backend_alloc`'s block).
-    pub fn bytes(&self) -> u32 {
-        GROUP_SLOTS.saturating_mul(self.slot).saturating_add(4)
+    fn bytes(&self, rounding: Rounding) -> u32 {
+        group_bytes(self.slot, rounding)
     }
 
     /// Block i's data address in the group at `g`.
-    pub fn block(&self, g: u32, i: u32) -> u32 {
-        g.wrapping_add(8).wrapping_add(i.wrapping_mul(self.slot))
+    fn block(&self, g: u32, i: u32, rounding: Rounding) -> u32 {
+        g.wrapping_add(rounding.align())
+            .wrapping_add(i.wrapping_mul(self.slot))
     }
+}
+
+/// The bytes a group of `slot`-byte blocks takes from its data address.
+fn group_bytes(slot: u32, rounding: Rounding) -> u32 {
+    GROUP_SLOTS
+        .saturating_mul(slot)
+        .saturating_add(header_offset(rounding))
+}
+
+/// Where the first block's header is in a group's data: just below the first aligned block.
+fn header_offset(rounding: Rounding) -> u32 {
+    rounding.align().wrapping_sub(4)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -196,7 +210,7 @@ impl Core {
     /// no group could be made).
     pub(super) fn lfh_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         let lfh = self.lfh.as_ref()?;
-        let slot = size.checked_add(4 + SLACK)? & !SLACK;
+        let slot = self.rounding.round_up(size)?;
         if slot > LFH_MAX_BLOCK {
             return None;
         }
@@ -210,10 +224,10 @@ impl Core {
         let g = match open {
             Some(g) => g,
             None => {
-                let g =
-                    self.backend_alloc(mem, GROUP_SLOTS.saturating_mul(slot).saturating_add(4))?;
+                let g = self.backend_alloc(mem, group_bytes(slot, self.rounding))?;
+                let first = g.wrapping_add(header_offset(self.rounding));
                 for i in 0..GROUP_SLOTS {
-                    mem.write::<u32>(g.wrapping_add(4).wrapping_add(i.wrapping_mul(slot)), slot);
+                    mem.write::<u32>(first.wrapping_add(i.wrapping_mul(slot)), slot);
                 }
                 let mut l = lfh.borrow_mut();
                 l.groups.insert(
@@ -236,7 +250,7 @@ impl Core {
             *s = size;
         }
         let full = group.free == 0;
-        let addr = group.block(g, i);
+        let addr = group.block(g, i, self.rounding);
         if full && let Some(s) = l.open.get_mut(&slot) {
             s.remove(&g);
         }
@@ -253,11 +267,11 @@ impl Core {
         }
         let l = self.lfh.as_ref()?.borrow();
         let (&g, group) = l.groups.range(..=addr).next_back()?;
-        if addr >= g.saturating_add(group.bytes()) {
+        if addr >= g.saturating_add(group.bytes(self.rounding)) {
             return None;
         }
         let off = addr.wrapping_sub(g);
-        let rel = off.checked_sub(8);
+        let rel = off.checked_sub(self.rounding.align());
         let i = rel
             .filter(|&r| r.checked_rem(group.slot) == Some(0))
             .and_then(|r| r.checked_div(group.slot));
@@ -341,8 +355,9 @@ impl Core {
             // The group's block headers read as freed: a stale HeapFree (or HeapSize...) of one
             // of its blocks then fails as a double free does, rather than freeing a block inside
             // the freed group (overlapping blocks, issue 1813).
+            let first = g.wrapping_add(header_offset(self.rounding));
             for i in 0..GROUP_SLOTS {
-                mem.write::<u32>(g.wrapping_add(4).wrapping_add(i.wrapping_mul(slot)), BINNED);
+                mem.write::<u32>(first.wrapping_add(i.wrapping_mul(slot)), BINNED);
             }
             let header = mem.read(g.wrapping_sub(4));
             self.backend_free(mem, g, header, None);
@@ -366,7 +381,7 @@ impl Core {
                 Some(group) => out.extend(
                     (0..GROUP_SLOTS)
                         .filter(|&i| group.free & bit(i) == 0)
-                        .map(|i| group.block(a, i)),
+                        .map(|i| group.block(a, i, self.rounding)),
                 ),
                 None => out.push(a),
             }

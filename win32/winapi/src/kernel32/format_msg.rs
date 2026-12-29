@@ -212,8 +212,12 @@ fn add_format(
             args.last = args.last.saturating_sub(1);
         }
         let v = args.get(ctx, nr, is_64);
-        vals.push(v & 0xffff_ffff);
-        vals.push(v >> 32);
+        if args.long_mode {
+            vals.push(v); // one 8-byte slot holds it whole
+        } else {
+            vals.push(v & 0xffff_ffff);
+            vals.push(v >> 32);
+        }
     } else if args.array.is_some() {
         vals.push(args.array_at(ctx, insert.saturating_sub(1)));
         args.last = args.last.max(insert);

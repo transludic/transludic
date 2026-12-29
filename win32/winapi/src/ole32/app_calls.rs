@@ -220,7 +220,7 @@ pub fn OleDuplicateData(ctx: &mut Context, hSrc: u32, cfFormat: u32, uiFlags: u3
     match cfFormat & 0xffff {
         CF_BITMAP => {
             // The last error stays as it was.
-            let error = crate::last_error::last_error();
+            let error = crate::last_error::read_last_error(ctx);
             let copy = crate::user32::CopyImage(ctx, hSrc, 0, 0, 0, 0);
             set_last_error(error);
             copy

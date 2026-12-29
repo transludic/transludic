@@ -17,10 +17,16 @@ pub fn set_last_error(code: u32) {
     LAST_ERROR_DIRTY.with(|d| d.set(true));
 }
 
-/// The address of the running thread's TEB LastErrorValue (32-bit code with a TEB).
+/// The address of the running thread's TEB LastErrorValue, None without a TEB: offset 0x68 of
+/// the TEB gs points at in 64-bit code, 0x34 of the one at fs in 32-bit code (winternl.h).
 fn teb_last_error(ctx: &Context) -> Option<u32> {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let gs = ctx.cpu64.regs.gs_base as u32;
+        return (gs != 0).then(|| gs.wrapping_add(0x68));
+    }
     let fs = ctx.cpu.regs.fs_base;
-    (fs != 0 && !ctx.cpu.long_mode()).then(|| fs.wrapping_add(0x34))
+    (fs != 0).then(|| fs.wrapping_add(0x34))
 }
 
 /// Copy an error set_last_error set to the TEB (after every builtin: lib.rs ucsnap).

@@ -489,7 +489,7 @@ pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32
     };
     // A TRUE leaves the last error as it was (w64_review1_wine_probe.txt), whatever failed on
     // the way: the unregistering with its callback running, a CompletionEvent that is no event.
-    let before = super::last_error();
+    let before = crate::last_error::read_last_error(ctx);
     if CompletionEvent == u32::MAX {
         // Not done: a callback runs on another thread.
         if !unregister(ctx, WaitHandle, 0) && crate::gil::threaded() {
