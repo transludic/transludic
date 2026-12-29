@@ -2066,7 +2066,7 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
     let long_mode = ctx.cpu.long_mode();
     let size = input_size(long_mode);
     // Where the union starts, and dwExtraInfo in MOUSEINPUT.
-    let (union_at, extra_at) = if long_mode { (8, 32) } else { (4, 24) };
+    let (union_at, extra_at): (u32, u32) = if long_mode { (8, 32) } else { (4, 24) };
     if cbSize as u32 != size || cInputs == 0 {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
