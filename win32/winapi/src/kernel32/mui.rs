@@ -28,7 +28,7 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 /// already-loaded module is looked at in memory, a DLL file on disk is read (image_file), and
 /// a builtin DLL has no MUI resource (Wine's carry none). Err: the error to set, as
 /// LoadLibraryEx's (a file that isn't there: ERROR_FILE_NOT_FOUND, resource.c 669-672).
-fn has_mui(ctx: &Context, path: &str) -> Result<bool, u32> {
+fn has_mui(ctx: &mut Context, path: &str) -> Result<bool, u32> {
     if super::image_file::datafile_missing(path) {
         return Err(ERROR_FILE_NOT_FOUND);
     }
