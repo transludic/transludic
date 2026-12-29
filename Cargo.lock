@@ -1335,7 +1335,6 @@ dependencies = [
  "host",
  "khronos-egl",
  "libc",
- "libm 0.2.16",
  "log",
  "naga",
  "png",
@@ -1441,6 +1440,7 @@ dependencies = [
  "winapi_dsound",
  "winapi_dx_legacy",
  "winapi_misc",
+ "winapi_msvcrt",
  "winapi_winmm",
 ]
 
@@ -1456,7 +1456,20 @@ dependencies = [
  "runtime",
  "win32-derive",
  "winapi 0.1.0",
+ "winapi_msvcrt",
  "zune-jpeg",
+]
+
+[[package]]
+name = "winapi_msvcrt"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "libm 0.2.16",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
 ]
 
 [[package]]

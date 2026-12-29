@@ -55,7 +55,7 @@ pub(crate) fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
-pub(crate) use super::cwd::current_dir_win;
+pub use super::cwd::current_dir_win;
 pub use super::cwd::{change_dir, set_current_dir};
 
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
@@ -135,7 +135,7 @@ pub(crate) struct FileSite {
 /// its real directories are made, and a whiteout masks the overlay's copy from then on.
 /// Err(5), ERROR_ACCESS_DENIED: `path` is a directory only the overlay has (see
 /// overlay_only_dir), never a real file made to mask it.
-pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::PathBuf, u32> {
+pub fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::PathBuf, u32> {
     resolve_for_write_undo(path, keep).map(|(p, _)| p)
 }
 
@@ -246,7 +246,7 @@ pub(crate) fn resolve_for_write_undo(
 /// directory without FILE_FLAG_BACKUP_SEMANTICS (Wine's kernel32 tests file.c test_CreateFile,
 /// the directory loop 4572-4601: 5 for every disposition, but TRUNCATE_EXISTING|GENERIC_READ's
 /// 87), never a real file masking it (issue 1268).
-pub(crate) fn overlay_only_dir(path: &str) -> bool {
+pub fn overlay_only_dir(path: &str) -> bool {
     if overlay().is_none() {
         return false;
     }
@@ -259,7 +259,7 @@ pub(crate) fn overlay_only_dir(path: &str) -> bool {
 /// file (overlaid or real) resolves as resolve_path does and isn't copied up, so a create that
 /// then fails on it (CREATE_NEW, _O_EXCL) changes nothing. Err(5): a directory only the overlay
 /// has (see overlay_only_dir).
-pub(crate) fn resolve_for_create(path: &str) -> Result<std::path::PathBuf, u32> {
+pub fn resolve_for_create(path: &str) -> Result<std::path::PathBuf, u32> {
     if overlay_only_dir(path) {
         return Err(5);
     }
@@ -1926,7 +1926,7 @@ pub(super) fn wait_io_clear(h: u32) {
 
 /// The kernel32 lock, once no I/O on handle `h` is in flight: synchronous handle I/O is
 /// serialized per handle while other handles proceed concurrently.
-pub(crate) fn lock_io(h: u32) -> super::Lock {
+pub fn lock_io(h: u32) -> super::Lock {
     lock_io_for(|_| Some(h))
 }
 
@@ -3196,7 +3196,7 @@ pub(super) fn dos_match(pattern: &str, name: &str) -> bool {
 }
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
-pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
+pub fn find_entries(pattern: &str) -> Vec<FindEntry> {
     if let Some(device) = super::k32file3::device_entries(pattern) {
         return device;
     }

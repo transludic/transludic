@@ -194,7 +194,7 @@ pub(super) fn unlink_resolved(
 /// file.c 342-348), else the host's answer; a deleted file is no longer read-only. msvcrt's
 /// remove and _unlink delete through it (Wine: dlls/msvcrt/file.c _wunlink calls DeleteFileW).
 /// `name` is a guest path; the answer is the host path the program saw deleted.
-pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
     use super::share::refuse;
     // No name is no path (kernel32 tests file.c 1880-1890, 1965-1969).
     if name.is_empty() {
@@ -248,7 +248,7 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
 /// CreateDirectory of guest path `name` over THESEUS_OVERLAY: a directory the merged view
 /// already has (in either layer) is ERROR_ALREADY_EXISTS; its real parents are made (they may
 /// exist only in the overlay). The answer is the real directory made.
-pub(crate) fn create_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn create_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf> {
     let site = super::file::resolve_site(name);
     if host::fs::exists(&site.real)
         || site.overlay.is_some()
@@ -265,7 +265,7 @@ pub(crate) fn create_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf
 /// be empty (ERROR_DIR_NOT_EMPTY); its real directory goes and, when the overlay has one too,
 /// the path is whited out (whiteout.rs), hiding all the overlay has under it. The shared
 /// overlay is never touched.
-pub(crate) fn remove_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn remove_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf> {
     let real = resolve_real(name);
     if super::file::overlay_dir_of(&real).is_none() {
         host::fs::remove_dir(&real)?;
@@ -305,7 +305,7 @@ fn remove_if_there(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Why `move_guest` failed.
-pub(crate) enum MoveError {
+pub enum MoveError {
     /// The target exists and wasn't to be replaced.
     Exists,
     /// The target is read-only.
@@ -344,7 +344,7 @@ pub(super) fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// copied to the target's real path, then its real copy removed and the source whited out; a
 /// target the overlay supplies is replaced in the real tree, its overlay copy masked by a
 /// whiteout. The answer: the host source and target, for notifications.
-pub(crate) fn move_guest(
+pub fn move_guest(
     from: &str,
     to: &str,
     replace: bool,

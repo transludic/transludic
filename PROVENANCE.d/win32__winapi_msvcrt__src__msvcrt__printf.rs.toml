@@ -1,5 +1,5 @@
-# win32/winapi/src/msvcrt/printf.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msvcrt/printf.rs"
+# win32/winapi_msvcrt/src/msvcrt/printf.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_msvcrt/src/msvcrt/printf.rs"
 class = "other-BSD-3-Clause"
 scope = "partial"
 functions = ["ujtoa", "format", "number", "float"]

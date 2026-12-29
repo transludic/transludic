@@ -280,10 +280,8 @@ fn read_only_marks_follow_their_files() {
             put_a(&mut ctx, c, b"c.tmp\0");
             put_a(&mut ctx, d, b"d.tmp\0");
             make(&mut ctx, a, 1);
-            // msvcrt: remove refuses it, rename moves its mark.
-            assert_eq!(crate::msvcrt::remove(&mut ctx, a), -1);
-            assert!(dir.join("a.tmp").exists());
-            assert_eq!(crate::msvcrt::rename(&mut ctx, a, b), 0);
+            // MoveFile moves the read-only mark (msvcrt remove/rename tested in winapi_msvcrt).
+            assert!(MoveFileA(&mut ctx, Ptr::new(a), Ptr::new(b)));
             assert!(ro(&mut ctx, b));
             make(&mut ctx, a, 0x80);
             assert!(!ro(&mut ctx, a));

@@ -1,5 +1,5 @@
-# win32/winapi/src/msvcrt/locale.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msvcrt/locale.rs"
+# win32/winapi_msvcrt/src/msvcrt/locale.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_msvcrt/src/msvcrt/locale.rs"
 class = "wine-data"
 scope = "partial"
 functions = []

@@ -15,6 +15,7 @@ doctest = false
 
 [dependencies]
 winapi = { path = "../winapi" }
+msvcrt_leaf = { package = "winapi_msvcrt", path = "../winapi_msvcrt" }
 envvar = { workspace = true }
 # version.rs: the resource names of a module image.
 exe = { workspace = true }
@@ -32,4 +33,4 @@ winapi = { path = "../winapi", features = ["test-util"] }
 
 [features]
 # The core's x64.
-x64 = ["winapi/x64"]
+x64 = ["winapi/x64", "msvcrt_leaf/x64"]

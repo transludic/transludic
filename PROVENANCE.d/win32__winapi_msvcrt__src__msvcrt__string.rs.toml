@@ -1,5 +1,5 @@
-# win32/winapi/src/msvcrt/string.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msvcrt/string.rs"
+# win32/winapi_msvcrt/src/msvcrt/string.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_msvcrt/src/msvcrt/string.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["strtok", "parse_int", "ERRLIST"]

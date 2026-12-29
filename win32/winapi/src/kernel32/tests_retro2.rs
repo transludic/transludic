@@ -93,48 +93,7 @@ fn search_handles_are_not_duplicated() {
     );
 }
 
-// provenance: clean (expected behaviour: Microsoft's DuplicateHandle docs, "the object is not
-// destroyed until each handle is closed"; the CRT's _close closes the descriptor's handle only)
-/// A file whose OS handle was duplicated survives the CRT's _close of its descriptor; the
-/// duplicate then closes once, and a close past it fails.
-#[test]
-fn crt_close_counts_duplicates() {
-    in_own_process(
-        concat!(module_path!(), "::crt_close_counts_duplicates"),
-        || {
-            let mut ctx = context();
-            let _dir = own_dir("dupcrt");
-            init_state(0x40_0000, 0..0);
-            // The CRT's descriptor table lives on the process heap.
-            lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
-            let me = GetCurrentProcess(&mut ctx);
-            put_a(&mut ctx, 0x2400, b"c.txt\0");
-            let fd = crate::msvcrt::_open(&mut ctx, 0x2400, 0x0102, 0x180); // O_RDWR|O_CREAT
-            assert!(fd >= 0);
-            let os = crate::msvcrt::_get_osfhandle(&mut ctx, fd);
-            assert!(DuplicateHandle(&mut ctx, me, os, me, 0x2500, 0, false, 2));
-            let dup = ctx.memory.read::<u32>(0x2500);
-            assert_ne!(dup, os);
-            assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
-            put_a(&mut ctx, 0x2600, b"z");
-            assert_ne!(
-                WriteFile(
-                    &mut ctx,
-                    dup,
-                    Ptr::new(0x2600),
-                    1,
-                    Ptr::new(0x2700),
-                    Ptr::new(0)
-                ),
-                0
-            );
-            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
-            set_last_error(0xdeadbeef);
-            assert!(!CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
-            assert_eq!(last_error(), 6);
-        },
-    );
-}
+// (crt_close_counts_duplicates moved to win32/winapi_msvcrt/src/kernel32_msvcrt_tests.rs)
 
 /// A C: root with `sub\a\` and `top.txt`, and a CD-ROM D: (`CD1\` with `disc.txt` and `DATA\`),
 /// made the current directory before kernel32 looks at it.

@@ -11,7 +11,7 @@ use runtime::Context;
 use super::*;
 use crate::test_util::in_own_process;
 
-const PROBE: &str = include_str!("../kernel32/testdata/locale_named.wine.txt");
+const PROBE: &str = include_str!("../../../winapi/src/kernel32/testdata/locale_named.wine.txt");
 
 #[track_caller]
 fn wine(line: &str) {

@@ -126,7 +126,7 @@ fn describe(ctx: &Context, record: u32) -> String {
 
 /// Outcome of nested exception dispatch (`dispatch_exception` / `dispatch_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DispatchResult {
+pub enum DispatchResult {
     /// A handler answered `ExceptionContinueExecution` with `Eip == ret` and `Esp == esp_after`:
     /// CONTEXT registers have been restored and the live compiled caller continues directly with
     /// no unwind or `ctx.redirect`.
@@ -183,7 +183,7 @@ fn prepare_dispatch(
 
 /// Run vectored handlers and the `fs:[0]` SEH chain nested on top of live compiled frames.
 /// Only a final non-local transfer returns `DispatchResult::Transfer(target)`.
-pub(crate) fn dispatch_exception(
+pub fn dispatch_exception(
     ctx: &mut Context,
     code: u32,
     flags: u32,

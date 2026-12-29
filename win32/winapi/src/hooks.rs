@@ -346,3 +346,87 @@ pub fn winmm_thread_exiting(thread_id: u32) {
         (h.thread_exiting)(thread_id);
     }
 }
+
+/// Reserved guest addresses owned by `winapi_msvcrt` (`cxx_eh.rs`, `rtti.rs`), kept in core so
+/// `reserved::BLOCKS` remains a `const` table without naming `msvcrt`.
+pub const CXX_AFTER_CATCH: u32 = 0xfafa_0003;
+pub const CXX_CATCH_NESTED_HANDLER: u32 = 0xfafa_0004;
+pub const TYPE_INFO_VECTOR_DTOR: u32 = 0xfafa_0005;
+
+/// Leaf-crate C runtime hooks registered by `winapi_msvcrt` (at startup via `winapi_facade`,
+/// and on first `msvcrt` use).
+struct MsvcrtHooks {
+    data_export: fn(&mut Context, &str) -> Option<u32>,
+    format_va: fn(&mut Context, &[u16], u32, bool) -> Result<Vec<u16>, ()>,
+    cxx_after_catch: runtime::ContFn,
+    cxx_catch_nested_handler: runtime::ContFn,
+    type_info_vector_dtor: runtime::ContFn,
+}
+
+static MSVCRT_HOOKS: OnceLock<MsvcrtHooks> = OnceLock::new();
+
+/// Install `msvcrt`'s data-export, printf format, and C++ EH/RTTI reserved-block callbacks.
+/// Idempotent.
+pub fn install_msvcrt(
+    data_export: fn(&mut Context, &str) -> Option<u32>,
+    format_va: fn(&mut Context, &[u16], u32, bool) -> Result<Vec<u16>, ()>,
+    cxx_after_catch: runtime::ContFn,
+    cxx_catch_nested_handler: runtime::ContFn,
+    type_info_vector_dtor: runtime::ContFn,
+) {
+    if MSVCRT_HOOKS.get().is_none() {
+        let _ = MSVCRT_HOOKS.set(MsvcrtHooks {
+            data_export,
+            format_va,
+            cxx_after_catch,
+            cxx_catch_nested_handler,
+            type_info_vector_dtor,
+        });
+    }
+}
+
+pub fn msvcrt_data_export(ctx: &mut Context, name: &str) -> Option<u32> {
+    MSVCRT_HOOKS.get().and_then(|h| (h.data_export)(ctx, name))
+}
+
+pub fn msvcrt_format_va(
+    ctx: &mut Context,
+    fmt: &[u16],
+    va_addr: u32,
+    wide_api: bool,
+) -> Result<Vec<u16>, ()> {
+    match MSVCRT_HOOKS.get() {
+        Some(h) => (h.format_va)(ctx, fmt, va_addr, wide_api),
+        None => Err(()),
+    }
+}
+
+fn msvcrt_hook_missing(what: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "hooks: msvcrt `{what}` called before winapi_msvcrt::register_hooks, aborting"
+    );
+    std::process::abort()
+}
+
+pub(crate) fn msvcrt_cxx_after_catch(ctx: &mut Context) -> runtime::Cont {
+    match MSVCRT_HOOKS.get() {
+        Some(h) => (h.cxx_after_catch)(ctx),
+        None => msvcrt_hook_missing("cxx_after_catch"),
+    }
+}
+
+pub(crate) fn msvcrt_cxx_catch_nested_handler(ctx: &mut Context) -> runtime::Cont {
+    match MSVCRT_HOOKS.get() {
+        Some(h) => (h.cxx_catch_nested_handler)(ctx),
+        None => msvcrt_hook_missing("cxx_catch_nested_handler"),
+    }
+}
+
+pub(crate) fn msvcrt_type_info_vector_dtor(ctx: &mut Context) -> runtime::Cont {
+    match MSVCRT_HOOKS.get() {
+        Some(h) => (h.type_info_vector_dtor)(ctx),
+        None => msvcrt_hook_missing("type_info_vector_dtor"),
+    }
+}

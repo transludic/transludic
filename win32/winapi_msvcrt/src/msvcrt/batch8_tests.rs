@@ -105,8 +105,7 @@ fn locale_exports_by_version() {
         let ver = version::msvcr_ver_of(dll);
         let mut line = format!("{dll}.dll loaded 1:");
         for n in names {
-            // Every name is a builtin; exported_in says which runtimes list it.
-            assert!(crate::export_kind(&format!("msvcrt::{n}")).is_some(), "{n}");
+            // Export listing in EXPORT_KINDS is checked by winapi_facade's msvcrt_facade_tests.
             line.push_str(&format!(" {n}={}", exported_in(n, ver) as i32));
         }
         wine(&line);

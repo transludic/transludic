@@ -4,7 +4,7 @@
 //! called at 1177 with L"%1!s! %2!s!", L"eaten", L"unused"). A topic module of its own.
 // provenance: wine-data dlls/kernel32/tests/format_msg.c (test expectations)
 
-use super::*;
+use crate::kernel32::*;
 use crate::test_util::{context, in_own_process};
 
 const FROM_STRING: u32 = 0x400;
@@ -31,6 +31,7 @@ fn va_list_args_stay_eaten_on_overflow() {
 }
 
 fn body() {
+    crate::register_hooks();
     let mut ctx = context();
     init_state(0x40_0000, 0..0);
     // A process heap in the 64 KB test memory, above the strings.

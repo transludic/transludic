@@ -30,7 +30,6 @@
 use runtime::Context;
 
 use super::{lock, set_last_error};
-use crate::msvcrt::printf;
 
 const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x100;
 const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x200;
@@ -243,8 +242,8 @@ fn add_format(
         }
     }
     fmt.push(0);
-    let mut pa = printf::Args::va_list(ctx, scratch);
-    let text = printf::format(ctx, &fmt, &mut pa, true).map_err(|_| Fail::Invalid)?;
+    let text =
+        crate::hooks::msvcrt_format_va(ctx, &fmt, scratch, true).map_err(|_| Fail::Invalid)?;
     // _snwprintf_s with count = room - 1: what doesn't fit (with its nul) overflows.
     if text.len() >= out.cap.saturating_sub(out.buf.len()) {
         return Err(Fail::Overflow);

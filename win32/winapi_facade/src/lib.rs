@@ -20,6 +20,8 @@ pub use misc::{
     shlwapi_stream, tapi32, urlmon, uxtheme, version, wininet, winspool, wintrust, wmvcore,
     wnaspi32, wtsapi32, x3daudio1_1, xinput1_3, xinput1_4,
 };
+// win32/winapi_msvcrt: msvcrt (crate split X5).
+pub use msvcrt_leaf::msvcrt;
 // win32/winapi_winmm: winmm (crate split X5).
 pub use winapi_core::*;
 pub use winmm_leaf::winmm;
@@ -31,6 +33,7 @@ pub fn install_leaf_hooks() {
     ONCE.call_once(|| {
         dsound_leaf::register_hooks();
         dx_legacy::register_hooks();
+        msvcrt_leaf::register_hooks();
         winmm_leaf::register_hooks();
     });
 }
@@ -714,6 +717,18 @@ mod wtrace_replay {
             include_str!("../../winapi/tests/wtrace/winmm.json"),
         );
     }
+
+    /// The msvcrt fixture: msvcrt is winapi_msvcrt's, not in the core's table.
+    #[test]
+    fn msvcrt() {
+        crate::install_leaf_hooks();
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::msvcrt"),
+            "msvcrt",
+            include_str!("../../winapi/tests/wtrace/msvcrt.json"),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1199,5 +1214,36 @@ mod leaf_integration_tests {
             &[("THESEUS_THREADS", "turn"), ("THESEUS_STRICT_LOCKS", "1")],
             || run_h101_flip_timer_ddraw_test(false),
         );
+    }
+}
+
+#[cfg(test)]
+mod msvcrt_facade_tests {
+    /// Each mangled msvcrt export is listed in EXPORT_KINDS (moved from batch5_tests).
+    #[test]
+    fn mangled_exports_are_listed() {
+        for (_, rust) in crate::msvcrt::MANGLED_EXPORTS {
+            assert!(
+                crate::export_kind(&format!("msvcrt::{rust}")).is_some(),
+                "no builtin msvcrt::{rust}"
+            );
+        }
+        assert!(crate::export_kind("msvcrt::_CxxThrowException").is_some());
+    }
+
+    /// Locale version exports are listed in EXPORT_KINDS (moved from batch8_tests).
+    #[test]
+    fn locale_exports_are_listed() {
+        for n in [
+            "_get_current_locale",
+            "_free_locale",
+            "__get_current_locale",
+            "__free_locale",
+            "___lc_handle_func",
+            "__lconv_init",
+            "localeconv",
+        ] {
+            assert!(crate::export_kind(&format!("msvcrt::{n}")).is_some(), "{n}");
+        }
     }
 }

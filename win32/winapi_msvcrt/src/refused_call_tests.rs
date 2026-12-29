@@ -156,6 +156,7 @@ fn run(
 ) -> Ran {
     MET.set(met);
     VERDICT.set(verdict);
+    crate::register_hooks();
     runtime::interp_api::set_heap_code(true);
     runtime::interrupt::set_max_depth(BOUND);
     let mut ctx = context_with(0x20000);

@@ -178,41 +178,7 @@ use crate::kernel32;
 
 /// msvcrt's variables (data exports): their import slots hold the variable's address (see
 /// crate::data_imports).
-pub const DATA_EXPORTS: &[&str] = &[
-    // msvcrt's classes' vtables (rtti.rs).
-    // provenance-begin: wine-data/fact dlls/msvcrt/msvcrt.spec (export names)
-    "??_7exception@@6B@",
-    "??_7bad_typeid@@6B@",
-    "??_7bad_cast@@6B@",
-    "??_7__non_rtti_object@@6B@",
-    // provenance-end
-    "_acmdln",
-    "_wcmdln",
-    "__initenv",
-    "_environ",
-    "__winitenv",
-    "_wenviron",
-    "_daylight",
-    "_timezone",
-    "_dstbias",
-    "_tzname",
-    "__argc",
-    "__argv",
-    "_fmode",
-    "_commode",
-    "_sys_nerr",
-    "_sys_errlist",
-    "_iob",
-    "__pioinfo",
-    "_adjust_fdiv",
-    "__mb_cur_max",
-    "_pctype",
-    "_mbctype",
-    "_osver",
-    "_winmajor",
-    "_winminor",
-    "_winver",
-];
+pub use crate::data_imports::MSVCRT_DATA_EXPORTS as DATA_EXPORTS;
 
 /// Host-side C runtime state, for the whole process.
 #[derive(Default)]
@@ -267,7 +233,10 @@ struct State {
     mbctype_cp: u32,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+    crate::register_hooks();
+    Mutex::new(State::default())
+});
 
 /// The C runtime's host state. Never held while guest code runs (callbacks): the guest may
 /// call back into msvcrt.
@@ -419,6 +388,7 @@ fn call_cdecl(ctx: &mut Context, f: u32, args: &[u32]) -> i32 {
 /// The storage of a data export, allocated and initialized the first time a module imports
 /// it. None if msvcrt has no such variable.
 pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
+    crate::register_hooks();
     let ps = ptr_size(ctx);
     if let Some(vt) = rtti::vtable_export(ctx, name) {
         return Some(vt);

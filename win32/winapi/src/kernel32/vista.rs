@@ -1467,7 +1467,7 @@ const TEMP_DIR: &str = "C:\\TEMP\\";
 /// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
 /// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
 /// GetTempPath's directory ("C:\\TEMP\\"), made if missing: what Windows' TMP and TEMP name.
-pub(crate) fn temp_dir() -> &'static str {
+pub fn temp_dir() -> &'static str {
     ensure_temp_dir();
     TEMP_DIR
 }
@@ -1598,7 +1598,7 @@ static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 // MAX_PATH - 14 fails (ERROR_BUFFER_OVERFLOW; Wine copies it into a MAX_PATH buffer unchecked),
 // and when no file could be made (another error, or every number taken: ERROR_FILE_EXISTS) the
 // call fails with 0, where Wine returns the number of a name it didn't create.
-pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+pub fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
     if dir.len() > 260 - 14 {
         set_last_error(ERROR_BUFFER_OVERFLOW);
         return (String::new(), 0);

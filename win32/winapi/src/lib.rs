@@ -57,7 +57,7 @@ pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dim;
-mod data_imports;
+pub mod data_imports;
 pub mod ddraw;
 pub mod dllexport;
 pub mod dxdiagn;
@@ -90,7 +90,6 @@ pub mod memstat;
 // The program's translated modules (program.rs loads them; kernel32 and others look them up).
 pub mod modules;
 pub mod msimg32;
-pub mod msvcrt;
 pub mod ntdll;
 pub mod ole32;
 /// The compound file format (structured storage's container), from [MS-CFB].
@@ -111,8 +110,6 @@ pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
-#[cfg(test)]
-mod refused_call_tests;
 pub mod region;
 #[cfg(target_os = "linux")]
 pub mod replay;
@@ -480,7 +477,7 @@ pub(crate) use stub;
 /// 64-bit code's stack pointer (the low half: guest memory is below 4 GB). Only for
 /// `ctx.cpu.long_mode()`, which is never true without the x64 feature.
 #[inline(always)]
-pub(crate) fn rsp(ctx: &Context) -> u32 {
+pub fn rsp(ctx: &Context) -> u32 {
     #[cfg(feature = "x64")]
     return ctx.cpu64.regs.rsp as u32;
     #[cfg(not(feature = "x64"))]

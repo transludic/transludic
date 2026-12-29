@@ -1,0 +1,30 @@
+# C runtime leaf crate (`msvcrt`), split out of win32/winapi so edits here rebuild this crate
+# instead of the core (deusex-web traces/crate-split-map.md step X5; traces/winsplit/DESIGN.md).
+# Users depend on win32/winapi_facade, which re-exports `msvcrt` as `winapi::msvcrt`.
+[package]
+name = "winapi_msvcrt"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name, as winapi_d3dx9, winapi_dsound, winapi_dx_legacy, winapi_misc, and
+# winapi_winmm: module_path!() stays "winapi::msvcrt::...".
+name = "winapi"
+# No doctests: rustdoc would get two crates named `winapi` (E0464).
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi" }
+# The Rust port of musl's libm (msvcrt's math), vendored in third_party/libm (MIT).
+libm = { path = "../../third_party/libm" }
+host = { workspace = true }
+log = { workspace = true }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+
+[dev-dependencies]
+winapi = { path = "../winapi", features = ["test-util"] }
+
+[features]
+x64 = ["winapi/x64"]
+test-util = ["winapi/test-util"]

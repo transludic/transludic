@@ -1290,15 +1290,6 @@ fn replay_test_with(test: &str, f: impl FnOnce()) {
 }
 
 #[test]
-fn msvcrt() {
-    replay_test(
-        concat!(module_path!(), "::msvcrt"),
-        "msvcrt",
-        include_str!("../tests/wtrace/msvcrt.json"),
-    );
-}
-
-#[test]
 fn kernel32() {
     replay_test(
         concat!(module_path!(), "::kernel32"),

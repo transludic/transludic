@@ -1,5 +1,5 @@
-# win32/winapi/src/msvcrt/undname.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msvcrt/undname.rs"
+# win32/winapi_msvcrt/src/msvcrt/undname.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_msvcrt/src/msvcrt/undname.rs"
 class = "other-Apache-2.0-WITH-LLVM-exception"
 scope = "file"
 functions = []

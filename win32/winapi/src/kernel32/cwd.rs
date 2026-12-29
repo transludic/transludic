@@ -280,7 +280,7 @@ pub fn change_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// The current directory as a Windows path ("C:\" for a host directory outside the C: root).
-pub(crate) fn current_dir_win() -> String {
+pub fn current_dir_win() -> String {
     match current() {
         Cwd::Drive { letter, comps, .. } => format!("{}:\\{}", letter as char, comps.join("\\")),
         Cwd::Host(_) => "C:\\".to_string(),

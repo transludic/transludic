@@ -44,7 +44,7 @@ const TI_MANGLED_TEXT: u32 = 9;
 /// type_info's vector deleting destructor, the one entry of its vtable: msvcrt doesn't export
 /// it (Wine: cxx.h CREATE_TYPE_INFO_VTABLE type_info_vector_dtor), so it lives at a marker
 /// address as kernel32's SEH continuations do (program.rs).
-pub const TYPE_INFO_VECTOR_DTOR: u32 = 0xfafa_0005;
+pub use crate::hooks::TYPE_INFO_VECTOR_DTOR;
 
 fn rd(ctx: &Context, addr: u32) -> Option<u32> {
     guest::bytes(&ctx.memory, addr, 4)
@@ -282,6 +282,7 @@ fn classes(ctx: &mut Context) -> Classes {
     // descriptor points at it.
     let locator = rtti_locator(ctx, &data, Class::TypeInfo);
     let vt = super::galloc(ctx, 8);
+    crate::register_hooks();
     fill(ctx, vt, &[(0, locator), (4, TYPE_INFO_VECTOR_DTOR)]);
     let type_info_vtable = vt.wrapping_add(4);
     for class in Class::ALL {

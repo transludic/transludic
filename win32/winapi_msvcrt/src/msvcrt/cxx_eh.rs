@@ -58,9 +58,9 @@ const TRYLEVEL_END: i32 = -1;
 const RECORD_SIZE: u32 = 80;
 
 /// Where a catch block returns to (see the module comment).
-pub const CXX_AFTER_CATCH: u32 = 0xfafa_0003;
+pub use crate::hooks::CXX_AFTER_CATCH;
 /// The handler of the frame registered around a running catch block.
-pub const CXX_CATCH_NESTED_HANDLER: u32 = 0xfafa_0004;
+pub use crate::hooks::CXX_CATCH_NESTED_HANDLER;
 
 // catch_func_nested_frame, as laid out on the guest stack below a running catch block:
 // the registration (prev, handler), then Wine's fields, then the cxx_frame_info's record and
@@ -514,6 +514,7 @@ fn call_catch_block(
             frame.wrapping_add(12)
         );
         // The frame for nested exceptions, then the call.
+        crate::register_hooks();
         let head = chain_head(ctx);
         for (o, v) in [
             (0, head),

@@ -8,7 +8,7 @@ use crate::{
 
 /// Call the program's `f` with pointer-sized arguments: 64-bit code gets all 8 bytes of each,
 /// 32-bit code the low 4. The result is eax (rax's low half).
-pub(crate) fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]) -> u32 {
+pub fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]) -> u32 {
     #[cfg(feature = "x64")]
     if ctx.cpu.long_mode() {
         ctx.call_x64(f, args);
@@ -277,6 +277,12 @@ fn stop_terminated() {
 #[cfg(any(test, feature = "test-util"))]
 pub(super) static FAIL_SPAWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Tests (including split-out leaf crates): force thread spawning to fail.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_fail_spawn(fail: bool) {
+    FAIL_SPAWN.store(fail, std::sync::atomic::Ordering::Relaxed);
+}
 
 const CREATE_SUSPENDED: u32 = 4;
 const STILL_ACTIVE: u32 = 259;

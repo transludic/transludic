@@ -145,29 +145,6 @@ fn renaming_onto_an_overlay_file_replaces_it_in_the_real_tree() {
 
 // provenance: clean (expected behaviour: Wine 12 dlls/msvcrt/file.c _wrename renames through
 // MoveFileExW)
-/// Bug 2: msvcrt's rename of an overlay file behaves as MoveFile: copied, the source whited out,
-/// the overlay untouched.
-#[test]
-fn crt_rename_of_an_overlay_file() {
-    in_own_process(
-        concat!(module_path!(), "::crt_rename_of_an_overlay_file"),
-        || {
-            let root = tree("crtmv", &[], &[("a.sav", b"overlay")]);
-            let mut ctx = context();
-            init_state(0x40_0000, 0..0);
-            put_a(&mut ctx, 0x2000, b"Save\\a.sav\0");
-            put_a(&mut ctx, 0x2100, b"Save\\c.sav\0");
-            assert_eq!(crate::msvcrt::rename(&mut ctx, 0x2000, 0x2100), 0);
-            assert_eq!(guest_bytes("Save\\c.sav").unwrap(), b"overlay");
-            assert_eq!(guest_bytes("Save\\a.sav"), None);
-            assert_eq!(
-                std::fs::read(root.join("ov/Save/a.sav")).unwrap(),
-                b"overlay"
-            );
-        },
-    );
-}
-
 // provenance: clean (expected behaviour: a deletion survives a restart, as on a real disk)
 /// Bug 3: the saved list is whole and normalised: a hand-edited line ("Save\X.SAV") is read as
 /// the same key, no temporary file is left, and a second deletion keeps the first.

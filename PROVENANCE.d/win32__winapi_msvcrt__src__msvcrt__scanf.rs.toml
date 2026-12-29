@@ -1,5 +1,5 @@
-# win32/winapi/src/msvcrt/scanf.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msvcrt/scanf.rs"
+# win32/winapi_msvcrt/src/msvcrt/scanf.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_msvcrt/src/msvcrt/scanf.rs"
 class = "other-BSD-3-Clause"
 scope = "partial"
 functions = ["parseint_fsm", "parseint", "scanset", "scan"]

@@ -1,5 +1,5 @@
-# win32/winapi/src/msvcrt/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msvcrt/time.rs"
+# win32/winapi_msvcrt/src/msvcrt/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_msvcrt/src/msvcrt/time.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["civil", "days_from_civil", "asctime"]

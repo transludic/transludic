@@ -37,10 +37,6 @@ fn mangled_names_match_tc_and_are_unique() {
     for (mangled, rust) in MANGLED_EXPORTS {
         assert_eq!(rust_name(mangled), *rust, "{mangled}");
         assert!(seen.insert(*rust), "two mangled names map to {rust}");
-        assert!(
-            crate::export_kind(&format!("msvcrt::{rust}")).is_some(),
-            "no builtin msvcrt::{rust}"
-        );
     }
 }
 
@@ -177,9 +173,8 @@ fn cxx_throw_exception_record() {
             ctx.memory.write::<u32>(esp + 4, object);
             ctx.memory.write::<u32>(esp + 8, ty);
             ctx.cpu.regs.eip_context = 0x40_1000;
-            // pe-interp binds imports through winapi's builtin table (issue 0581): the raw
-            // builtin must be listed there, as RaiseException is.
-            assert!(crate::export_kind("msvcrt::_CxxThrowException").is_some());
+            // pe-interp binds imports through winapi's builtin table (issue 0581):
+            // msvcrt::_CxxThrowException is checked in winapi_facade's msvcrt_facade_tests.
             assert!(crate::export_kind("kernel32::RaiseException").is_some());
             let got = std::rc::Rc::new(std::cell::RefCell::new(None));
             let g = got.clone();
