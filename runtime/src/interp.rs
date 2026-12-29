@@ -42,10 +42,18 @@ use crate::{Context, FuncFn};
 
 #[path = "interp_isa.rs"]
 mod isa;
+#[cfg(feature = "x64")]
+#[path = "interp_isa64.rs"]
+mod isa64;
+#[cfg(feature = "x64")]
+#[path = "interp64.rs"]
+mod loop64;
 mod origin;
 mod real;
 mod steppable;
 pub use isa::Flow;
+#[cfg(feature = "x64")]
+pub use loop64::{install_interp64, run64};
 pub use origin::{keep_code_range, keep_image};
 pub use real::{RealHost, run_real, run_real_miss};
 use steppable::absent;
@@ -316,7 +324,7 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
 }
 
 /// What runs 64-bit code that isn't translated (pe-interp installs one: the processor itself,
-/// src/direct.rs; later an interpreter). Without one, `accepts` refuses 64-bit code.
+/// src/direct.rs, or interp64.rs). Without one, `accepts` refuses 64-bit code.
 pub struct Engine64 {
     /// `run`'s contract: run from an address, with the registers in `ctx.cpu64`, and return the
     /// address the program goes on at. The program's null pages must fault, not read as zeros:
@@ -911,6 +919,8 @@ thread_local! {
 }
 
 fn clear_blocks() {
+    #[cfg(feature = "x64")]
+    loop64::clear();
     BLOCKS.with(|c| c.borrow_mut().clear());
     CACHE_BYTES.set(0);
 }
@@ -959,8 +969,12 @@ fn cache_budget_stats(budget: usize) -> (usize, u64) {
 }
 
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
+    decode_as::<32>(ctx, pc)
+}
+
+fn decode_as<const BITS: u32>(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
     let bytes = ctx.memory.read::<[u8; 15]>(pc);
-    let mut d = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE);
+    let mut d = Decoder::with_ip(BITS, &bytes, pc as u64, DecoderOptions::NONE);
     (d.decode(), bytes)
 }
 
@@ -975,16 +989,25 @@ const FLAGS: u32 =
 /// counts as reading them, and so does code past the end of memory. Following jumps matters at
 /// the head of a short loop, whose `dec`/`inc` leaves CF to be seen at the branch, and which
 /// may be the loop's one entry.
-fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
+fn exit_ok(ctx: &Context, pc: u32) -> bool {
+    flags_dead::<32>(ctx, pc)
+}
+
+/// `exit_ok` for code of either width.
+fn flags_dead<const BITS: u32>(ctx: &Context, mut pc: u32) -> bool {
     // Jump targets to go on at, with the flags written on the way, and those done.
     let (mut paths, mut done): (Vec<(u32, u32)>, Vec<(u32, u32)>) = Default::default();
     let mut written = 0;
+    let near = match BITS {
+        64 => OpKind::NearBranch64,
+        _ => OpKind::NearBranch32,
+    };
     for _ in 0..64 {
         // A jump goes anywhere, and on wasm a read past the end traps.
         if crate::fold(pc) as u64 + 16 > ctx.memory.bytes.len() as u64 {
             return false;
         }
-        let (i, _) = decode_at(ctx, pc);
+        let (i, _) = decode_as::<BITS>(ctx, pc);
         if i.is_invalid() || i.rflags_read() & FLAGS & !written != 0 {
             return false;
         }
@@ -998,12 +1021,12 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
                     continue;
                 }
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => {}
-                FlowControl::ConditionalBranch if i.op0_kind() == OpKind::NearBranch32 => {
-                    paths.push((i.near_branch32(), written));
+                FlowControl::ConditionalBranch if i.op0_kind() == near => {
+                    paths.push((i.near_branch_target() as u32, written));
                     paths.push((i.next_ip32(), written));
                 }
-                FlowControl::UnconditionalBranch if i.op0_kind() == OpKind::NearBranch32 => {
-                    paths.push((i.near_branch32(), written));
+                FlowControl::UnconditionalBranch if i.op0_kind() == near => {
+                    paths.push((i.near_branch_target() as u32, written));
                 }
                 _ => return false,
             }
@@ -1042,9 +1065,11 @@ fn count_may_be_zero(i: &Instruction) -> bool {
             Mnemonic::Cmpsb
                 | Mnemonic::Cmpsw
                 | Mnemonic::Cmpsd
+                | Mnemonic::Cmpsq
                 | Mnemonic::Scasb
                 | Mnemonic::Scasw
                 | Mnemonic::Scasd
+                | Mnemonic::Scasq
         )
     {
         return true;
@@ -1076,10 +1101,15 @@ fn count_may_be_zero(i: &Instruction) -> bool {
 
 /// What the translation has at `pc` (`EXIT_*`).
 fn exit_at(ctx: &Context, pc: u32) -> u8 {
+    exit_of::<32>(ctx, pc)
+}
+
+/// `exit_at` for code of either width.
+fn exit_of<const BITS: u32>(ctx: &Context, pc: u32) -> u8 {
     // Not lookup_func: its cache also holds the interpreter's own entries (dispatch_slow).
     if !translated_at(ctx, pc) {
         EXIT_NONE
-    } else if exit_ok(ctx, pc) {
+    } else if flags_dead::<BITS>(ctx, pc) {
         EXIT_OK
     } else {
         EXIT_FLAGS

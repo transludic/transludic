@@ -70,6 +70,8 @@ pub mod interp_api {
     };
     #[cfg(test)]
     pub use crate::interp::{FLAGS_WORD, StepWords, step_words};
+    #[cfg(feature = "x64")]
+    pub use crate::interp::{install_interp64, run64};
 }
 pub use codemap::{CodeMap, CodeTable, IrBodies};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
@@ -131,6 +133,8 @@ pub use fault::{
     set_illegal_instruction_hook, set_trap64_hook,
 };
 pub use flags::{FlagSet, Flags, LFlags};
+#[cfg(feature = "x64")]
+pub use fpu::ldmxcsr_at;
 pub use fpu::{
     FPU, FakedFn, MXCSR_MASK, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow,
     fpu_stack_underflow, ldmxcsr, set_faked,

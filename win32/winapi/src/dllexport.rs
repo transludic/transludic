@@ -221,6 +221,9 @@ impl From<Iptr> for ABIReturn {
 }
 
 pub trait FromABIParam: Sized {
+    /// Whether `from_abi64` keeps all 8 bytes of the slot.
+    const WHOLE: bool = false;
+
     /// From a 32-bit program's 4 bytes.
     fn from_abi(val: u32) -> Self;
 
@@ -232,6 +235,8 @@ pub trait FromABIParam: Sized {
 }
 
 impl FromABIParam for Uptr {
+    const WHOLE: bool = true;
+
     fn from_abi(val: u32) -> Self {
         val.into()
     }
@@ -242,6 +247,8 @@ impl FromABIParam for Uptr {
 }
 
 impl FromABIParam for Iptr {
+    const WHOLE: bool = true;
+
     fn from_abi(val: u32) -> Self {
         (val as i32).into()
     }

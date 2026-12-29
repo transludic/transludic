@@ -812,6 +812,10 @@ fn thread_name(ctx: &Context, count: u32, args: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// What dllexport makes for the others: of all four arguments it takes 32 bits.
+#[cfg(feature = "x64")]
+pub const RaiseException_CUT64: u32 = 0b1111;
+
 /// RaiseException for a 64-bit program, written by hand like the 32-bit one: rcx = code, edx =
 /// flags, r8d = count, r9 = arguments. Only the thread-naming exception returns (its documented
 /// use is in an empty __except, so going on after the call is what the program sees); there is

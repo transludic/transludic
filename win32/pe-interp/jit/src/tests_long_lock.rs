@@ -12,7 +12,7 @@ use runtime::Context;
 
 /// Locked `add`, `sub`, `and`, `or`, `xor` in 8/16/32/64-bit sizes (register and immediate
 /// sources, plus edge values 0, -1, INT_MIN, INT_MAX).
-fn locked_alu() -> Vec<Case> {
+pub(crate) fn locked_alu() -> Vec<Case> {
     vec![
         case("lock add reg 8/16/32/64", |a, l| {
             a.mov(rsi, l.data + 0x100)?;
@@ -114,7 +114,7 @@ fn locked_alu() -> Vec<Case> {
 
 /// `lock inc`, `lock dec` (preserving CF), `lock not` (preserving ALL flags), and `lock neg`
 /// (exact CF/OF/ZF/SF/PF on 0, 1, -1, INT_MIN, INT_MAX) in 8/16/32/64-bit sizes.
-fn locked_unary() -> Vec<Case> {
+pub(crate) fn locked_unary() -> Vec<Case> {
     vec![
         case("lock inc preserves CF=0 and CF=1 (8/16/32/64)", |a, l| {
             a.mov(rsi, l.data + 0x100)?;
@@ -230,7 +230,7 @@ fn locked_unary() -> Vec<Case> {
 /// `lock xadd` and plain `xadd` across 8/16/32/64-bit, including 32-bit zero extension, 8/16-bit
 /// upper-bit preservation, high-byte `ah`/`bh`, same-register aliasing, and base-register
 /// aliasing (`[rax], eax` / `[rax], rax`).
-fn xadd_cases() -> Vec<Case> {
+pub(crate) fn xadd_cases() -> Vec<Case> {
     vec![
         case("lock xadd 8/16/32/64 and upper bits", |a, l| {
             a.mov(rsi, l.data + 0x100)?;
@@ -276,7 +276,7 @@ fn xadd_cases() -> Vec<Case> {
 
 /// `lock bts`, `lock btr`, `lock btc` in 16/32/64-bit sizes with both immediate bit offsets and
 /// signed register bit offsets (0, 1, width-1, width, width+3, -1, -17, -65).
-fn locked_bits() -> Vec<Case> {
+pub(crate) fn locked_bits() -> Vec<Case> {
     vec![
         case("lock bts/btr/btc imm8 16/32/64", |a, l| {
             a.mov(rsi, l.data + 0x100)?;
@@ -365,7 +365,7 @@ fn locked_bits() -> Vec<Case> {
 }
 
 /// `prefetch*` lowered as no-ops (registers, flags and memory untouched).
-fn prefetches() -> Vec<Case> {
+pub(crate) fn prefetches() -> Vec<Case> {
     vec![case("prefetch* are no-ops", |a, l| {
         a.mov(rsi, l.data + 0x100)?;
         a.cmp(r14, r15)?;
@@ -408,7 +408,7 @@ fn prefetch_cases() {
 /// One locked instruction per case (preceded by `cmp r14, r15` so every modified and untouched
 /// flag is compared directly against the processor) across 8, 16, 32 and 64 bits, including
 /// `inc`/`dec` CF preservation at 8/16/32 bits and `bts`/`btr`/`btc` ZF preservation (H517).
-fn locked_width_flags() -> Vec<Case> {
+pub(crate) fn locked_width_flags() -> Vec<Case> {
     let mut v: Vec<Case> = Vec::new();
     let mut add = |name: &str, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
         v.push(case(name, move |a, l| {
@@ -551,7 +551,7 @@ fn locked_width_flags() -> Vec<Case> {
 
 /// Locked operands with 67h 32-bit addressing, SIB scaled index, RIP-relative + immediate, and
 /// misaligned 8-byte locked accesses (H517).
-fn locked_addressing() -> Vec<Case> {
+pub(crate) fn locked_addressing() -> Vec<Case> {
     let rip_imm = |code: Code, disp: u64, imm: u64, kind: OpKind| {
         let mut i = Instruction::default();
         i.set_code(code);

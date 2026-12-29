@@ -11,6 +11,7 @@ edition = "2024"
 [dependencies]
 envvar = { path = "../../envvar" }
 exe = { path = "../../exe" }
+host = { path = "../../host" }
 log = "0.4"
 runtime = { path = "../../runtime" }
 # The facade over winapi's crates (win32/winapi_facade), named `winapi` as before.
@@ -19,12 +20,16 @@ libc = "0.2"
 # The wasm JIT (feature `jit`; deusex-web traces/jit-NOTES.md).
 theseus-jit = { path = "jit", optional = true }
 
+[dev-dependencies]
+# Functions in the driver's place (tests_review_calls64.rs).
+vk_host = { path = "../vk_host" }
+
 [features]
 # The runtime's x64 feature: the XMM registers, so the interpreter runs SSE (programs tc
 # translates with --sse, e.g. Halo), cpuid reports SSE2 (cpuid_sse2), and winapi binds data
 # imports (msvcrt's _acmdln...). On by default; --no-default-features for a Pentium II cpuid.
 default = ["x64", "guest-2g"]
-x64 = ["winapi/x64", "runtime/x64"]
+x64 = ["winapi/x64", "winapi/vulkan", "runtime/x64"]
 # A 2 GB guest (native only): games' address spaces past 1 GB (Halo's static data alone is
 # 1.2 GB). Untouched pages cost nothing.
 guest-2g = ["runtime/guest-2g"]
@@ -48,4 +53,11 @@ debug = true
 # +0.9% HBM main-thread instructions. In one unit it is always inlined. Guard: deusex-web
 # tools/jit_inline_check.sh. This workspace is pe-interp's own root, so the setting applies here.
 [profile.release.package.theseus-jit]
+codegen-units = 1
+
+# One codegen unit for the runtime (issue 3573), for the same reason: in 16, any module added to it
+# moves the interpreter's loop to another unit, where it gets other registers. The 64-bit
+# interpreter's two modules alone cost the 32-bit programs +0.3 to +0.5% instructions; in one unit
+# they cost nothing, and those programs need 1.2 to 2.2% fewer than in 16.
+[profile.release.package.runtime]
 codegen-units = 1

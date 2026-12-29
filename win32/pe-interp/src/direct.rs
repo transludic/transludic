@@ -160,21 +160,6 @@ const LEAVE_PAGE: u32 = 0xfae0_0000;
 const STUB_SIZE: usize = 16;
 const FOUR_GIB: usize = 1 << 32;
 
-/// Functions that need to stop a thread in the program's code, to walk its frames or read its
-/// registers, or to protect pages (`refuse` lets the harmless calls of VirtualAlloc and VirtualProtect pass).
-const REFUSED: &[&str] = &[
-    "kernel32::GetThreadContext",
-    "kernel32::RtlAddFunctionTable",
-    "kernel32::RtlCaptureContext",
-    "kernel32::RtlLookupFunctionEntry",
-    "kernel32::RtlUnwind",
-    "kernel32::RtlVirtualUnwind",
-    "kernel32::SuspendThread",
-    "kernel32::TerminateThread",
-    "kernel32::VirtualAllocEx",
-    "ntdll::NtAllocateVirtualMemory",
-];
-
 fn stop(why: &str) -> ! {
     eprintln!("pe-interp: a 64-bit program can't run here: {why}");
     std::process::exit(2);
@@ -197,15 +182,16 @@ pub fn install(stubs: Vec<u32>) {
     if !ok || !winapi::program::set_memory_hooks(allocate, guarded) {
         stop("another engine is installed");
     }
+    winapi::vulkan_1::host_addresses();
 }
 
 /// The guest memory at the program's own addresses and at a high alias, ours.
 fn allocate(size: usize) -> Memory<'static> {
     match Memory::try_leak_new_zero_base(size) {
         Ok(mut m) => {
-            ALIAS.store(m.alias_ptr() as usize, Ordering::Relaxed);
-            // Our functions go through the alias (memory.rs), whose first 64 KiB `guarded`
-            // closes: a small bad pointer faults there as it does in the program.
+            // Our functions go through the alias (memory.rs), whose first 64 KiB
+            // `close_low_memory` closes: a small bad pointer faults there as it does in the
+            // program.
             m.disable_zero_base();
             m
         }
@@ -232,11 +218,7 @@ fn guarded(memory: &Memory) {
         FOUR_GIB + runtime::NATIVE_GUARD - size,
         libc::PROT_NONE,
     );
-    protect(
-        ALIAS.load(Ordering::Relaxed),
-        runtime::ZERO_BASE_MIN,
-        libc::PROT_NONE,
-    );
+    close_low_memory(memory);
 
     let leave = theseus_direct64_leave as *const () as u64;
     let mut jump = vec![0xff, 0x25, 0, 0, 0, 0]; // jmp [rip+0]
@@ -253,7 +235,34 @@ fn guarded(memory: &Memory) {
         vec![0xeb, far.wrapping_sub(marker.wrapping_add(2)) as u8],
     ));
     put_code(&code);
+    report_faults();
+}
 
+/// The same of the interpreter's runs, whose own accesses are checked before they are made: a
+/// small bad pointer a program gives one of our functions ends the run there too.
+pub fn guard_interpreted() {
+    if !winapi::program::set_memory_hooks(Memory::leak_new, guarded_interpreted) {
+        stop("another engine is installed");
+    }
+}
+
+fn guarded_interpreted(memory: &Memory) {
+    close_low_memory(memory);
+    report_faults();
+}
+
+/// Close the program's first 64 KiB to our functions.
+fn close_low_memory(memory: &Memory) {
+    let base = memory.as_ptr() as usize;
+    ALIAS.store(base, Ordering::Relaxed);
+    // `leak_new`'s memory starts 16 bytes into a page, the rest of which is its reserve: that
+    // page is closed too, and the last one isn't, which has the first bytes above 64 KiB.
+    let end = (base + runtime::ZERO_BASE_MIN) & !0xfff;
+    let start = base & !0xfff;
+    protect(start, end - start, libc::PROT_NONE);
+}
+
+fn report_faults() {
     for sig in [
         libc::SIGSEGV,
         libc::SIGBUS,
@@ -372,7 +381,6 @@ fn run(ctx: &mut Context, mut pc: u32) -> u32 {
             pc = at;
             break;
         }
-        refuse(ctx, at);
         pc = crate::calls64::builtin(ctx, at);
         if ctx.unwinding
             || ctx.terminating
@@ -409,39 +417,60 @@ fn store(area: &Area, ctx: &mut Context) {
     ctx.cpu.fpu.control = area.fpu_control;
 }
 
-/// Stop at a call that can't give the right answer here.
-fn refuse(ctx: &Context, at: u32) {
-    static INDEXES: OnceLock<(Vec<u32>, [Option<u32>; 2])> = OnceLock::new();
-    let (refused, [alloc, protect]) = INDEXES.get_or_init(|| {
-        let at = |name: &str| {
-            let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| *n == name)?;
-            Some(crate::builtin_at(i))
-        };
-        (
-            REFUSED.iter().filter_map(|n| at(n)).collect(),
-            ["kernel32::VirtualAlloc", "kernel32::VirtualProtect"].map(at),
-        )
-    });
-    if refused.contains(&at) {
-        panic!(
-            "{} isn't possible while the processor runs the program's code",
-            crate::calls64::name_at(at)
-        );
+static mut OLD: [Option<libc::sigaction>; 32] = [None; 32];
+
+/// A line for stderr that needs no memory of malloc's: the thread it is about may hold the heap's
+/// lock. What doesn't fit is left out.
+struct Line {
+    text: [u8; 1024],
+    len: usize,
+}
+
+impl Line {
+    fn push(&mut self, bytes: impl Iterator<Item = u8>) {
+        for (to, from) in self.text.iter_mut().skip(self.len).zip(bytes) {
+            *to = from;
+            self.len += 1;
+        }
     }
-    // PAGE_NOACCESS and PAGE_GUARD: protections are only recorded, the program wouldn't fault.
-    // (A reserved page isn't there at all; MEM_COMMIT is 0x1000.)
-    let r = &ctx.cpu64.regs;
-    let page = match Some(at) {
-        a if a == *protect => r.r8 as u32,
-        a if a == *alloc && r.r8 & 0x1000 != 0 => r.r9 as u32,
-        _ => return,
-    };
-    if page & 0xff == 1 || page & 0x100 != 0 {
-        panic!("page protection {page:#x}: the pages stay readable and writable");
+
+    /// Write it, with its end.
+    fn say(mut self) {
+        self.len = self.len.min(self.text.len() - 1);
+        self.push(std::iter::once(b'\n'));
+        // Safety: `text` has `len` bytes. (An error has nowhere to go.)
+        unsafe { libc::write(2, self.text.as_ptr().cast(), self.len) };
     }
 }
 
-static mut OLD: [Option<libc::sigaction>; 32] = [None; 32];
+impl std::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push(s.bytes());
+        Ok(())
+    }
+}
+
+/// Add the library that a host address is in, and where in it. (dladdr allocates nothing.)
+fn host_place(line: &mut Line, at: usize) {
+    use std::fmt::Write;
+    // Safety: dladdr fills `info`, whose name is the loader's and stays.
+    let base = unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(at as *const _, &mut info) == 0 || info.dli_fname.is_null() {
+            0
+        } else {
+            let path = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes();
+            let name = path.rsplit(|c| *c == b'/').next().unwrap_or_default();
+            line.push(name.iter().map(|&c| match c {
+                b'"' | b'\\' | 0..0x20 => b'?',
+                c => c,
+            }));
+            line.push(std::iter::once(b'+'));
+            info.dli_fbase as usize
+        }
+    };
+    let _ = write!(line, "{:#x}", at.wrapping_sub(base));
+}
 
 /// A fault in the program's code, or of ours on an address the program gave: say where and end
 /// the run. (No exception is raised in the program.) Others go to the handler before ours.
@@ -497,6 +526,28 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
         // Safety: ends the process.
         unsafe { libc::_exit(101) };
     }
+    // Host code: a driver's, a library's or ours. (Its own message has a thread out of stack, from
+    // the handlers before ours.)
+    if !host::stack::is_host_stack_guard(at) {
+        use std::fmt::Write;
+        let mut line = Line {
+            text: [0; 1024],
+            len: 0,
+        };
+        // (`Line` never refuses.)
+        let _ = write!(
+            line,
+            "THESEUS_FAIL {{\"kind\":\"exception\",\"signal\":{sig},\"at\":\"host code "
+        );
+        host_place(&mut line, rip as usize);
+        let _ = write!(
+            line,
+            "\",\"address\":\"{at:#x}\",\"last\":\"{}\"}}",
+            crate::calls64::running().unwrap_or("none on this thread")
+        );
+        line.say();
+        // (No say_read: it allocates, and the fault may be in malloc itself.)
+    }
     // Safety: OLD was filled before this handler was installed and isn't written since.
     unsafe {
         match (*(&raw const OLD))[sig as usize] {
@@ -518,13 +569,46 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
 }
 
 #[cfg(test)]
+#[path = "tests_review2_direct.rs"]
+mod tests_review2;
+
+#[cfg(test)]
 mod tests {
-    /// A name that no builtin has would refuse nothing.
+    use super::*;
+
+    /// In an interpreted run a function of ours that is given a small bad pointer ends the
+    /// process, saying so as in a direct run; the first address of the program's is open.
     #[test]
-    fn refused_names_are_builtins() {
-        for name in super::REFUSED {
-            let found = winapi::BUILTIN_TABLE.iter().any(|(n, _)| n == name);
-            assert!(found, "{name}");
+    fn small_pointers_fault_in_interpreted_runs() {
+        const AT: &str = "GUARD_INTERPRETED_AT";
+        if let Ok(at) = std::env::var(AT) {
+            let mut memory = Memory::leak_new(1 << 20);
+            guarded_interpreted(&memory);
+            let _alt = winapi::program::install_altstack().unwrap();
+            memory.write::<u32>(runtime::ZERO_BASE_MIN as u32, 1);
+            let v = memory.read::<u32>(at.parse().unwrap());
+            println!("read {v}");
+            return;
         }
+        let run = |at: u32| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "direct::tests::small_pointers_fault_in_interpreted_runs",
+                    "--exact",
+                ])
+                .arg("--nocapture")
+                .env(AT, at.to_string())
+                .output()
+                .unwrap()
+        };
+        for at in [0, 8, 0xffe0] {
+            let out = run(at);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(101), "{at:#x}: {err}");
+            let want = format!("\"signal\":11,\"at\":\"our code\",\"address\":\"{at:#x}\"");
+            assert!(err.contains(&want), "{at:#x}: {err}");
+        }
+        let out = run(0x1_0000);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("read 1"));
     }
 }
