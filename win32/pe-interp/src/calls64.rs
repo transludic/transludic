@@ -304,6 +304,8 @@ mod tests {
         assert_eq!(cut("kernel32::WriteFile"), 0b1_1111);
         assert_eq!(cut("kernel32::WideCharToMultiByte"), 0b1111_1111);
         assert_eq!(cut("kernel32::GetTickCount"), 0);
+        // Its size, marked `#[size_t]`, arrives whole; the heap and the flags don't.
+        assert_eq!(cut("kernel32::HeapAlloc"), 0b011);
         assert_eq!(cut("kernel32::RaiseException"), 0b1111);
         for name in [
             "msvcrt::printf",
