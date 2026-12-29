@@ -149,6 +149,8 @@ pub fn last() -> u32 {
 /// (runtime interp64.rs), which is the only one elsewhere. `ours`: the addresses that are our
 /// functions'.
 pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
+    #[cfg(unix)]
+    end_run_on_panic();
     const DEFAULT: &str = match cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         true => "direct",
         false => "interp",
@@ -170,6 +172,22 @@ pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
         true => Ok(()),
         false => Err("another engine for 64-bit code is installed".into()),
     }
+}
+
+/// A panic on one of the program's threads ends the run: a refused call, the interpreter's `end`.
+/// Unwinding would end that thread alone, and the others would go on or wait for it.
+#[cfg(unix)]
+fn end_run_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if winapi::crash::thread_id().is_some() {
+            say_read();
+            // As after a crash (direct.rs): another thread may be anywhere, so no exit functions.
+            // Safety: ends the process.
+            unsafe { libc::_exit(101) };
+        }
+    }));
 }
 
 /// Whether the upper half of an argument is what the convention's callers produce for a 32-bit
