@@ -132,8 +132,6 @@ mod stall_tests;
 pub mod starcraft;
 pub mod storm;
 pub(crate) mod stuck;
-#[cfg(all(test, feature = "x64"))]
-mod tests_byval_x64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
 pub mod trace;

@@ -158,6 +158,8 @@ mod tests_activate_owned;
 mod tests_autoradio_c11;
 #[cfg(test)]
 mod tests_broadcast;
+#[cfg(all(test, feature = "x64"))]
+mod tests_byval_x64;
 #[cfg(test)]
 mod tests_cbt_activate;
 #[cfg(test)]
