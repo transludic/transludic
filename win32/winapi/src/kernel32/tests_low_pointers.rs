@@ -70,7 +70,7 @@ fn check(ctx: &mut Context, at: &[u32], recording: &str) {
     for &at in at {
         let rows = rows(ctx, at);
         assert!(
-            recorded.windows(rows.len()).any(|w| w == rows),
+            (0..recorded.len()).any(|i| recorded.iter().skip(i).take(rows.len()).eq(rows.iter())),
             "at {at:#x}, not recorded so: {rows:#?}"
         );
     }
