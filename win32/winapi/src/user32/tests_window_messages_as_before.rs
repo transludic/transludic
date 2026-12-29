@@ -59,26 +59,37 @@ fn messages_and_sizes() {
             Ptr::new(0),
         );
         let step = |ctx: &mut Context, what: &str| {
-            // (Posted ones by number too: a posted message's procedure isn't called here.)
+            let size = |ctx: &mut Context| {
+                let mut client = [0; 4];
+                if GetClientRect(ctx, hwnd, Ptr::<RECT>::new(RC)) {
+                    client = ctx.memory.read::<[i32; 4]>(RC);
+                }
+                format!("{}x{}", client[2], client[3])
+            };
+            let before = size(ctx);
+            // (Posted ones by number too: a posted message's procedure isn't called here. A look
+            // takes one of the host's changes, so an empty one isn't the last: several in a row.)
+            let mut empty = 0u32;
             for _ in 0..100 {
                 // (The host's events are looked for once in a while: after this wait by every call,
                 // so that the order doesn't hang on how fast the test runs.)
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 if !PeekMessageA(ctx, Ptr::new(MSG_AT), HWND::null(), 0, 0, 1) {
-                    break;
+                    empty = empty.saturating_add(1);
+                    if empty == 5 {
+                        break;
+                    }
+                    continue;
                 }
+                empty = 0;
                 let [_, message]: [u32; 2] = ctx.memory.read(MSG_AT);
                 write!(seen.borrow_mut(), " +{message:x}").unwrap();
                 if message == WM_PAINT {
                     ValidateRect(ctx, hwnd, Ptr::new(0));
                 }
             }
-            let mut client = [0; 4];
-            if GetClientRect(ctx, hwnd, Ptr::<RECT>::new(RC)) {
-                client = ctx.memory.read::<[i32; 4]>(RC);
-            }
             let said = std::mem::take(&mut *seen.borrow_mut());
-            format!("{what}:{said} | {}x{}", client[2], client[3])
+            format!("{what}: {before} |{said} | {}", size(ctx))
         };
         let mut all = vec![step(ctx, "made")];
         SetWindowPos(ctx, hwnd, 0, 0, 0, 500, 400, 0x6);
@@ -99,15 +110,17 @@ fn messages_and_sizes() {
     });
 }
 
-/// As Theseus 49d61099d did it, which had no Vulkan, and the restore's WM_QUERYOPEN (13) since
-/// (user32_64_windows.wine.txt). `+`: taken from the queue.
+/// The client size right after the call, the messages until the host has nothing more, the size
+/// then. As Theseus 641bab4c3 does it, but for two changes of 3526 and 3517: the restore's
+/// WM_QUERYOPEN (13; user32_64_windows.wine.txt) and its WM_PAINT (+f). The test's host gives a
+/// minimized window the focus again, which restores it. `+`: taken from the queue.
 const RECORDED: [&str; 8] = [
-    "made: 24 81 1 5 3 30f 1c 86 6 7 +f | 292x173",
-    "sized: | 492x373",
-    "minimized: 8 46 47 +18 86 6 1c | 0x0",
-    "restored: 13 46 47 +18 | 492x373",
-    "maximized: 24 46 47 30f 1c 86 6 7 +18 | 492x373",
-    "hidden: 86 6 1c 8 | 492x373",
-    "shown: 86 6 1c 8 +18 +1c +6 30f 1c 86 6 7 +7 +f | 492x373",
-    "destroyed: 86 6 1c 8 2 82 | 0x0",
+    "made: 292x173 | 24 81 1 5 3 30f 1c 86 6 7 +f 86 6 1c 8 | 292x173",
+    "sized: 492x373 | 30f 1c 86 6 7 | 492x373",
+    "minimized: 0x0 | 8 46 47 86 6 1c +18 30f 1c 86 6 7 13 46 47 +18 +f | 492x373",
+    "restored: 492x373 | +18 | 492x373",
+    "maximized: 492x373 | 24 46 47 +18 | 492x373",
+    "hidden: 492x373 | 86 6 1c 8 | 492x373",
+    "shown: 492x373 | +18 +1c +6 +7 +f | 492x373",
+    "destroyed: 0x0 | 86 6 1c 8 2 82 | 0x0",
 ];
