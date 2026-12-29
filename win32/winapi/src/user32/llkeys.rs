@@ -4,10 +4,17 @@
 //! message, and the input behind it waits its turn. A nonzero result of the hook swallows the
 //! key. A thread that doesn't look for `TIMEOUT_MS` lets its keys go on unseen.
 //!
+//! What is in a hook stays in the queue, marked, until the hook is done with it: nothing behind
+//! it goes on. It is taken out when the hook returns, when the hook leaves by unwinding, or when
+//! its thread ends.
+//!
 //! The held input is in user32's state (MessageQueue::held); what is read with that lock taken,
-//! or while waiting, is in the atomics here.
+//! or while waiting, is in the atomics here, written by `publish` from the queue itself.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 use runtime::Context;
 
@@ -20,10 +27,13 @@ pub(super) const TIMEOUT_MS: u32 = 1000;
 
 /// The thread that installed the newest WH_KEYBOARD_LL hook; 0 with none.
 static OWNER: AtomicU32 = AtomicU32::new(0);
-/// How much input is held, what is in the hook now included.
+/// How much input is held, what is in a hook included.
 static HELD: AtomicU32 = AtomicU32::new(0);
-/// The hook's thread is in the hook: its message pumps take no further key meanwhile.
-static CALLING: AtomicBool = AtomicBool::new(false);
+/// The oldest held input is in a hook.
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// A key was held since GetQueueStatus last asked the hook's thread about QS_SENDMESSAGE.
+static FRESH: AtomicBool = AtomicBool::new(false);
+static SERIAL: AtomicU32 = AtomicU32::new(0);
 
 /// One piece of input as the message queue takes it.
 pub(super) enum Item {
@@ -41,8 +51,31 @@ pub(super) struct Held {
     extra: u64,
     /// KBDLLHOOKSTRUCT time.
     time: u32,
-    /// The host's time when it was held.
+    /// The host's time when it was held, or when the key before it left its hook.
     since: u32,
+    serial: u32,
+    in_hook: Option<InHook>,
+}
+
+/// The thread whose hook has a piece of input, and the guest stack pointer the hook was called
+/// on (u32::MAX until it is).
+#[derive(Clone, Copy)]
+struct InHook {
+    tid: u32,
+    sp: u32,
+}
+
+/// What a hook is told of a key.
+#[derive(Clone, Copy)]
+struct Told {
+    vkey: u8,
+    /// A VK_PACKET key's is its character.
+    scan: u32,
+    extended: bool,
+    down: bool,
+    injected: bool,
+    time: u32,
+    extra: u64,
 }
 
 impl Held {
@@ -61,7 +94,29 @@ impl Held {
             extra: 0,
             time,
             since: now,
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            in_hook: None,
         }
+    }
+
+    fn told(&self) -> Option<Told> {
+        let Item::Input(msg, _, packet) = &self.item else {
+            return None;
+        };
+        let (key, down) = match msg {
+            host::Message::KeyDown(key) => (key, true),
+            host::Message::KeyUp(key) => (key, false),
+            _ => return None,
+        };
+        Some(Told {
+            vkey: key.vkey,
+            scan: packet.map_or(u32::from(key.scancode), u32::from),
+            extended: key.extended,
+            down,
+            injected: self.injected,
+            time: self.time,
+            extra: self.extra,
+        })
     }
 
     /// A key the program synthesized, with its KEYBDINPUT's time (0: now) and dwExtraInfo.
@@ -117,21 +172,47 @@ pub(super) fn keeps(msg: &host::Message) -> bool {
 
 /// Whether input waits for thread `tid` to call its hook (which ends its wait for messages).
 pub(super) fn waiting(tid: u32) -> bool {
-    holding() && owner() == tid && !CALLING.load(Ordering::Acquire)
+    holding() && owner() == tid && !BUSY.load(Ordering::Acquire)
+}
+
+/// Thread `tid`'s (wake bit, changed bit) of QS_SENDMESSAGE while a key waits for its hook;
+/// `clear` (GetQueueStatus asked for it) clears the changed bit.
+pub(super) fn take_bits(tid: u32, clear: bool) -> (u32, u32) {
+    if !waiting(tid) {
+        return (0, 0);
+    }
+    let fresh = if clear {
+        FRESH.swap(false, Ordering::AcqRel)
+    } else {
+        FRESH.load(Ordering::Acquire)
+    };
+    let bit = super::QS_SENDMESSAGE;
+    (bit, if fresh { bit } else { 0 })
+}
+
+/// The atomics, from the queue (under user32's lock, after each change of it).
+fn publish(queue: &VecDeque<Held>) {
+    HELD.store(
+        u32::try_from(queue.len()).unwrap_or(u32::MAX),
+        Ordering::Release,
+    );
+    BUSY.store(
+        queue.front().is_some_and(|h| h.in_hook.is_some()),
+        Ordering::Release,
+    );
 }
 
 /// Add to the held input (`queue`: MessageQueue::held, under user32's lock).
-pub(super) fn hold(queue: &mut std::collections::VecDeque<Held>, held: Held) {
+pub(super) fn hold(queue: &mut VecDeque<Held>, held: Held) {
+    if held.told().is_some() {
+        FRESH.store(true, Ordering::Release);
+    }
     queue.push_back(held);
-    HELD.fetch_add(1, Ordering::AcqRel);
-}
-
-fn done() {
-    HELD.fetch_sub(1, Ordering::AcqRel);
+    publish(queue);
 }
 
 /// Pass on, unseen by the hook, what its thread has not taken in time, or everything when no
-/// hook is left.
+/// hook is left; nothing while the oldest is in a hook.
 pub(super) fn expire() {
     if !holding() {
         return;
@@ -141,8 +222,7 @@ pub(super) fn expire() {
     {
         let mut st = super::lock();
         while let Some(front) = st.message_queue.held.front() {
-            let no_hook = owner() == 0 && !CALLING.load(Ordering::Acquire);
-            if !(no_hook || front.late(now)) {
+            if front.in_hook.is_some() || !(owner() == 0 || front.late(now)) {
                 break;
             }
             let Some(held) = st.message_queue.held.pop_front() else {
@@ -156,46 +236,130 @@ pub(super) fn expire() {
                 );
             }
             st.enqueue_held(held.item, false, &mut notify);
-            done();
         }
+        publish(&st.message_queue.held);
     }
     notify.fire();
 }
 
-/// The hook's thread is in the hook until this is dropped.
-struct Calling(bool);
+/// Input taken to a hook. Dropping it passes it on, unless `swallowed`; so it goes on also when
+/// the hook leaves by unwinding (a longjmp or an exception: runtime's CallbackJump).
+struct Taken {
+    serial: u32,
+    called: bool,
+    swallowed: bool,
+}
 
-impl Calling {
-    fn enter() -> Calling {
-        Calling(CALLING.swap(true, Ordering::AcqRel))
+impl Drop for Taken {
+    fn drop(&mut self) {
+        finish(self.serial, self.swallowed, self.called);
     }
 }
 
-impl Drop for Calling {
-    fn drop(&mut self) {
-        CALLING.store(self.0, Ordering::Release);
+/// Take `serial` out of the queue and pass it on; nothing if that was done already. `called`:
+/// a hook had it, so the time limit of what is next starts now.
+fn finish(serial: u32, swallowed: bool, called: bool) {
+    let mut notify = DinputNotify::default();
+    {
+        let mut st = super::lock();
+        let queue = &mut st.message_queue.held;
+        let Some(at) = queue.iter().position(|h| h.serial == serial) else {
+            return;
+        };
+        let Some(done) = queue.remove(at) else {
+            return;
+        };
+        if called
+            && at == 0
+            && let Some(next) = queue.front_mut()
+            && next.in_hook.is_none()
+        {
+            next.since = host::host().time();
+        }
+        st.enqueue_held(done.item, swallowed, &mut notify);
+        publish(&st.message_queue.held);
     }
+    notify.fire();
+}
+
+/// Mark the oldest held input as in thread `tid`'s hook, unless it is in one already: what the
+/// hook is told (None for what isn't a key), and whether it has waited past the time limit.
+fn take(tid: u32) -> Option<(Taken, Option<Told>, bool)> {
+    let now = host::host().time();
+    let mut st = super::lock();
+    let front = st.message_queue.held.front_mut()?;
+    if front.in_hook.is_some() {
+        return None;
+    }
+    front.in_hook = Some(InHook { tid, sp: u32::MAX });
+    let taken = Taken {
+        serial: front.serial,
+        called: false,
+        swallowed: false,
+    };
+    let (told, late) = (front.told(), front.late(now));
+    publish(&st.message_queue.held);
+    Some((taken, told, late))
+}
+
+/// The oldest held input in a hook of thread `tid` that `which` picks.
+fn in_hook_of(tid: u32, which: impl Fn(InHook) -> bool) -> Option<u32> {
+    let st = super::lock();
+    let held = st.message_queue.held.iter();
+    held.filter_map(|h| Some((h.serial, h.in_hook?)))
+        .find(|&(_, hook)| hook.tid == tid && which(hook))
+        .map(|(serial, _)| serial)
+}
+
+fn stack_pointer(ctx: &Context) -> u32 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        return ctx.cpu64.regs.rsp as u32;
+    }
+    ctx.cpu.regs.esp
+}
+
+/// Where the runtime doesn't unwind the host's stack for a longjmp or an exception out of a
+/// hook, the program runs on inside our call of it. That is known here when it is back above
+/// the stack the hook was called on.
+fn reclaim(ctx: &Context) {
+    let sp = stack_pointer(ctx);
+    while let Some(serial) = in_hook_of(ctx.thread_id, |hook| sp > hook.sp) {
+        finish(serial, false, true);
+    }
+}
+
+/// Thread `tid` ended (its hooks are gone already). A key that was in its hook goes on as if
+/// not swallowed: our choice, not recorded.
+pub(super) fn thread_gone(tid: u32) {
+    if !holding() {
+        return;
+    }
+    while let Some(serial) = in_hook_of(tid, |_| true) {
+        finish(serial, false, false);
+    }
+    expire();
 }
 
 /// On a thread looking at its messages: call its hooks for the input held for it, oldest first,
 /// and pass on what they don't swallow. True if there was any.
 pub(crate) fn deliver(ctx: &mut Context) -> bool {
-    if !holding() || owner() != ctx.thread_id || CALLING.load(Ordering::Acquire) {
+    if !holding() {
         return false;
     }
+    reclaim(ctx);
     let mut any = false;
-    {
-        let _calling = Calling::enter();
-        while owner() == ctx.thread_id {
-            let next = super::lock().message_queue.held.pop_front();
-            let Some(held) = next else {
-                break;
-            };
-            let swallowed = !held.late(host::host().time()) && call(ctx, &held);
-            finish(held.item, swallowed);
-            done();
-            any = true;
+    while owner() == ctx.thread_id {
+        let Some((mut taken, told, late)) = take(ctx.thread_id) else {
+            break;
+        };
+        if let Some(told) = told
+            && !late
+        {
+            taken.called = true;
+            taken.swallowed = call(ctx, told, taken.serial);
         }
+        any = true;
     }
     // (A hook that unhooked itself leaves the rest to go on as it is.)
     if owner() == 0 {
@@ -204,63 +368,74 @@ pub(crate) fn deliver(ctx: &mut Context) -> bool {
     any
 }
 
-/// A synthesized key on the hook's own thread: the hook runs before SendInput returns. (Also
-/// from inside the hook, which is then entered again.)
-pub(super) fn send(ctx: &mut Context, held: Held) {
-    let swallowed = {
-        let _calling = Calling::enter();
-        call(ctx, &held)
+/// A synthesized key on the hook's own thread: the hook runs before SendInput returns. From
+/// inside the hook it is entered again, and this key goes ahead of the one it is in.
+pub(super) fn send(ctx: &mut Context, mut held: Held) {
+    let tid = ctx.thread_id;
+    let taken = {
+        let mut st = super::lock();
+        let queue = &mut st.message_queue.held;
+        let next = queue
+            .front()
+            .is_none_or(|h| h.in_hook.is_some_and(|hook| hook.tid == tid));
+        let taken = next.then(|| {
+            held.in_hook = Some(InHook { tid, sp: u32::MAX });
+            let taken = Taken {
+                serial: held.serial,
+                called: true,
+                swallowed: false,
+            };
+            (taken, held.told())
+        });
+        if next {
+            queue.push_front(held);
+            publish(queue);
+        } else {
+            hold(queue, held);
+        }
+        taken
     };
-    finish(held.item, swallowed);
+    if let Some((mut taken, Some(told))) = taken {
+        taken.swallowed = call(ctx, told, taken.serial);
+    }
 }
 
-fn finish(item: Item, swallowed: bool) {
-    let mut notify = DinputNotify::default();
-    super::lock().enqueue_held(item, swallowed, &mut notify);
-    notify.fire();
-}
-
-/// Call this thread's hooks for `held`, if it is a key; true when they swallow it.
-fn call(ctx: &mut Context, held: &Held) -> bool {
+/// Call this thread's hooks for the key `told` (held as `serial`); true when they swallow it.
+fn call(ctx: &mut Context, told: Told, serial: u32) -> bool {
     const LLKHF_EXTENDED: u32 = 0x01;
     const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
     const LLKHF_UP: u32 = 0x80;
-    let Item::Input(msg, _, packet) = &held.item else {
-        return false;
-    };
-    let (key, down) = match msg {
-        host::Message::KeyDown(key) => (key, true),
-        host::Message::KeyUp(key) => (key, false),
-        _ => return false,
-    };
     let chain = super::hooks::ll_chain(ctx, WH_KEYBOARD_LL);
     if chain.is_empty() {
         return false;
     }
     // The key state is as before the key: the message and Alt are what they will be after it.
-    let alt = super::lock().input.alt_after(key.vkey, down);
-    let message = super::message::key_message(key.vkey, down, alt) as u32;
+    let (alt, message) = {
+        let st = super::lock();
+        let alt = st.input.alt_after(told.vkey, told.down);
+        (alt, st.input.key_message(told.vkey, told.down, alt) as u32)
+    };
     let mut flags = 0;
     for (set, flag) in [
-        (key.extended, LLKHF_EXTENDED),
-        (held.injected, LLKHF_INJECTED),
+        (told.extended, LLKHF_EXTENDED),
+        (told.injected, LLKHF_INJECTED),
         (alt, LLKHF_ALTDOWN),
-        (!down, LLKHF_UP),
+        (!told.down, LLKHF_UP),
     ] {
         if set {
             flags |= flag;
         }
     }
-    // KBDLLHOOKSTRUCT: vkCode, scanCode (a VK_PACKET key's is its character), flags, time,
-    // dwExtraInfo (a ULONG_PTR, at 16 in both widths).
+    // KBDLLHOOKSTRUCT: vkCode, scanCode, flags, time, dwExtraInfo (a ULONG_PTR, at 16 in
+    // both widths).
     let words = [
-        u32::from(key.vkey),
-        packet.map_or(u32::from(key.scancode), u32::from),
+        u32::from(told.vkey),
+        told.scan,
         flags,
-        held.time,
-        held.extra as u32,
-        (held.extra >> 32) as u32,
+        told.time,
+        told.extra as u32,
+        (told.extra >> 32) as u32,
     ];
     let long_mode = ctx.cpu.long_mode();
     let count = if long_mode { 6 } else { 5 };
@@ -286,6 +461,15 @@ fn call(ctx: &mut Context, held: &Held) -> bool {
     for (i, v) in (0u32..).zip(words.iter().take(count)) {
         ctx.memory
             .write::<u32>(at.wrapping_add(i.wrapping_mul(4)), *v);
+    }
+    if let Some(h) = super::lock()
+        .message_queue
+        .held
+        .iter_mut()
+        .find(|h| h.serial == serial)
+        && let Some(hook) = &mut h.in_hook
+    {
+        hook.sp = at;
     }
     ctx.cpu.regs.esp = at;
     let r = super::hooks::call_ll_hooks(ctx, chain, message, at);

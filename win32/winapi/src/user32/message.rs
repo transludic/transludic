@@ -337,10 +337,18 @@ fn mouse_coords_in(st: &State, hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
     )
 }
 
-/// The message of key `vkey` going down or up; `alt`: Alt is down once it has.
-pub(super) fn key_message(vkey: u8, down: bool, alt: bool) -> WM {
-    // Keys pressed with alt held are "system" keys, as is alt itself.
-    let system = alt || vkey == 0xa4 || vkey == 0xa5;
+/// The message of key `vkey` going down or up; `alt`: Alt is down once it has; `alt_used`:
+/// another key went down or up since Alt went down.
+pub(super) fn key_message(vkey: u8, down: bool, alt: bool, alt_used: bool) -> WM {
+    // "System" keys: F10, keys with Alt held, and Alt itself (Microsoft's WM_SYSKEYDOWN
+    // page). Letting Alt go is one only if no other key was used meanwhile (recorded:
+    // testdata/doom_llkeys.wine.txt, cases "alt_tab_swallowed" and "alt_then_a").
+    let is_alt = matches!(vkey, 0x12 | 0xa4 | 0xa5);
+    let system = if is_alt && !down {
+        !alt_used
+    } else {
+        alt || is_alt || vkey == 0x79
+    };
     match (down, system) {
         (true, false) => WM::KEYDOWN,
         (false, false) => WM::KEYUP,
@@ -369,7 +377,7 @@ fn key_msg_in(st: &State, hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG
         lParam |= 1 << 31;
     }
 
-    let message = key_message(key.vkey, down, alt);
+    let message = st.input.key_message(key.vkey, down, alt);
 
     MSG {
         hwnd,
@@ -545,6 +553,7 @@ pub(super) fn set_message_time(time: u32) {
 pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     crate::winmm::run_timers(ctx);
     poll_host_all();
+    super::llkeys::deliver(ctx);
     deliver_host_focus(ctx);
     let mut st = lock();
     st.message_queue.looked_at(0, true);
@@ -633,7 +642,12 @@ fn take_queue_bits(ctx: &Context, clear: u32) -> (u32, u32) {
         // while one waits, its changed bit once per arrival.
         let (sent_wake, sent_changed) =
             super::sent::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
-        return (bits | sent_wake, bits | sent_changed);
+        let (key_wake, key_changed) =
+            super::llkeys::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
+        return (
+            bits | sent_wake | key_wake,
+            bits | sent_changed | key_changed,
+        );
     }
     // Other processes' posts join the queue (QS_POSTMESSAGE), and their sent messages waiting
     // set QS_SENDMESSAGE (its changed bit once per arrival), so a wait ends for them. Wine:
@@ -660,6 +674,12 @@ fn take_queue_bits(ctx: &Context, clear: u32) -> (u32, u32) {
         super::sent::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
     wake |= sent_wake;
     changed |= sent_changed;
+    // A key waiting for this thread's low-level keyboard hook (llkeys.rs) is a sent message to
+    // the queue's status; the next PeekMessage or GetMessage runs the hook.
+    let (key_wake, key_changed) =
+        super::llkeys::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
+    wake |= key_wake;
+    changed |= key_changed;
     (wake, changed)
 }
 
@@ -1169,6 +1189,12 @@ impl State {
         // Every host input event updates the shared input state, whether or not
         // the app reads it through the message queue: DirectInput reads the
         // same state, and this is the only place host events are consumed.
+        // (A swallowed key too counts as used with Alt.)
+        match &msg {
+            host::Message::KeyDown(key) => self.input.note_alt(key.vkey, true),
+            host::Message::KeyUp(key) => self.input.note_alt(key.vkey, false),
+            _ => {}
+        }
         match &mut msg {
             host::Message::KeyDown(key) if swallowed => self.input.on_key_dinput(key, true),
             host::Message::KeyUp(key) if swallowed => self.input.on_key_dinput(key, false),
@@ -2538,6 +2564,10 @@ pub(super) fn take_injected_input() {
 /// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go, and
 /// its key state.
 pub fn thread_exited(thread_id: u32) {
+    // Its hooks go, also when TerminateThread ends it (thread_ended runs only for a thread
+    // that ends itself), and the keys they held up.
+    super::hooks::thread_ended(thread_id);
+    super::llkeys::thread_gone(thread_id);
     nappers(|list| list.retain(|&t| t != thread_id));
     lock().input.thread_exited(thread_id);
     // What was sent to it fails, its senders going on with 0 (sent.rs).

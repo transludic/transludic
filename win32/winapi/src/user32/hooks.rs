@@ -150,10 +150,28 @@ fn call_from(ctx: &mut Context, chain: Vec<u32>, mut at: usize, code: i32, w: u6
         return 0;
     };
     let f: Cont = f;
-    CALLS.with(|c| c.borrow_mut().push(Call { chain, at }));
-    let r = call_hook(ctx, f, code, w, l);
-    CALLS.with(|c| c.borrow_mut().pop());
-    r
+    let _entered = Entered::push(Call { chain, at });
+    call_hook(ctx, f, code, w, l)
+}
+
+/// A call on CALLS until this is dropped: also when the hook leaves by unwinding.
+struct Entered(usize);
+
+impl Entered {
+    fn push(call: Call) -> Entered {
+        CALLS.with(|c| {
+            let mut calls = c.borrow_mut();
+            let depth = calls.len();
+            calls.push(call);
+            Entered(depth)
+        })
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        CALLS.with(|c| c.borrow_mut().truncate(self.0));
+    }
 }
 
 /// Wine: dlls/win32u/hook.c call_hooks: the first hook of `id` for this thread, which may pass

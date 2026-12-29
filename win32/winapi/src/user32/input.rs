@@ -423,6 +423,8 @@ pub struct Input {
     /// tests/input.c 1206-1213, KEY_MSG(WM_KEYDOWN, 0, VK_PACKET) then WM_CHAR(0x3c0)).
     packet_char: Option<u16>,
     keys: [u8; 256],
+    /// A key other than Alt went down or up since Alt last went down.
+    alt_used: bool,
     /// Indexed by DirectInput scan code, holding KEY_DOWN.
     dik: [u8; 256],
     /// Keys pressed since GetAsyncKeyState last reported them, by VK_* code: Wine's 0x40
@@ -450,6 +452,7 @@ impl Default for Input {
             msg_keys: [0; 256],
             packet_char: None,
             keys: [0; 256],
+            alt_used: false,
             dik: [0; 256],
             async_pressed: [false; 256],
             async_released: [0; 256],
@@ -847,6 +850,21 @@ impl Input {
             }
         }
         self.on_key_dinput(key, down);
+    }
+
+    /// Key `vkey` went down or up (before the key state has it): whether Alt, once pressed,
+    /// was used with another key.
+    pub(super) fn note_alt(&mut self, vkey: u8, down: bool) {
+        if !matches!(vkey, 0x12 | 0xa4 | 0xa5) {
+            self.alt_used = true;
+        } else if down && !self.key_down(0x12) {
+            self.alt_used = false;
+        }
+    }
+
+    /// message.rs key_message with this state's use of Alt.
+    pub(super) fn key_message(&self, vkey: u8, down: bool, alt: bool) -> WM {
+        super::message::key_message(vkey, down, alt, self.alt_used)
     }
 
     /// Whether Alt is down once key `vkey` has gone down or up.
