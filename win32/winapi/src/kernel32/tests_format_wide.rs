@@ -6,8 +6,7 @@
 //! nf-winbase-formatmessagea) says FORMAT_MESSAGE_ARGUMENT_ARRAY takes "an array of
 //! **DWORD_PTR** values", and the printf format page (learn.microsoft.com/en-us/cpp/
 //! c-runtime-library/format-specification-syntax-printf-and-wprintf-functions) that the I size
-//! prefix takes "the correct argument width for the platform". The 64-bit tests are ignored:
-//! the inserts are read in the hidden formatter (issue 3714, questions.md).
+//! prefix takes "the correct argument width for the platform".
 // provenance: wine-data dlls/kernel32/tests/format_msg.c 1709-1765 (test expectations)
 
 use super::*;
@@ -108,7 +107,6 @@ fn a_32_bit_program_prints_64_bit_inserts() {
 
 #[cfg(feature = "x64")]
 #[test]
-#[ignore = "issue 3714: needs the change in the hidden insert reader, see questions.md"]
 fn a_64_bit_program_prints_64_bit_inserts() {
     in_own_process(
         concat!(module_path!(), "::a_64_bit_program_prints_64_bit_inserts"),
@@ -118,7 +116,6 @@ fn a_64_bit_program_prints_64_bit_inserts() {
 
 #[cfg(feature = "x64")]
 #[test]
-#[ignore = "issue 3714: needs the change in the hidden insert reader, see questions.md"]
 fn a_64_bit_program_prints_pointer_sized_inserts() {
     const FROM_ARRAY: u32 = 0x2000;
     in_own_process(
