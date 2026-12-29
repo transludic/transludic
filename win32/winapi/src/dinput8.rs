@@ -1174,6 +1174,10 @@ mod qi_tests;
 #[path = "dinput8_x64_tests.rs"]
 mod x64_tests;
 
+#[cfg(all(test, feature = "x64"))]
+#[path = "dinput8_app_data_tests.rs"]
+mod app_data_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

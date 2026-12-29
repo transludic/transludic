@@ -247,6 +247,8 @@ mod tests_key_state;
 #[cfg(test)]
 mod tests_keyboard_ll;
 #[cfg(test)]
+mod tests_keyboard_ll_more;
+#[cfg(test)]
 mod tests_layout_rtl;
 #[cfg(test)]
 mod tests_legacy_create_faked;
