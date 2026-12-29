@@ -132,6 +132,13 @@ fn a_machine_that_is_gone_is_nothing_to_receive() {
         here!("a_machine_that_is_gone_is_nothing_to_receive"),
         &[("THESEUS_NET", "host")],
         || {
+            // Only where every route is the namespace's own: elsewhere the datagram would go out.
+            let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+            let mut routes = routes.lines().skip(1).peekable();
+            assert!(
+                routes.peek().is_some() && routes.all(|r| r.starts_with("v0\t")),
+                "not in the network namespace this test needs"
+            );
             let mut ctx = setup(SIZE);
             let u = udp(&mut ctx);
             crate::guest::write_user(&mut ctx.memory, ADDR, &[0; 16]);
