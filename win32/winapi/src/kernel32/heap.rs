@@ -463,9 +463,16 @@ pub fn HeapCreate(
     } else {
         HEAP_STRUCT_SIZE
     };
-    let heap = Heap::created("HeapCreate", addr, size, struct_size - 4, growable, prot)
-        .with_create_flags(flOptions & 0x1 != 0) // HEAP_NO_SERIALIZE
-        .for_program(ctx.cpu.long_mode());
+    let heap = Heap::created(
+        "HeapCreate",
+        addr,
+        size,
+        struct_size.saturating_sub(4),
+        growable,
+        prot,
+    )
+    .with_create_flags(flOptions & 0x1 != 0) // HEAP_NO_SERIALIZE
+    .for_program(ctx.cpu.long_mode());
     kernel32::lock().heaps.insert(heap);
     let mut gen_exc = GENERATE_EXCEPTIONS
         .lock()

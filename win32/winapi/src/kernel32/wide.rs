@@ -557,6 +557,7 @@ fn set_file_attributes(name: &str, attrs: u32) -> bool {
     true
 }
 
+// Recorded under Wine: tools/wineprobe null_strings.c (NULL for the string).
 #[win32_derive::dllexport]
 pub fn GetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>) -> u32 {
     if null_path(lpFileName.addr) {
@@ -566,6 +567,7 @@ pub fn GetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>) -> u32 {
     file_attributes(&name)
 }
 
+// Recorded under Wine: tools/wineprobe null_strings.c (NULL for the string).
 #[win32_derive::dllexport]
 pub fn GetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>) -> u32 {
     if null_path(lpFileName.addr) {
@@ -916,6 +918,7 @@ pub fn FindNextFileW(
     true
 }
 
+// Recorded under Wine: tools/wineprobe null_strings.c (NULL for the string).
 #[win32_derive::dllexport]
 pub fn GetEnvironmentVariableW(
     ctx: &mut Context,

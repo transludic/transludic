@@ -690,7 +690,7 @@ impl Core {
             } else {
                 self.rounding.first_header(r.start)
             };
-            while u64::from(at) + u64::from(self.rounding.align()) <= u64::from(r.end) {
+            while u64::from(at).saturating_add(self.rounding.align().into()) <= u64::from(r.end) {
                 let step = if let Some(&size) = free.get(&at) {
                     size
                 } else {

@@ -277,6 +277,7 @@ pub fn Process32First(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
     process_next(ctx, hSnapshot, lppe, true, false)
 }
 
+// Wine: dlls/kernel32/toolhelp.c process_next (above)
 #[win32_derive::dllexport]
 pub fn Process32FirstW(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
     process_next(ctx, hSnapshot, lppe, true, true)
@@ -288,6 +289,7 @@ pub fn Process32Next(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
     process_next(ctx, hSnapshot, lppe, false, false)
 }
 
+// Wine: dlls/kernel32/toolhelp.c process_next (above)
 #[win32_derive::dllexport]
 pub fn Process32NextW(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
     process_next(ctx, hSnapshot, lppe, false, true)

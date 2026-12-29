@@ -1056,6 +1056,7 @@ pub fn GetDiskFreeSpaceW(
     )
 }
 
+// Recorded under Wine: tools/wineprobe null_strings.c (NULL for the string).
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableW(ctx: &mut Context, lpName: u32, lpValue: u32) -> bool {
     if lpName == 0 {
@@ -1892,6 +1893,7 @@ pub(crate) fn rtl_unicode_string_to_integer(v: &str) -> i32 {
 pub fn WinExec(ctx: &mut Context, lpCmdLine: u32, _uCmdShow: u32) -> u32 {
     let command = super::wide::astr(ctx, crate::Ptr::new(lpCmdLine));
     log::warn!("WinExec({command:?}): not run");
+    crate::faked::faked!("kernel32", "WinExec: no other program is run");
     2
 }
 
