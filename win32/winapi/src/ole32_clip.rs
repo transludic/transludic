@@ -92,7 +92,9 @@ const fn guid(d1: u32) -> [u8; 16] {
     ]
 }
 
-/// A FORMATETC: cfFormat (a WORD, padded), ptd, dwAspect, lindex, tymed.
+/// A FORMATETC: cfFormat (a WORD, padded), ptd, dwAspect, lindex, tymed. ptd is a pointer: a
+/// 64-bit program's FORMATETC is 32 bytes with the last four at 8, 16, 20 and 24, a 32-bit one's
+/// 20 (objidl.h). `wide` says which.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FormatEtc {
     pub cf: u32,
@@ -103,24 +105,57 @@ pub struct FormatEtc {
 }
 
 impl FormatEtc {
-    fn read(ctx: &Context, p: u32) -> Option<FormatEtc> {
-        let w = |i: u32| rd32(ctx, p.wrapping_add(i.wrapping_mul(4)));
+    const fn size(wide: bool) -> u32 {
+        if wide { 32 } else { 20 }
+    }
+
+    /// A ptd above 4 GB, where no memory of the program's is, reads as u32::MAX.
+    fn read(ctx: &Context, p: u32, wide: bool) -> Option<FormatEtc> {
+        let w = |at: u32| rd32(ctx, p.wrapping_add(at));
+        let [ptd, aspect, lindex, tymed] = if wide {
+            [8, 16, 20, 24]
+        } else {
+            [4, 8, 12, 16]
+        };
+        let far = wide && w(12)? != 0;
         Some(FormatEtc {
             cf: w(0)? & 0xffff,
-            ptd: w(1)?,
-            aspect: w(2)?,
-            lindex: w(3)?,
-            tymed: w(4)?,
+            ptd: if far { u32::MAX } else { w(ptd)? },
+            aspect: w(aspect)?,
+            lindex: w(lindex)?,
+            tymed: w(tymed)?,
         })
     }
 
-    fn bytes(&self) -> [u8; 20] {
-        let mut b = [0u8; 20];
-        let words = [self.cf, self.ptd, self.aspect, self.lindex, self.tymed];
-        for (d, s) in b.iter_mut().zip(words.iter().flat_map(|v| v.to_le_bytes())) {
-            *d = s;
-        }
-        b
+    fn bytes(&self, wide: bool) -> Vec<u8> {
+        let &FormatEtc {
+            cf,
+            ptd,
+            aspect,
+            lindex,
+            tymed,
+        } = self;
+        let words = if wide {
+            vec![cf, 0, ptd, 0, aspect, lindex, tymed, 0]
+        } else {
+            vec![cf, ptd, aspect, lindex, tymed]
+        };
+        words.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+}
+
+/// A STGMEDIUM's size, and where its handle and pUnkForRelease are: 24 bytes, 8 and 16 in a
+/// 64-bit program (`wide`), 12 bytes, 4 and 8 in a 32-bit one.
+const fn medium_layout(wide: bool) -> (u32, u32, u32) {
+    if wide { (24, 8, 16) } else { (12, 4, 8) }
+}
+
+/// Zero the STGMEDIUM at `med`.
+fn clear_medium(ctx: &mut Context, med: u32) {
+    let (size, _, _) = medium_layout(ctx.cpu.long_mode());
+    let zeros = [0u8; 24];
+    if let Some(zeros) = zeros.get(..size as usize) {
+        crate::guest::write_user(&mut ctx.memory, med, zeros);
     }
 }
 
@@ -283,19 +318,24 @@ fn set_src(ctx: &mut Context, data: u32) {
 
 /// The source's DATADIR_GET formats: None with EnumFormatEtc's failure.
 fn enum_formats(ctx: &mut Context, data: u32) -> Result<Vec<FormatEtc>, u32> {
-    let out = alloc(ctx, 4 + 20);
+    // The enumerator's pointer, then the one FORMATETC asked for.
+    let wide = ctx.cpu.long_mode();
+    let pointer = crate::guest::ptr_size(ctx);
+    let out = alloc(ctx, pointer.wrapping_add(FormatEtc::size(wide)));
     if out == 0 {
         return Err(E_OUTOFMEMORY);
     }
-    let fe = out.wrapping_add(4);
+    let fe = out.wrapping_add(pointer);
     let hr = guest_method(ctx, data, ENUMFORMATETC, &[DATADIR_GET, out]).unwrap_or(E_FAIL);
-    let en = rd32(ctx, out).unwrap_or(0);
+    let en = crate::guest::read_ptr(ctx, out)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
     let mut fmts = Vec::new();
     if hr & 0x8000_0000 == 0 && en != 0 {
         while (fmts.len() as u32) < MAX_FORMATS
             && guest_method(ctx, en, NEXT, &[1, fe, 0]) == Some(S_OK)
         {
-            let Some(mut f) = FormatEtc::read(ctx, fe) else {
+            let Some(mut f) = FormatEtc::read(ctx, fe, wide) else {
                 break;
             };
             if f.ptd != 0 {
@@ -303,7 +343,9 @@ fn enum_formats(ctx: &mut Context, data: u32) -> Result<Vec<FormatEtc>, u32> {
                     "ole32",
                     "OleSetClipboard: a format's target device isn't kept (Ole Private Data lists it with none)"
                 );
-                crate::ole32::CoTaskMemFree(ctx, f.ptd);
+                if f.ptd != u32::MAX {
+                    crate::ole32::CoTaskMemFree(ctx, f.ptd);
+                }
                 f.ptd = 0;
             }
             fmts.push(f);
@@ -339,7 +381,8 @@ fn set_clipboard_formats(ctx: &mut Context, data: u32) -> u32 {
     let mut listed = Vec::with_capacity(fmts.len());
     for (i, f) in fmts.iter().enumerate() {
         let first_use = !fmts.iter().take(i).any(|g| g.cf == f.cf);
-        priv_data.extend_from_slice(&f.bytes());
+        // The block is only ole32's to read: its entries keep the 20-byte form in both.
+        priv_data.extend_from_slice(&f.bytes(false));
         priv_data.extend_from_slice(&u32::to_le_bytes(first_use as u32));
         priv_data.extend_from_slice(&[0u8; 8]);
         if first_use {
@@ -391,11 +434,14 @@ fn render_formats(ctx: &mut Context, data: u32) {
         "ole32",
         "OleSetClipboard: no clipboard window, so formats are rendered at once (Wine renders them on WM_RENDERFORMAT)"
     );
-    let scratch = alloc(ctx, 20 + 12);
+    let wide = ctx.cpu.long_mode();
+    let (medium_size, handle_at, _) = medium_layout(wide);
+    let format_size = FormatEtc::size(wide);
+    let scratch = alloc(ctx, format_size.wrapping_add(medium_size));
     if scratch == 0 {
         return;
     }
-    let (fe, med) = (scratch, scratch.wrapping_add(20));
+    let (fe, med) = (scratch, scratch.wrapping_add(format_size));
     for f in fmts {
         // Wine's render_format prefers ISTORAGE, then ISTREAM, then HGLOBAL; all three end as an
         // HGLOBAL on the clipboard, so a format with HGLOBAL in its mask renders through that.
@@ -417,13 +463,15 @@ fn render_formats(ctx: &mut Context, data: u32) {
             tymed: TYMED_HGLOBAL,
             ..f
         };
-        crate::guest::write_user(&mut ctx.memory, fe, &want.bytes());
-        crate::guest::write_user(&mut ctx.memory, med, &[0u8; 12]);
+        crate::guest::write_user(&mut ctx.memory, fe, &want.bytes(wide));
+        clear_medium(ctx, med);
         let hr = guest_method(ctx, data, GETDATA, &[fe, med]).unwrap_or(E_FAIL);
         if hr & 0x8000_0000 != 0 {
             continue;
         }
-        let h = rd32(ctx, med.wrapping_add(4)).unwrap_or(0);
+        let at = med.wrapping_add(handle_at);
+        let far = wide && rd32(ctx, at.wrapping_add(4)) != Some(0);
+        let h = if far { 0 } else { rd32(ctx, at).unwrap_or(0) };
         let copy = dup_global(ctx, h);
         crate::ole32::ReleaseStgMedium(ctx, med);
         if copy != 0 && user32::SetClipboardData(ctx, f.cf, copy) == 0 {
@@ -588,6 +636,7 @@ fn priv_entry(ctx: &mut Context, cf: u32) -> Option<FormatEtc> {
             FormatEtc::read(
                 ctx,
                 p.wrapping_add(PRIV_ENTRY.wrapping_mul(i).wrapping_add(PRIV_HEADER)),
+                false,
             )
         })
         .find(|f| f.cf == cf);
@@ -637,22 +686,21 @@ fn get_data_from_clipboard(ctx: &mut Context, fmt: FormatEtc, med: u32) -> u32 {
     if dup == 0 {
         return E_OUTOFMEMORY;
     }
+    let (_, handle_at, unk_at) = medium_layout(ctx.cpu.long_mode());
+    clear_medium(ctx, med);
+    let out = med.wrapping_add(handle_at);
     if mask & TYMED_HGLOBAL != 0 {
-        crate::guest::write_user(
-            &mut ctx.memory,
-            med,
-            &[TYMED_HGLOBAL, dup, 0].map(u32::to_le_bytes).concat(),
-        );
+        put32(ctx, med, TYMED_HGLOBAL);
+        put32(ctx, out, dup);
         return S_OK;
     }
-    let out = med.wrapping_add(4);
     let hr = crate::ole32_stg::create_stream_on_hglobal(ctx, dup, true, out);
     if hr != S_OK {
         global_free(ctx, dup);
         return hr;
     }
     put32(ctx, med, TYMED_ISTREAM);
-    put32(ctx, med.wrapping_add(8), 0);
+    put32(ctx, med.wrapping_add(unk_at), 0);
     S_OK
 }
 
@@ -678,7 +726,7 @@ fn clipboard_formats(ctx: &mut Context) -> Vec<Listed> {
         let mut out = Vec::new();
         for i in 0..count.min(fits) {
             let at = p.wrapping_add(PRIV_HEADER.wrapping_add(PRIV_ENTRY.wrapping_mul(i)));
-            let Some(mut fmt) = FormatEtc::read(ctx, at) else {
+            let Some(mut fmt) = FormatEtc::read(ctx, at, false) else {
                 break;
             };
             let off = std::mem::take(&mut fmt.ptd);
@@ -837,7 +885,7 @@ pub mod IDataObject {
         if pformatetcIn == 0 || pmedium == 0 {
             return E_INVALIDARG;
         }
-        crate::guest::write_user(&mut ctx.memory, pmedium, &[0u8; 12]);
+        clear_medium(ctx, pmedium);
         drop_if_emptied(ctx);
         if !open(ctx) {
             return CLIPBRD_E_CANT_OPEN;
@@ -863,7 +911,7 @@ pub mod IDataObject {
             hr = guest_method(ctx, data, GETDATA, &[pformatetcIn, pmedium]).unwrap_or(E_FAIL);
         }
         if data == 0 || hr & 0x8000_0000 != 0 {
-            hr = match FormatEtc::read(ctx, pformatetcIn) {
+            hr = match FormatEtc::read(ctx, pformatetcIn, ctx.cpu.long_mode()) {
                 Some(fmt) => get_data_from_clipboard(ctx, fmt, pmedium),
                 None => E_INVALIDARG,
             };
@@ -891,7 +939,7 @@ pub mod IDataObject {
         if pformatetc == 0 {
             return E_INVALIDARG;
         }
-        let Some(fmt) = FormatEtc::read(ctx, pformatetc) else {
+        let Some(fmt) = FormatEtc::read(ctx, pformatetc, ctx.cpu.long_mode()) else {
             return E_INVALIDARG;
         };
         if fmt.aspect != DVASPECT_CONTENT || fmt.lindex != u32::MAX {
@@ -917,7 +965,8 @@ pub mod IDataObject {
         if pformatectIn == 0 || pformatetcOut == 0 {
             return E_INVALIDARG;
         }
-        let bytes = crate::guest::bytes(&ctx.memory, pformatectIn, 20).map(<[u8]>::to_vec);
+        let size = FormatEtc::size(ctx.cpu.long_mode()) as usize;
+        let bytes = crate::guest::bytes(&ctx.memory, pformatectIn, size).map(<[u8]>::to_vec);
         if let Some(b) = bytes {
             crate::guest::write_user(&mut ctx.memory, pformatetcOut, &b);
         }
@@ -1082,6 +1131,7 @@ pub mod IEnumFORMATETC {
         let Some((formats, mut pos)) = state(this) else {
             return E_INVALIDARG;
         };
+        let wide = ctx.cpu.long_mode();
         let count = formats.len() as u32;
         let mut hr = S_FALSE;
         let mut fetched = 0u32;
@@ -1107,8 +1157,8 @@ pub mod IEnumFORMATETC {
                 }
                 crate::guest::write_user(
                     &mut ctx.memory,
-                    rgelt.wrapping_add(i.wrapping_mul(20)),
-                    &f.bytes(),
+                    rgelt.wrapping_add(i.wrapping_mul(FormatEtc::size(wide))),
+                    &f.bytes(wide),
                 );
                 fetched = i.wrapping_add(1);
             }
@@ -1163,6 +1213,10 @@ pub mod IEnumFORMATETC {
         new_format_enum(ctx, formats, pos, ppenum)
     }
 }
+
+#[cfg(all(test, feature = "x64"))]
+#[path = "ole32_clip_x64_tests.rs"]
+mod tests_x64;
 
 #[cfg(test)]
 #[path = "ole32_clip_tests.rs"]

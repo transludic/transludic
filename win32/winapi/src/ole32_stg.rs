@@ -227,11 +227,54 @@ fn write_global(ctx: &mut Context, id: u32, off: u32, src: u32, len: u32) -> boo
     true
 }
 
+/// A STATSTG's size and where its fields are in the running program's layout (objidl.h):
+/// pwcsName at 0 is a pointer, so what follows it is 8 bytes further on in a 64-bit program,
+/// which has 80 bytes (a 32-bit one 72).
+pub(crate) struct Statstg {
+    pub size: u32,
+    pub kind: u32,
+    pub cb_size: u32,
+    pub mode: u32,
+    pub clsid: u32,
+    pub state_bits: u32,
+}
+
+pub(crate) fn statstg(ctx: &Context) -> Statstg {
+    if ctx.cpu.long_mode() {
+        Statstg {
+            size: 80,
+            kind: 8,
+            cb_size: 16,
+            mode: 48,
+            clsid: 56,
+            state_bits: 72,
+        }
+    } else {
+        Statstg {
+            size: 72,
+            kind: 4,
+            cb_size: 8,
+            mode: 40,
+            clsid: 48,
+            state_bits: 64,
+        }
+    }
+}
+
+/// Zero the STATSTG at `p`.
+fn clear_statstg(ctx: &mut Context, p: u32) {
+    let zeros = [0u8; 80];
+    if let Some(zeros) = zeros.get(..statstg(ctx).size as usize) {
+        crate::guest::write_user(&mut ctx.memory, p, zeros);
+    }
+}
+
 /// Zero a STATSTG and fill its type and size (Wine: stream_Stat, HGLOBALLockBytesImpl_Stat).
 fn write_statstg(ctx: &mut Context, p: u32, ty: u32, size: u32) {
-    crate::guest::write_user(&mut ctx.memory, p, &[0u8; 72]);
-    put32(ctx, p.wrapping_add(4), ty);
-    put64(ctx, p.wrapping_add(8), size as u64);
+    clear_statstg(ctx, p);
+    let at = statstg(ctx);
+    put32(ctx, p.wrapping_add(at.kind), ty);
+    put64(ctx, p.wrapping_add(at.cb_size), size as u64);
 }
 
 // ---- the creating calls (ole32's exports call these) ----

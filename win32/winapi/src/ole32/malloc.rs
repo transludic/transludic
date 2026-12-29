@@ -49,7 +49,14 @@ pub fn CoGetMalloc(ctx: &mut Context, dwMemContext: u32, ppMalloc: u32) -> u32 {
             let g = SINGLETON.lock().unwrap_or_else(|e| e.into_inner());
             g.vtable
         };
-        let made = match com::try_new_object(ctx, "ole32", &mut vtable, IMalloc::EXPORTS) {
+        // A 64-bit program's table is kept by the slot's address: a static's, not the copy's.
+        static mut TABLE64: u32 = 0;
+        let slot = if ctx.cpu.long_mode() {
+            std::ptr::addr_of_mut!(TABLE64)
+        } else {
+            std::ptr::addr_of_mut!(vtable)
+        };
+        let made = match com::try_new_object_ptr(ctx, "ole32", slot, IMalloc::EXPORTS) {
             Ok(p) => p,
             Err(hr) => {
                 crate::guest::write_user(&mut ctx.memory, ppMalloc, &0u32.to_le_bytes());

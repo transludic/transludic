@@ -424,9 +424,15 @@ fn new_obj(ctx: &mut Context, class: usize, from: Option<&Obj>) -> Result<[u32; 
         IDirectSoundFX::EXPORTS
     };
     let all = [
-        (crate::com::load_vtable(vm), IMediaObject::EXPORTS),
-        (crate::com::load_vtable(vp), IMediaObjectInPlace::EXPORTS),
-        (crate::com::load_vtable(vf), fx_methods),
+        (
+            crate::com::built(ctx, vm, DLL, IMediaObject::EXPORTS),
+            IMediaObject::EXPORTS,
+        ),
+        (
+            crate::com::built(ctx, vp, DLL, IMediaObjectInPlace::EXPORTS),
+            IMediaObjectInPlace::EXPORTS,
+        ),
+        (crate::com::built(ctx, vf, DLL, fx_methods), fx_methods),
     ];
     if !all.iter().all(|&(vt, m)| crate::com::can_make(DLL, vt, m)) {
         crate::faked::faked!(

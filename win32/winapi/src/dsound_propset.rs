@@ -55,7 +55,8 @@ pub fn for_buffer(ctx: &mut Context, buffer: u32) -> Option<u32> {
     if existing.is_some() {
         return existing;
     }
-    let built = com::load_vtable(std::ptr::addr_of!(IKsPropertySet::VTABLE)) != 0;
+    let table = std::ptr::addr_of!(IKsPropertySet::VTABLE);
+    let built = com::built(ctx, table, DLL, IKsPropertySet::EXPORTS) != 0;
     let registered = built
         || IKsPropertySet::EXPORTS
             .iter()

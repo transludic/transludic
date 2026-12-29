@@ -1564,14 +1564,11 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         crate::guest::write_ptr(ctx, phglobal, h.into());
         return if h == 0 { E_INVALIDARG } else { 0 };
     }
-    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole. STATSTG is
-    // 72 bytes with cbSize at 8, or 80 with cbSize at 16 for a 64-bit program (its pwcsName is
-    // 8 bytes); ReadAt's count goes after it.
-    let (cb_size, len) = if ctx.cpu.long_mode() {
-        (16, 80)
-    } else {
-        (8, 72)
-    };
+    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole. ReadAt's
+    // count goes after the STATSTG.
+    let crate::ole32_stg::Statstg {
+        cb_size, size: len, ..
+    } = crate::ole32_stg::statstg(ctx);
     let st = crate::kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, len + 4);
@@ -1823,16 +1820,17 @@ pub fn ReadClassStg(ctx: &mut Context, pstg: u32, pclsid: u32) -> u32 {
     if pstg == 0 || pclsid == 0 {
         return 0x8007_0057;
     }
+    let at = crate::ole32_stg::statstg(ctx);
     let p = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, 72);
+        .alloc(&mut ctx.memory, at.size);
     if p == 0 {
         return 0x8007_000e;
     }
     let hr = crate::ole32_stg::storage::storage_stat(ctx, pstg, p, 1);
     if hr & 0x8000_0000 == 0
         && let Some(id) =
-            crate::guest::bytes(&ctx.memory, p.wrapping_add(48), 16).map(|b| b.to_vec())
+            crate::guest::bytes(&ctx.memory, p.wrapping_add(at.clsid), 16).map(|b| b.to_vec())
     {
         crate::guest::write_user(&mut ctx.memory, pclsid, &id);
     }

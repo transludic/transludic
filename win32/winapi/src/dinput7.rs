@@ -119,16 +119,24 @@ fn device_answers(name: Option<&str>) -> Option<bool> {
 /// Whether the program's layout opts in to IDirectInput7 objects: "dynamic dinput7" for the
 /// object's methods and "dynamic dinput8" for its devices' (dinput8.rs), or vtables built
 /// already (com::can_make).
-pub(crate) fn opted_in() -> bool {
+pub(crate) fn opted_in(ctx: &Context) -> bool {
     com::can_make(
         DLL,
-        com::load_vtable(std::ptr::addr_of!(IDirectInput7::VTABLE)),
+        com::built(
+            ctx,
+            std::ptr::addr_of!(IDirectInput7::VTABLE),
+            DLL,
+            IDirectInput7::EXPORTS,
+        ),
         IDirectInput7::EXPORTS,
     ) && com::can_make(
         "dinput8",
-        com::load_vtable(std::ptr::addr_of!(
-            crate::dinput8::IDirectInputDevice8::VTABLE
-        )),
+        com::built(
+            ctx,
+            std::ptr::addr_of!(crate::dinput8::IDirectInputDevice8::VTABLE),
+            "dinput8",
+            crate::dinput8::IDirectInputDevice8::EXPORTS,
+        ),
         crate::dinput8::IDirectInputDevice8::EXPORTS,
     )
 }
@@ -474,7 +482,7 @@ pub(crate) fn create_ex_named(
     // Without "dynamic dinput7" (and dinput8) in the program's layout the methods have no
     // addresses: refused, logged (as dsound_propset's IKsPropertySet), rather than a vtable of
     // nothing.
-    if !opted_in() {
+    if !opted_in(ctx) {
         crate::faked::faked!(
             "dinput",
             "DirectInputCreateEx without \"dynamic dinput7\" and \"dynamic dinput8\" in the layout: refused (DIERR_NOINTERFACE)"

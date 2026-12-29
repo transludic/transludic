@@ -298,7 +298,8 @@ fn task_wstr(ctx: &mut Context, name: &[u16]) -> u32 {
 // Wine: dlls/ole32/storage32.c StorageUtl_CopyDirEntryToSTATSTG (the name in CoTaskMem unless
 // STATFLAG_NONAME or empty; root and storage STGTY_STORAGE; times, grfMode and state bits 0)
 fn write_statstg(ctx: &mut Context, p: u32, e: &Entry, name: Option<&[u16]>, flag: u32) {
-    crate::guest::write_user(&mut ctx.memory, p, &[0u8; 72]);
+    super::clear_statstg(ctx, p);
+    let at = super::statstg(ctx);
     let name = name.unwrap_or(&e.name);
     let pname = if flag & STATFLAG_NONAME != 0 || name.is_empty() {
         0
@@ -311,9 +312,9 @@ fn write_statstg(ctx: &mut Context, p: u32, e: &Entry, name: Option<&[u16]>, fla
     } else {
         STGTY_STORAGE
     };
-    put32(ctx, p.wrapping_add(4), ty);
-    put64(ctx, p.wrapping_add(8), e.data.len() as u64);
-    crate::guest::write_user(&mut ctx.memory, p.wrapping_add(48), &e.clsid);
+    put32(ctx, p.wrapping_add(at.kind), ty);
+    put64(ctx, p.wrapping_add(at.cb_size), e.data.len() as u64);
+    crate::guest::write_user(&mut ctx.memory, p.wrapping_add(at.clsid), &e.clsid);
 }
 
 // ---- the backing ----
@@ -343,13 +344,9 @@ fn lb_call(ctx: &mut Context, lb: u32, slot: u32, a: &[Arg]) -> u32 {
 
 /// The ILockBytes' size (Stat's cbSize).
 fn lb_size(ctx: &mut Context, lb: u32) -> Result<u64, u32> {
-    // A 64-bit program's own ILockBytes writes STATSTG's x64 layout: cbSize at 16.
-    let ours = super::state(|s| s.lockbytes.contains_key(&lb));
-    let (cb_size, len) = if ctx.cpu.long_mode() && !ours {
-        (16, 80)
-    } else {
-        (8, 72)
-    };
+    let super::Statstg {
+        cb_size, size: len, ..
+    } = super::statstg(ctx);
     let p = alloc(ctx, len, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
     let hr = lb_call(ctx, lb, 9, &[Arg::Word(p), Arg::Word(STATFLAG_NONAME)]);
     let size = get64(ctx, p.wrapping_add(cb_size)).unwrap_or(0);
@@ -709,10 +706,15 @@ fn open_root(
 /// Whether this program can have storage objects ("dynamic ole32_stg"); checked before any file
 /// or ILockBytes is touched, so a refusal leaves nothing behind. The ole32 export counts it
 /// (faked!).
-fn opted_in() -> bool {
+fn opted_in(ctx: &Context) -> bool {
     com::can_make(
         super::DLL,
-        com::load_vtable(std::ptr::addr_of!(IStorage::VTABLE)),
+        com::built(
+            ctx,
+            std::ptr::addr_of!(IStorage::VTABLE),
+            super::DLL,
+            IStorage::EXPORTS,
+        ),
         IStorage::EXPORTS,
     )
 }
@@ -821,7 +823,7 @@ pub fn stg_create_docfile(
     if mode & STGM_TRANSACTED == 0 && share(mode) != STGM_SHARE_EXCLUSIVE {
         return STG_E_INVALIDFLAG;
     }
-    if !opted_in() {
+    if !opted_in(ctx) {
         put32(ctx, ppstgOpen, 0);
         return com::REGDB_E_CLASSNOTREG;
     }
@@ -1051,7 +1053,7 @@ pub fn stg_open_storage(
             "StgOpenStorage snbExclude: the excluded elements are kept"
         );
     }
-    if !opted_in() {
+    if !opted_in(ctx) {
         put32(ctx, ppstgOpen, 0);
         return com::REGDB_E_CLASSNOTREG;
     }
@@ -1104,7 +1106,7 @@ pub fn stg_create_docfile_on_ilockbytes(
     if ppstgOpen == 0 || plkbyt == 0 {
         return STG_E_INVALIDPOINTER;
     }
-    if !opted_in() {
+    if !opted_in(ctx) {
         put32(ctx, ppstgOpen, 0);
         return com::REGDB_E_CLASSNOTREG;
     }
@@ -1137,7 +1139,7 @@ pub fn stg_open_storage_on_ilockbytes(
     if !valid_stgm(grfMode) {
         return STG_E_INVALIDFLAG;
     }
-    if !opted_in() {
+    if !opted_in(ctx) {
         put32(ctx, ppstgOpen, 0);
         return com::REGDB_E_CLASSNOTREG;
     }
@@ -2379,8 +2381,9 @@ pub mod IStorage {
             Err(hr) => return hr,
         };
         write_statstg(ctx, pstatstg, &e, root_name.as_deref(), grfStatFlag);
-        put32(ctx, pstatstg.wrapping_add(40), st.mode);
-        put32(ctx, pstatstg.wrapping_add(64), e.state_bits);
+        let at = super::super::statstg(ctx);
+        put32(ctx, pstatstg.wrapping_add(at.mode), st.mode);
+        put32(ctx, pstatstg.wrapping_add(at.state_bits), e.state_bits);
         0
     }
 }
@@ -2735,7 +2738,8 @@ pub mod StgStream {
             Err(hr) => return hr,
         };
         write_statstg(ctx, pstatstg, &e, None, grfStatFlag);
-        put32(ctx, pstatstg.wrapping_add(40), m.mode);
+        let at = super::super::statstg(ctx).mode;
+        put32(ctx, pstatstg.wrapping_add(at), m.mode);
         0
     }
 
@@ -2866,13 +2870,14 @@ pub mod IEnumSTATSTG {
             Ok(x) => x,
             Err(hr) => return hr,
         };
+        let stride = super::super::statstg(ctx).size;
         let mut n = 0u32;
         let mut pos = en.pos;
         while n < celt {
-            let p = rgelt.wrapping_add(n.wrapping_mul(72));
+            let p = rgelt.wrapping_add(n.wrapping_mul(stride));
             let Some(e) = v.get(pos) else {
                 // Wine zeroes the STATSTG it found nothing for.
-                crate::guest::write_user(&mut ctx.memory, p, &[0u8; 72]);
+                super::super::clear_statstg(ctx, p);
                 break;
             };
             write_statstg(ctx, p, e, None, 0);

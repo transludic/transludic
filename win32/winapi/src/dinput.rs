@@ -514,7 +514,7 @@ pub fn DirectInputCreateA(
     ppDI: u32,
     punkOuter: u32,
 ) -> u32 {
-    if crate::dinput7::opted_in() {
+    if crate::dinput7::opted_in(ctx) {
         return crate::dinput7::create_ex_named(
             ctx,
             hinst,
@@ -538,7 +538,7 @@ pub fn DirectInputCreateW(
     ppDI: u32,
     punkOuter: u32,
 ) -> u32 {
-    if crate::dinput7::opted_in() {
+    if crate::dinput7::opted_in(ctx) {
         return crate::dinput7::create_ex_named(
             ctx,
             hinst,

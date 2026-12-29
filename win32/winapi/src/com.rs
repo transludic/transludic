@@ -18,19 +18,12 @@ use runtime::Context;
 
 use crate::guest::ptr_size;
 
-/// A 64-bit program's table: its DLL, its first method and how many it has. The method names
-/// are qualified with the interface, so the first one names it.
-type Key64 = (String, String, usize);
-
-/// Held while a table is built; the 64-bit programs' tables.
-static VTABLE_INIT: Mutex<BTreeMap<Key64, u32>> = Mutex::new(BTreeMap::new());
-
-fn key64(dll: &str, methods: &[&str]) -> Key64 {
-    let first = methods.first().copied().unwrap_or("");
-    (dll.to_string(), first.to_string(), methods.len())
-}
+/// Held while a table is built. It keeps the 64-bit programs' tables, each by the address of its
+/// interface's `VTABLE` static.
+static VTABLE_INIT: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
 
 /// Read a COM `static mut VTABLE: u32` atomically without forming a reference across threads.
+/// For 32-bit programs only: what a 64-bit one's table is, `built` tells.
 #[inline]
 pub(crate) fn load_vtable(vtable: *const u32) -> u32 {
     // SAFETY: `vtable` points to a 4-byte-aligned static `u32` written at startup or under
@@ -38,17 +31,20 @@ pub(crate) fn load_vtable(vtable: *const u32) -> u32 {
     unsafe { AtomicU32::from_ptr(vtable.cast_mut()).load(Ordering::Acquire) }
 }
 
-/// The table of `methods` for the running program, or 0 while none has been built: what
-/// `can_make` takes, and what tells an object of ours by its table pointer (whose low half is
-/// the whole address).
-pub(crate) fn built(ctx: &Context, vtable: *const u32, dll: &str, methods: &[&str]) -> u32 {
+/// The table of the interface whose static is at `vtable`, for the running program, or 0 while
+/// none has been built: what `can_make` takes, and what tells an object of ours by its table
+/// pointer (whose low half is the whole address). `_dll` and `_methods` say which interface the
+/// caller means.
+pub(crate) fn built(ctx: &Context, vtable: *const u32, _dll: &str, _methods: &[&str]) -> u32 {
     if !ctx.cpu.long_mode() {
         return load_vtable(vtable);
     }
+    let _audit =
+        crate::gil::lock_audit::push(crate::gil::lock_audit::COM_VTABLE, "com::VTABLE_INIT");
     VTABLE_INIT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key64(dll, methods))
+        .get(&(vtable as usize))
         .copied()
         .unwrap_or(0)
 }
@@ -133,7 +129,7 @@ unsafe fn ensure_table(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if ctx.cpu.long_mode() {
-        let key = key64(dll, methods);
+        let key = vtable as usize;
         if let Some(&vt) = tables.get(&key) {
             return vt;
         }
@@ -191,6 +187,21 @@ pub(crate) fn new_object_ptr(
     // SAFETY: callers pass `&raw mut VTABLE` for a static `u32` COM vtable slot.
     let vt = unsafe { ensure_vtable_ptr(ctx, dll, vtable, methods) };
     make_object(ctx, vt)
+}
+
+/// `try_new_object` for a crate outside winapi that has the slot's address and no `&mut`. As
+/// there, `vtable` is a static's address in a 64-bit program.
+///
+/// # Safety
+/// `vtable` must point to a valid, 4-byte-aligned `u32`: a static, or in a 32-bit program one
+/// that lives through the call.
+pub unsafe fn try_new_object_at(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> Result<u32, u32> {
+    try_new_object_ptr(ctx, dll, vtable, methods)
 }
 
 /// Thread-safe `try_new_object` for `#[dllexport(nolock)]` COM subsystems.
@@ -277,7 +288,8 @@ pub fn try_new_object(
 }
 
 /// A new COM object of `dll`: a pointer to the interface's vtable, both of the program's
-/// pointer size. `vtable` is a 32-bit program's; a 64-bit one's leaves it alone.
+/// pointer size. `vtable` is a 32-bit program's table; a 64-bit one's leaves it alone, and keeps
+/// its own table by `vtable`'s address, which therefore has to be a static's.
 ///
 /// A single translated exe gets its vtables from the translator (`VTABLE`, set by generated
 /// code). In a program translated whole (tc --layout), the layout reserves an address for each
