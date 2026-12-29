@@ -1778,7 +1778,7 @@ fn start_mixer(ctx: &mut Context) {
             std::thread::sleep(MIXER_PERIOD);
             // Programs that mix for themselves from a timer: their callbacks run on the
             // program's thread before each chunk (pump), so the chunks are left to it.
-            if crate::winmm::has_audio_timers() {
+            if crate::hooks::has_audio_timers() {
                 continue;
             }
             top_up(&mem);
@@ -1836,7 +1836,7 @@ fn idle(state: &State, device_open: bool) -> bool {
 fn pump_with(ctx: &mut Context, run_timers: bool) {
     // A timer callback asking where playback is sees it as of the callback's start. Mixing
     // here would take what the callback is about to write.
-    if crate::winmm::in_timer() {
+    if crate::hooks::in_timer() {
         return;
     }
     let open = device::any_open();
@@ -1870,7 +1870,7 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
         // the write cursor from a timer. Run those timers before taking each chunk, so the
         // chunk is one they have written, however long the program went between pumps.
         if run_timers {
-            crate::winmm::run_audio_timers(ctx);
+            crate::hooks::run_audio_timers(ctx);
         }
         // Measured again under the lock that mixes: the mixer thread may have topped it up.
         // Less than a frame short (the queue's estimate while the host's output is stopped
@@ -3240,7 +3240,7 @@ pub mod IDirectSoundBuffer {
         if position_pump_due(now) {
             pump_from_app(ctx);
         }
-        crate::winmm::mark_audio_timer();
+        crate::hooks::mark_audio_timer();
         note_thread(ctx, 1);
         let mut state = lock();
         let queued = host_queued_frames(&mut state);
@@ -3443,7 +3443,7 @@ pub mod IDirectSoundBuffer {
         pdwAudioBytes2: u32,
         dwFlags: DSBLOCK,
     ) -> u32 {
-        crate::winmm::mark_audio_timer();
+        crate::hooks::mark_audio_timer();
         note_thread(ctx, 0);
         // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Lock. Both first-region pointers
         // are required; the results start out null and 0. Windows (tests/dsound.c:1920/1928,

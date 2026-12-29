@@ -259,6 +259,7 @@ thread_local! {
 /// then reads positions without mixing first, see dsound pump_with).
 #[cfg(any(test, feature = "test-util"))]
 pub fn as_timer<R>(id: u32, f: impl FnOnce() -> R) -> R {
+    crate::register_hooks();
     let was = CURRENT.replace(Some(id));
     let r = f();
     CURRENT.set(was);
@@ -574,8 +575,8 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
 
 /// Tests: push an immediately-due one-shot timer without waking parked waiters, so a wait test
 /// can control the exact wake source (e.g. `ReleaseMutex` with an overdue timer already pending).
-#[cfg(test)]
-pub(crate) fn test_push_due_timer(callback: u32) -> u32 {
+#[cfg(any(test, feature = "test-util"))]
+pub fn test_push_due_timer(callback: u32) -> u32 {
     let mut state = state();
     state.next_timer_id += 1;
     let id = state.next_timer_id;
@@ -594,8 +595,8 @@ pub(crate) fn test_push_due_timer(callback: u32) -> u32 {
 
 /// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
 /// is due now, so `run_timers` here runs nothing.
-#[cfg(test)]
-pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
     RUNNING.store(thread_id, Ordering::Release);
     let wake = {
         let mut state = state();

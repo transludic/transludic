@@ -20,7 +20,9 @@ pub use misc::{
     urlmon, uxtheme, version, wininet, winspool, wintrust, wmvcore, wnaspi32, wtsapi32,
     x3daudio1_1, xinput1_3, xinput1_4,
 };
+// win32/winapi_winmm: winmm (crate split X5).
 pub use winapi_core::*;
+pub use winmm_leaf::winmm;
 
 /// Register hooks and COM class factories owned by split-out leaf crates.
 /// Called once before any guest code runs (`program::run`, `load`, `load_x64`) and by facade tests.
@@ -29,6 +31,7 @@ pub fn install_leaf_hooks() {
     ONCE.call_once(|| {
         dsound_leaf::register_hooks();
         dx_legacy::register_hooks();
+        winmm_leaf::register_hooks();
     });
 }
 
@@ -694,6 +697,87 @@ mod wtrace_replay {
             concat!(module_path!(), "::comctl32"),
             "comctl32",
             include_str!("../../winapi/tests/wtrace/comctl32.json"),
+        );
+    }
+
+    /// The winmm fixture: winmm is winapi_winmm's, not in the core's table.
+    #[test]
+    fn winmm() {
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::winmm"),
+            "winmm",
+            include_str!("../../winapi/tests/wtrace/winmm.json"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod no_guest_write_tests;
+
+#[cfg(test)]
+mod do_nothing_logged_facade_tests {
+    /// Logged by the wrapper as the program calls them (spanning core + leaf crates).
+    #[test]
+    fn the_wrapper_logs_them() {
+        use crate::stub_kind::{IGNORES, IGNORES_FAILS, name};
+        let silent: Vec<_> = [
+            "d3d6::IDirect3DDevice3::BeginIndexed",
+            "d3d6::IDirect3DDevice3::End",
+            "d3d6::IDirect3DDevice3::Index",
+            "d3d6::IDirect3DDevice3::Vertex",
+            "d3d6::IDirect3DViewport3::NextLight",
+            "d3d6::IDirect3DViewport3::TransformVertices",
+            "d3d6::IDirectDrawClipper::GetClipList",
+            "d3d6::IDirectDrawClipper::SetClipList",
+            "d3d9::IDirect3DVolumeTexture9::GenerateMipSubLevels",
+            "imm32::ImmGetCandidateListA",
+            "imm32::ImmGetCandidateListW",
+            "imm32::ImmGetCompositionStringA",
+            "imm32::ImmGetCompositionStringW",
+            "imm32::ImmGetIMEFileNameA",
+            "user32::DrawEdge",
+            "user32::DrawIcon",
+            "winmm::midiInAddBuffer",
+            "winmm::midiInClose",
+            "winmm::midiInMessage",
+            "winmm::midiInPrepareHeader",
+            "winmm::midiInReset",
+            "winmm::midiInStart",
+            "winmm::midiInStop",
+            "winmm::midiInUnprepareHeader",
+            "winmm::midiOutClose",
+            "winmm::midiOutLongMsg",
+            "winmm::midiOutPrepareHeader",
+            "winmm::midiOutReset",
+            "winmm::midiOutShortMsg",
+            "winmm::midiOutUnprepareHeader",
+            "winmm::mixerClose",
+        ]
+        .into_iter()
+        .map(|f| (f, crate::export_kind(f).map(name)))
+        .filter(|(_, k)| ![Some(name(IGNORES)), Some(name(IGNORES_FAILS))].contains(k))
+        .collect();
+        assert!(silent.is_empty(), "not logged by the wrapper: {silent:?}");
+    }
+
+    /// Direct3D 8's SetCursorPosition logs itself via faked! (moved from winmm's test).
+    #[test]
+    fn d3d8_set_cursor_position_logs_itself() {
+        winapi_core::test_util::in_own_process(
+            concat!(module_path!(), "::d3d8_set_cursor_position_logs_itself"),
+            || {
+                let mut ctx = winapi_core::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                let r = crate::d3d8::IDirect3DDevice8::SetCursorPosition(&mut ctx, 0, 1, 1, 0);
+                assert_eq!(r, 0);
+                let hits: u64 = crate::faked::snapshot()
+                    .iter()
+                    .filter(|(_, _, what, _)| what.starts_with("SetCursorPosition:"))
+                    .map(|(.., n)| *n)
+                    .sum();
+                assert_eq!(hits, 1);
+            },
         );
     }
 }

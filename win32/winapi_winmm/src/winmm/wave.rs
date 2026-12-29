@@ -216,7 +216,7 @@ impl Notify {
                 crate::user32::PostThreadMessageA(ctx, tid, msg, hwo, hdr);
             }
             Notify::Event(h) => {
-                crate::kernel32::SetEvent(ctx, crate::handle::HANDLE::from_raw(h));
+                crate::kernel32::SetEvent(ctx, crate::HANDLE::from_raw(h));
             }
         }
     }
@@ -915,7 +915,7 @@ fn report_done(
 ) {
     use std::sync::atomic::Ordering::Acquire;
     let event = match *notify {
-        Notify::Event(h) => Some(crate::handle::HANDLE::from_raw(h)),
+        Notify::Event(h) => Some(crate::HANDLE::from_raw(h)),
         _ => None,
     };
     let started = host::host().time();
@@ -1341,7 +1341,7 @@ mod handle_tests {
     use crate::test_util::{context, in_own_process};
 
     fn probe(name: &str) -> u32 {
-        include_str!("../jksw_wine_probe.txt")
+        include_str!("../../../winapi/src/jksw_wine_probe.txt")
             .lines()
             .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(" ret=")))
             .and_then(|r| r.split(' ').next())

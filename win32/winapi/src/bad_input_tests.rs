@@ -380,55 +380,7 @@ fn create_thread_bad_id_pointer() {
     assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
 }
 
-/// winmm: a bad or unaligned WAVEHDR or format pointer (ref_from_prefix unwrapped an alignment
-/// or size error) is MMSYSERR_INVALPARAM; an unaligned good header works; mmioRead into a
-/// bad buffer is -1 and reads what is left of the data otherwise.
-#[test]
-fn winmm_bad_headers_and_buffers() {
-    in_own_process(
-        concat!(module_path!(), "::winmm_bad_headers_and_buffers"),
-        || {
-            let mut ctx = context();
-            use crate::winmm::{
-                mmioOpenA, mmioRead, waveOutOpen, waveOutPrepareHeader, waveOutWrite,
-            };
-            const MMSYSERR_INVALPARAM: u32 = 11;
-            let size = 32; // sizeof(WAVEHDR)
-            for pwh in [PAST, TAIL] {
-                assert_eq!(
-                    waveOutPrepareHeader(&mut ctx, 1, pwh, size),
-                    MMSYSERR_INVALPARAM
-                );
-                // No device open: the handle is checked before the header (Wine: waveOutWrite).
-                assert_eq!(waveOutWrite(&mut ctx, 1, pwh, size), 5);
-            }
-            // provenance: wine-informed dlls/winmm/waveform.c waveOutPrepareHeader
-            // An unaligned header is read, not refused as a bad pointer: with no device open it
-            // is MMSYSERR_INVALHANDLE, and one already prepared is accepted before the handle
-            // is checked (Wine: waveform.c waveOutPrepareHeader).
-            ctx.memory.write::<u32>(0x2001 + 16, 1); // dwFlags: WHDR_DONE
-            assert_eq!(waveOutPrepareHeader(&mut ctx, 1, 0x2001, size), 5);
-            ctx.memory.write::<u32>(0x2001 + 16, 3); // WHDR_DONE | WHDR_PREPARED
-            assert_eq!(waveOutPrepareHeader(&mut ctx, 1, 0x2001, size), 0);
-            assert_eq!(ctx.memory.read::<u32>(0x2001 + 16), 3);
-            // waveOutOpen with a format running off the memory.
-            assert_eq!(
-                waveOutOpen(&mut ctx, 0x2100, 0, TAIL, 0, 0, 0),
-                MMSYSERR_INVALPARAM
-            );
-            // A memory file of 8 bytes: reads past its end get what is left; a bad buffer is -1.
-            ctx.memory.write::<[u8; 8]>(0x3000, *b"RIFFdata");
-            let mut info = [0u32; 18];
-            (info[1], info[5], info[6]) = (u32::from_le_bytes(*b"MEM "), 8, 0x3000);
-            ctx.memory.write(0x2200, info);
-            let h = mmioOpenA(&mut ctx, 0, 0x2200, 0);
-            assert_ne!(h, 0);
-            assert_eq!(mmioRead(&mut ctx, h, PAST, 4), -1);
-            assert_eq!(mmioRead(&mut ctx, h, 0x3100, 100), 8);
-            assert_eq!(mmioRead(&mut ctx, h, 0x3100, 100), 0);
-        },
-    );
-}
+// winmm_bad_headers_and_buffers moved to win32/winapi_winmm/src/lib.rs.
 
 /// lstrcpyW: a source without a terminator before the end of memory, or NULL, is NULL with
 /// ERROR_INVALID_PARAMETER (Wine: kernel32/virtual.c, under __TRY); GetLogicalDriveStringsA and

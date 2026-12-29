@@ -45,6 +45,7 @@ members = [
   "win32/winapi_dsound",
   "win32/winapi_dx_legacy",
   "win32/winapi_misc",
+  "win32/winapi_winmm",
   "win32/winapi_facade",
 ]
 

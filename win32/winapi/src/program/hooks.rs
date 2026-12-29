@@ -9,10 +9,6 @@ use crate::hooks::{HeapStat, Hooks, ThreadObject};
 /// The set: every slot, from the module that owns the function.
 pub(crate) fn all() -> Hooks {
     Hooks {
-        in_timer: crate::winmm::in_timer,
-        next_timer_in: crate::winmm::next_timer_in,
-        take_timer_counts: crate::winmm::take_timer_counts,
-        run_timers: crate::winmm::run_timers,
         in_critical_section: crate::kernel32::in_critical_section,
         own_suspended: crate::kernel32::own_suspended,
         self_suspended: crate::kernel32::self_suspended,

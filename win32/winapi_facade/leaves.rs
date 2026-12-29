@@ -9,4 +9,5 @@ const LEAF_CRATES: &[&str] = &[
     "winapi_dsound",
     "winapi_dx_legacy",
     "winapi_misc",
+    "winapi_winmm",
 ];

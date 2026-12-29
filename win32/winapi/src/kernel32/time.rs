@@ -30,7 +30,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     if dwMilliseconds == 0 {
         // Give the rest of the time slice to a thread that waits for its turn.
         if timers {
-            crate::winmm::run_timers(ctx);
+            crate::hooks::run_timers(ctx);
         }
         // Nothing else ran: a loop of these spins (idle.rs yielded: after a while, a short sleep).
         if !crate::gil::yield_now() {
@@ -48,7 +48,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     let start = host::host().time();
     loop {
         // Whether this thread could run the due timers (another thread's pass may hold them).
-        let ran = !timers || crate::winmm::run_timers(ctx);
+        let ran = !timers || crate::hooks::run_timers(ctx);
         let now = host::host().time();
         if dwMilliseconds == INFINITE {
             // No deadline at all (a chain of long timed waits would let parked mode's idle
@@ -56,7 +56,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
             // winmm timer, then waiting again.
             let due = || {
                 timers
-                    .then(|| crate::winmm::next_timer_in(host::host().time()))
+                    .then(|| crate::hooks::next_timer_in(host::host().time()))
                     .flatten()
             };
             // A due timer this thread couldn't run (another thread's pass holds them, or a
@@ -82,7 +82,7 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
             dwMilliseconds.wrapping_sub(elapsed).min(CHUNK)
         };
         let next = if timers {
-            crate::winmm::next_timer_in(now)
+            crate::hooks::next_timer_in(now)
         } else {
             None
         };

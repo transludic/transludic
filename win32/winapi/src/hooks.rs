@@ -32,14 +32,6 @@ pub struct ThreadObject {
 
 /// The slots. Each says whose function fills it.
 pub struct Hooks {
-    /// winmm: a timer callback is running on this thread.
-    pub in_timer: fn() -> bool,
-    /// winmm: ms from `now` until the next timer is due (0 if one is due), None without one that may run.
-    pub next_timer_in: fn(u32) -> Option<i32>,
-    /// winmm: (timer callbacks run, ticks dropped) since the last call.
-    pub take_timer_counts: fn() -> (u32, u32),
-    /// winmm: run the timers that are due (false if this thread couldn't).
-    pub run_timers: fn(&mut Context) -> bool,
     /// kernel32: this thread holds a critical section.
     pub in_critical_section: fn() -> bool,
     /// kernel32: this thread's suspend count is above 0 (None: not a known thread).
@@ -112,22 +104,6 @@ fn get() -> &'static Hooks {
             }
         }
     }
-}
-
-pub fn in_timer() -> bool {
-    (get().in_timer)()
-}
-
-pub fn next_timer_in(now: u32) -> Option<i32> {
-    (get().next_timer_in)(now)
-}
-
-pub fn take_timer_counts() -> (u32, u32) {
-    (get().take_timer_counts)()
-}
-
-pub fn run_timers(ctx: &mut Context) -> bool {
-    (get().run_timers)(ctx)
 }
 
 pub fn in_critical_section() -> bool {
@@ -287,4 +263,86 @@ pub fn dinput_event_mapped(keyboard: bool, default_ofs: u32) -> bool {
     DINPUT_EVENT_MAPPED
         .get()
         .is_none_or(|f| f(keyboard, default_ofs))
+}
+
+/// Leaf-crate Windows Multimedia hooks registered by `winapi_winmm` (at startup via
+/// `winapi_facade`, and on first `winmm` use). When unset (no `winmm` timer exists), queries
+/// return empty-state defaults (`in_timer = false`, `next_timer_in = None`,
+/// `take_timer_counts = (0, 0)`, `run_timers = true`, `has_audio_timers = false`) and
+/// notifications are no-ops.
+struct WinmmHooks {
+    in_timer: fn() -> bool,
+    next_timer_in: fn(u32) -> Option<i32>,
+    take_timer_counts: fn() -> (u32, u32),
+    run_timers: fn(&mut Context) -> bool,
+    has_audio_timers: fn() -> bool,
+    mark_audio_timer: fn(),
+    run_audio_timers: fn(&mut Context),
+    thread_exiting: fn(u32),
+}
+
+static WINMM_HOOKS: OnceLock<WinmmHooks> = OnceLock::new();
+
+/// Install `winmm`'s timer, audio-timer, and thread-teardown callbacks. Idempotent.
+#[allow(clippy::too_many_arguments)]
+pub fn install_winmm(
+    in_timer: fn() -> bool,
+    next_timer_in: fn(u32) -> Option<i32>,
+    take_timer_counts: fn() -> (u32, u32),
+    run_timers: fn(&mut Context) -> bool,
+    has_audio_timers: fn() -> bool,
+    mark_audio_timer: fn(),
+    run_audio_timers: fn(&mut Context),
+    thread_exiting: fn(u32),
+) {
+    let _ = WINMM_HOOKS.set(WinmmHooks {
+        in_timer,
+        next_timer_in,
+        take_timer_counts,
+        run_timers,
+        has_audio_timers,
+        mark_audio_timer,
+        run_audio_timers,
+        thread_exiting,
+    });
+}
+
+pub fn in_timer() -> bool {
+    WINMM_HOOKS.get().is_some_and(|h| (h.in_timer)())
+}
+
+pub fn next_timer_in(now: u32) -> Option<i32> {
+    WINMM_HOOKS.get().and_then(|h| (h.next_timer_in)(now))
+}
+
+pub fn take_timer_counts() -> (u32, u32) {
+    WINMM_HOOKS
+        .get()
+        .map_or((0, 0), |h| (h.take_timer_counts)())
+}
+
+pub fn run_timers(ctx: &mut Context) -> bool {
+    WINMM_HOOKS.get().is_none_or(|h| (h.run_timers)(ctx))
+}
+
+pub fn has_audio_timers() -> bool {
+    WINMM_HOOKS.get().is_some_and(|h| (h.has_audio_timers)())
+}
+
+pub fn mark_audio_timer() {
+    if let Some(h) = WINMM_HOOKS.get() {
+        (h.mark_audio_timer)();
+    }
+}
+
+pub fn run_audio_timers(ctx: &mut Context) {
+    if let Some(h) = WINMM_HOOKS.get() {
+        (h.run_audio_timers)(ctx);
+    }
+}
+
+pub fn winmm_thread_exiting(thread_id: u32) {
+    if let Some(h) = WINMM_HOOKS.get() {
+        (h.thread_exiting)(thread_id);
+    }
 }

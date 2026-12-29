@@ -1,5 +1,5 @@
-# win32/winapi/src/winmm/errtext_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/winmm/errtext_wine.rs"
+# win32/winapi_winmm/src/winmm/errtext_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_winmm/src/winmm/errtext_wine.rs"
 class = "wine-port"
 scope = "file"
 functions = ["the MMSYSERR/WAVERR/MIDIERR text table (wine-data)", "the error-number range check (wine-port)"]

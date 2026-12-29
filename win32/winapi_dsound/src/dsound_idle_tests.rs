@@ -114,7 +114,7 @@ fn device_released_by_a_timer_mid_pump_opens_no_stream() {
             }
             device::adopt(DS, 0x7200);
             pump_fills(ctx, "playing");
-            crate::winmm::add_test_audio_timer(0x7300_0001, crate::test_util::CALLBACK_A);
+            winmm_leaf::winmm::add_test_audio_timer(0x7300_0001, crate::test_util::CALLBACK_A);
             let calls = std::rc::Rc::new(std::cell::Cell::new(0));
             let c = calls.clone();
             crate::test_util::ON_CALLBACK.with(|cb| {

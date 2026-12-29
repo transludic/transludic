@@ -1415,6 +1415,7 @@ dependencies = [
  "runtime",
  "win32-derive",
  "winapi 0.1.0",
+ "winapi_winmm",
  "zerocopy",
 ]
 
@@ -1440,6 +1441,7 @@ dependencies = [
  "winapi_dsound",
  "winapi_dx_legacy",
  "winapi_misc",
+ "winapi_winmm",
 ]
 
 [[package]]
@@ -1453,6 +1455,20 @@ dependencies = [
  "runtime",
  "win32-derive",
  "winapi 0.1.0",
+]
+
+[[package]]
+name = "winapi_winmm"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.0",
+ "bitflags-derive",
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+ "zerocopy",
 ]
 
 [[package]]

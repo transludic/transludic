@@ -27,6 +27,7 @@ zerocopy = { workspace = true }
 
 [dev-dependencies]
 winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+winmm_leaf = { package = "winapi_winmm", path = "../winapi_winmm", features = ["test-util"] }
 
 [features]
 x64 = ["winapi/x64"]

@@ -1,5 +1,5 @@
-# win32/winapi/src/winmm/play_sound.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/winmm/play_sound.rs"
+# win32/winapi_winmm/src/winmm/play_sound.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_winmm/src/winmm/play_sound.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["sndPlaySoundA", "sndPlaySoundW"]

@@ -1,0 +1,5 @@
+# Accepted implicit-panic findings for winapi_winmm (moved from win32/winapi/implicit-panics.accepted).
+winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
+winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
+winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1
+winmm/time.rs::timeSetEvent::arith::state.next_timer_id+=1 1

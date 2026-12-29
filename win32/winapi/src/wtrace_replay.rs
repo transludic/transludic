@@ -1527,16 +1527,7 @@ fn seq_advapi32() {
     });
 }
 
-#[test]
-fn winmm() {
-    replay_test(
-        concat!(module_path!(), "::winmm"),
-        "winmm",
-        include_str!("../tests/wtrace/winmm.json"),
-    );
-}
-
-// d3dx9_33: winapi_facade (src/wtrace_replay.rs), whose table has d3dx9_27's builtins.
+// winmm, d3dx9_33, comctl32: winapi_facade (src/lib.rs), whose table has every leaf crate's builtins.
 
 #[test]
 fn msvcr71() {

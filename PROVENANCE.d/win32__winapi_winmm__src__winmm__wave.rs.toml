@@ -1,5 +1,5 @@
-# win32/winapi/src/winmm/wave.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/winmm/wave.rs"
+# win32/winapi_winmm/src/winmm/wave.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_winmm/src/winmm/wave.rs"
 class = "wine-data"
 scope = "partial"
 functions = ["waveOutGetDevCapsA"]

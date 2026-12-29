@@ -115,7 +115,7 @@ fn get_current_position_never_steps_back() {
             let full = vec![0u8; 4410 * HOST_FRAME_BYTES as usize];
             let (pplay, pwrite) = (0x2000, 0x2004);
             let mut poll = |ctx: &mut Context| {
-                crate::winmm::as_timer(1, || {
+                winmm_leaf::winmm::as_timer(1, || {
                     assert_eq!(
                         IDirectSoundBuffer::GetCurrentPosition(ctx, this, pplay, pwrite),
                         DS_OK

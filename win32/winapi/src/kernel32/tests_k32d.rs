@@ -47,22 +47,10 @@ static AFTER_WAIT_RELEASE: AtomicU32 = AtomicU32::new(0);
 static FIRST: AtomicU32 = AtomicU32::new(0);
 /// SIGNAL: the last callback's TimerOrWaitFired (u32::MAX before any).
 static FIRED: AtomicU32 = AtomicU32::new(u32::MAX);
-/// The CALLBACK_A timer (a winmm timeSetEvent callback, run inside a wait): it sets
-/// TIMER_ENTERED, enters the critical section at CS, leaves it and sets TIMER_DONE.
-const CS: u32 = 0x3100;
-static TIMER_ENTERED: AtomicU32 = AtomicU32::new(0);
-static TIMER_DONE: AtomicU32 = AtomicU32::new(0);
 
 fn install_callback() {
     crate::test_util::ON_CALLBACK.with(|c| {
-        *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, addr, a| {
-            if addr == crate::test_util::CALLBACK_A {
-                super::SetEvent(ctx, HANDLE::from_raw(TIMER_ENTERED.load(SeqCst)));
-                super::EnterCriticalSection(ctx, CS);
-                super::LeaveCriticalSection(ctx, CS);
-                super::SetEvent(ctx, HANDLE::from_raw(TIMER_DONE.load(SeqCst)));
-                return;
-            }
+        *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
             let event = HANDLE::from_raw(a[0]);
             match MODE.load(SeqCst) {
                 SIGNAL => {
@@ -361,62 +349,7 @@ fn unregister_from_the_callback() {
     );
 }
 
-// Review round 1 of crysk32d, finding 1. Wine: dlls/ntdll/threadpool.c RtlDeregisterWaitEx
-// (without a completion event) never waits: TpSetWait(NULL), then STATUS_PENDING only while a
-// callback of the wait is pending or running, else STATUS_SUCCESS; kernel32's UnregisterWait
-// -> TRUE. Windows runs winmm timer callbacks on its own timer thread; here the wait thread
-// runs a due one inside its wait. Thread A holds a critical section that such a timer callback
-// needs and unregisters the wait: the call returns TRUE (no wait callback was granted) at once.
-// Before the fix it waited for the wait thread to leave its wait, which it never did.
-#[test]
-fn unregister_does_not_wait_for_the_wait_thread() {
-    crate::test_util::in_own_process(
-        concat!(
-            module_path!(),
-            "::unregister_does_not_wait_for_the_wait_thread"
-        ),
-        || {
-            let mut ctx = thread_context();
-            let ctx = &mut ctx;
-            let entered = event(ctx, true, false);
-            let done = event(ctx, true, false);
-            TIMER_ENTERED.store(entered.to_raw(), SeqCst);
-            TIMER_DONE.store(done.to_raw(), SeqCst);
-            super::InitializeCriticalSection(ctx, CS);
-            // In the section, this thread's own waits run no timers (sync.rs in_critical_section).
-            super::EnterCriticalSection(ctx, CS);
-            let never = event(ctx, false, false);
-            let complete = event(ctx, false, false);
-            let w = super::RegisterWaitForSingleObjectEx(
-                ctx,
-                never,
-                crate::test_util::CALLBACK_2,
-                complete.to_raw().into(),
-                u32::MAX,
-                0,
-            );
-            assert!(!w.is_null());
-            // The timer is set while the wait thread already sleeps in its wait, made with the
-            // winapi lock (gil::wait_until): setting it ends that sleep too.
-            wait_until(
-                ctx,
-                "the wait thread's wait",
-                crate::gil::has_signal_waiters,
-            );
-            super::Sleep(ctx, 50);
-            crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
-            crate::winmm::thread_exiting(99);
-            // The wait thread runs the due timer, whose callback blocks on the section.
-            assert_eq!(super::WaitForSingleObject(ctx, entered, INFINITE), 0);
-            set_last_error(0xdead_beef);
-            assert!(super::UnregisterWait(ctx, w.to_raw()));
-            super::LeaveCriticalSection(ctx, CS);
-            assert_eq!(super::WaitForSingleObject(ctx, done, INFINITE), 0);
-            // No wait callback ran (the object never signalled).
-            assert_eq!(super::WaitForSingleObject(ctx, complete, 0), 0x102);
-        },
-    );
-}
+// unregister_does_not_wait_for_the_wait_thread moved to win32/winapi_winmm/src/lib.rs.
 
 // Review round 1 of crysk32d, finding 2. Wine: kernel32/tests/sync.c 319-323 (a mutex opened
 // with GENERIC_READ | GENERIC_WRITE can't be waited on: WAIT_FAILED, ERROR_ACCESS_DENIED);

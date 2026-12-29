@@ -125,7 +125,7 @@ mod tests {
     /// joystick).
     #[test]
     fn joysticks_as_wine() {
-        let probe = include_str!("../jksw_wine_probe.txt");
+        let probe = include_str!("../../../winapi/src/jksw_wine_probe.txt");
         let want = |name: &str| -> u32 {
             probe
                 .lines()

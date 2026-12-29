@@ -146,14 +146,14 @@ fn clock_read_sends_a_held_write_once_due() {
                 lock_unlock(ctx, s);
                 assert!(held(s), "a second write at once is held");
                 clock::set(start.wrapping_add(PRIMARY_PRESENT_MS - 1));
-                crate::winmm::timeGetTime(ctx);
+                crate::kernel32::GetTickCount(ctx);
                 assert!(
                     held(s),
                     "a clock read before the interval has passed sends nothing"
                 );
                 assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 1);
                 clock::set(start.wrapping_add(PRIMARY_PRESENT_MS));
-                crate::winmm::timeGetTime(ctx);
+                crate::kernel32::GetTickCount(ctx);
                 assert!(!held(s));
                 assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 2);
             }

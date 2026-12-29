@@ -33,6 +33,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 
 pub fn state() -> RankedMutexGuard<State> {
+    crate::register_hooks();
     let audit = lock_audit::push(lock_audit::D3D_GDI_AUDIO, "winmm::STATE");
     RankedMutexGuard::new(STATE.lock().unwrap(), audit)
 }

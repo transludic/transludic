@@ -309,7 +309,7 @@ fn register_wait(
     let name = format!("registered wait {:x}", hObject.to_raw());
     let (thread, _) = lock().create_thread(ctx, name, false, move |ctx| {
         w.thread_id.store(ctx.thread_id, Ordering::Release);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if let Some(f) = *TEST_HOOK.lock().unwrap() {
             f();
         }
@@ -410,8 +410,14 @@ fn register_wait(
 }
 
 /// Tests: run at the top of each wait thread (to install its ON_CALLBACK).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(super) static TEST_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Tests: set `TEST_HOOK` from split-out leaf crates built with `test-util`.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_waitreg_test_hook(hook: Option<fn()>) {
+    *TEST_HOOK.lock().unwrap() = hook;
+}
 
 /// Tests: run on the wait thread as each wait returns, before its result is acted on.
 #[cfg(test)]

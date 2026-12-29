@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::Ptr;
-use crate::test_util::{CALLBACK_A, context, in_own_process};
+use crate::test_util::{context, in_own_process};
 
 /// `s` (with its NUL) at `addr`.
 fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
@@ -18,42 +18,7 @@ fn own_dir(tag: &str) -> std::path::PathBuf {
     super::test_tmpdir::fresh_dir(&format!("winapi-k32retro2-{tag}"))
 }
 
-/// This process's CPU time (user + system) in clock ticks, from /proc/self/stat.
-fn cpu_ticks() -> u64 {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-    // Fields after the command's closing parenthesis: state is field 3, utime 14, stime 15.
-    let rest = &stat[stat.rfind(')').unwrap() + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
-}
-
-// provenance: clean (expected behaviour: Microsoft's Sleep docs, INFINITE "the thread never
-// wakes"; a waiting thread uses no processor time (Wine: NtDelayExecution blocks))
-/// Sleep(INFINITE) while a winmm timer is due that this thread can't run (another thread's pass
-/// holds the timers) waits instead of spinning with the turn held.
-#[test]
-fn sleep_infinite_beside_a_held_timer_pass_does_not_spin() {
-    in_own_process(
-        concat!(
-            module_path!(),
-            "::sleep_infinite_beside_a_held_timer_pass_does_not_spin"
-        ),
-        || {
-            let _ctx = context();
-            crate::winmm::hold_pass_with_a_due_timer(99, CALLBACK_A);
-            std::thread::spawn(|| {
-                let mut ctx = context();
-                Sleep(&mut ctx, 0xffff_ffff);
-            });
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let before = cpu_ticks();
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            let used = cpu_ticks() - before;
-            // A spinning loop takes ~60 ticks (100 Hz) of these 600 ms; a waiting one ~0.
-            assert!(used < 20, "Sleep(INFINITE) used {used} ticks in 600 ms");
-        },
-    );
-}
+// sleep_infinite_beside_a_held_timer_pass_does_not_spin moved to win32/winapi_winmm/src/lib.rs.
 
 // provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c GetPrivateProfileStringA
 // converts into len - 1 bytes with WideCharToMultiByte and stores the NUL at buffer[ret])
@@ -315,62 +280,7 @@ fn cd_at_the_c_root_keeps_c_listings() {
     );
 }
 
-// provenance: clean (expected behaviour: Windows runs winmm timer callbacks on one timer
-// thread, one at a time, so a second thread can't run them while one does)
-/// run_timers says whether this thread ran the due timers: not while another thread's pass
-/// holds them (Sleep(INFINITE) then sleeps a millisecond instead of spinning), yes otherwise.
-#[test]
-fn run_timers_reports_a_held_pass() {
-    in_own_process(
-        concat!(module_path!(), "::run_timers_reports_a_held_pass"),
-        || {
-            let mut ctx = context();
-            crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
-            assert!(!crate::winmm::run_timers(&mut ctx));
-            crate::winmm::thread_exiting(99);
-            // The pass free: this thread runs the due timer (CALLBACK_A).
-            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
-            let seen = ran.clone();
-            crate::test_util::ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(move |_, addr, _| {
-                    seen.set(seen.get() || addr == CALLBACK_A)
-                }))
-            });
-            assert!(crate::winmm::run_timers(&mut ctx));
-            assert!(ran.get(), "the due timer's callback ran");
-        },
-    );
-}
-
-// provenance: clean (expected behaviour: Windows runs a due timeSetEvent callback while the
-// program's thread sleeps forever)
-/// Sleep(INFINITE) runs a timer that is due when this thread can take the pass. Sleep never
-/// returns, so the callback ends the child test with the panic it expects; the parent, seeing
-/// the child pass, panics the same way (a child whose Sleep returned fails: "did not panic").
-#[test]
-#[should_panic(expected = "the due timer ran during Sleep(INFINITE)")]
-fn sleep_infinite_runs_a_due_timer() {
-    let out = crate::test_util::in_own_process_output(
-        concat!(module_path!(), "::sleep_infinite_runs_a_due_timer"),
-        || {
-            let mut ctx = context();
-            crate::winmm::hold_pass_with_a_due_timer(99, CALLBACK_A);
-            crate::winmm::thread_exiting(99);
-            crate::test_util::ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(|_, addr, _| {
-                    if addr == CALLBACK_A {
-                        panic!("the due timer ran during Sleep(INFINITE)");
-                    }
-                }))
-            });
-            Sleep(&mut ctx, 0xffff_ffff);
-        },
-    );
-    // The parent (the child's output is empty): its child panicked as expected.
-    if !out.is_empty() {
-        panic!("the due timer ran during Sleep(INFINITE)");
-    }
-}
+// run_timers_reports_a_held_pass and sleep_infinite_runs_a_due_timer moved to win32/winapi_winmm/src/lib.rs.
 
 // provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c GetPrivateProfileIntA
 // converts the names with the ANSI code page (Windows-1252) as it reads the file)

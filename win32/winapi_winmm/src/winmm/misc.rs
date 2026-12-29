@@ -108,7 +108,7 @@ mod aux_mci_tests {
     use super::*;
 
     fn probe(name: &str) -> u32 {
-        include_str!("../jksw_wine_probe.txt")
+        include_str!("../../../winapi/src/jksw_wine_probe.txt")
             .lines()
             .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(" ret=")))
             .and_then(|r| r.split(' ').next())
@@ -230,7 +230,10 @@ mod aux_mci_tests {
             mci(ctx, 0xffff, MCI_SYSINFO, 0x100, parms),
             probe("mci_sysinfo_cd")
         );
-        assert!(include_str!("../jksw_wine_probe.txt").contains("mci_sysinfo_cd ret=0 n=7"));
+        assert!(
+            include_str!("../../../winapi/src/jksw_wine_probe.txt")
+                .contains("mci_sysinfo_cd ret=0 n=7")
+        );
         assert_eq!(ctx.memory.read::<u32>(n), 0, "no MCI drivers here");
 
         // MCI_SysInfo's checks.
@@ -268,7 +271,10 @@ mod aux_mci_tests {
             mci(ctx, 0, MCI_SYSINFO, 0x100, parms),
             probe("mci_sysinfo_type_cd")
         );
-        assert!(include_str!("../jksw_wine_probe.txt").contains("mci_sysinfo_type_cd ret=0 n=1"));
+        assert!(
+            include_str!("../../../winapi/src/jksw_wine_probe.txt")
+                .contains("mci_sysinfo_type_cd ret=0 n=1")
+        );
         assert_eq!(ctx.memory.read::<u32>(n), 0, "no CD audio driver here");
         ctx.memory.write::<[u32; 5]>(parms, [0, n, 4, 0, 520]);
         assert_eq!(
@@ -283,7 +289,7 @@ mod aux_mci_tests {
         let name = 0x3300;
         ctx.memory.write::<[u32; 5]>(parms, [0, name, 64, 1, 0]);
         assert!(
-            include_str!("../jksw_wine_probe.txt")
+            include_str!("../../../winapi/src/jksw_wine_probe.txt")
                 .contains("mci_sysinfo_name1 ret=0 name=MPEGVideo")
         );
         assert_eq!(

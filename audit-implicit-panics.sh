@@ -31,7 +31,7 @@ LINTS=(-A clippy::all -W clippy::indexing_slicing -W clippy::arithmetic_side_eff
 DOS_ENTRY='int|in_|in16|out|out16|service|bios_stub|irq16|interrupt|port_in|port_out|int21|int21_real|int10|int10_real|int16|int1a|int33|int2f|int15|int31|services|real_mode_call|deliver_pending|poll_host|mouse_events'
 rc=0
 if [ "$ACCEPT" = --shrink ]; then
-  for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "winapi_dsound:win32/winapi_dsound:" "winapi_dx_legacy:win32/winapi_dx_legacy:" "winapi_misc:win32/winapi_misc:" "dos:dos:$DOS_ENTRY"; do
+  for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "winapi_dsound:win32/winapi_dsound:" "winapi_dx_legacy:win32/winapi_dx_legacy:" "winapi_misc:win32/winapi_misc:" "winapi_winmm:win32/winapi_winmm:" "dos:dos:$DOS_ENTRY"; do
     IFS=: read -r PKG CRATE ENTRY <<< "$spec"
     JSONS=()
     for j in "$OUT/$PKG-native.json" "$OUT/$PKG-wasm32.json"; do [ -s "$j" ] && JSONS+=("$j"); done
@@ -46,14 +46,14 @@ fi
 AUDITED=$(printf '%s\n' "${LINTS[@]}" | sed -n 's/^clippy::\(.*\)/\1/p' | grep -vx all | paste -sd'|')
 # A group allow turns them off too (issue 2340): warnings or clippy::restriction, at crate or
 # module level, and a [lints] table in the crate's Cargo.toml (or lints.workspace).
-SUPP=$(cd "$T" && { grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_dsound/src win32/winapi_dx_legacy/src win32/winapi_misc/src dos/src
-  grep -rnE "(allow|expect)\([^)]*(\bwarnings\b|clippy::restriction\b)" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_dsound/src win32/winapi_dx_legacy/src win32/winapi_misc/src dos/src
-  grep -nHE "^[[:space:]]*(\[lints|lints[.[:space:]=])" win32/winapi/Cargo.toml win32/winapi_d3dx9/Cargo.toml win32/winapi_dsound/Cargo.toml win32/winapi_dx_legacy/Cargo.toml win32/winapi_misc/Cargo.toml dos/Cargo.toml; } 2>/dev/null)
+SUPP=$(cd "$T" && { grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_dsound/src win32/winapi_dx_legacy/src win32/winapi_misc/src win32/winapi_winmm/src dos/src
+  grep -rnE "(allow|expect)\([^)]*(\bwarnings\b|clippy::restriction\b)" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_dsound/src win32/winapi_dx_legacy/src win32/winapi_misc/src win32/winapi_winmm/src dos/src
+  grep -nHE "^[[:space:]]*(\[lints|lints[.[:space:]=])" win32/winapi/Cargo.toml win32/winapi_d3dx9/Cargo.toml win32/winapi_dsound/Cargo.toml win32/winapi_dx_legacy/Cargo.toml win32/winapi_misc/Cargo.toml win32/winapi_winmm/Cargo.toml dos/Cargo.toml; } 2>/dev/null)
 if [ -n "$SUPP" ]; then
   echo "implicit-panic gate: FAILED, an audited lint is suppressed (fix the site instead):"; echo "$SUPP"
   rc=1
 fi
-for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "winapi_dsound:win32/winapi_dsound:" "winapi_dx_legacy:win32/winapi_dx_legacy:" "winapi_misc:win32/winapi_misc:" "dos:dos:$DOS_ENTRY"; do
+for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "winapi_dsound:win32/winapi_dsound:" "winapi_dx_legacy:win32/winapi_dx_legacy:" "winapi_misc:win32/winapi_misc:" "winapi_winmm:win32/winapi_winmm:" "dos:dos:$DOS_ENTRY"; do
   IFS=: read -r PKG CRATE ENTRY <<< "$spec"
   JSONS=()
   run() {  # run <name> [cargo args]: clippy's JSON into $OUT/<name>.json

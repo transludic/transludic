@@ -134,7 +134,6 @@ pub mod user32;
 pub mod wbemprox;
 pub mod webgpu;
 pub mod wing32;
-pub mod winmm;
 pub mod ws2_32;
 pub mod wsock32;
 
@@ -253,8 +252,7 @@ pub const WIN64_ONLY: &[&str] = &[
     "user32::SetClassLongPtrW",
 ];
 
-#[cfg(test)]
-mod no_guest_write_tests;
+// no_guest_write_tests lives in winapi_facade (whose BUILTIN_TABLE includes winmm::timeGetTime).
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).

@@ -1,5 +1,5 @@
-# win32/winapi/src/winmm/mmio_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/winmm/mmio_wine.rs"
+# win32/winapi_winmm/src/winmm/mmio_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_winmm/src/winmm/mmio_wine.rs"
 class = "wine-port"
 scope = "file"
 functions = ["the mmio* API: I/O proc list, DOS/MEM procs, buffers, open/close/read/write/seek/info/advance, chunks, rename"]

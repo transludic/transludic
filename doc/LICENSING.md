@@ -130,7 +130,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/user32/paint.rs | `redraw` (port, in part) | dlls/win32u/dce.c |
 | win32/winapi/src/user32/resource.rs | `is_dib_monochrome` (port, in part) | dlls/user32/cursoricon.c |
 | win32/winapi/src/user32/window_rgn.rs | `InvalidateRgn`, `ValidateRgn` (port, in part) | dlls/win32u/dce.c |
-| win32/winapi/src/winmm/play_sound.rs | `sndPlaySoundA`, `sndPlaySoundW` (port, in part) | dlls/winmm/playsound.c |
+| win32/winapi_winmm/src/winmm/play_sound.rs | `sndPlaySoundA`, `sndPlaySoundW` (port, in part) | dlls/winmm/playsound.c |
 | win32/winapi_misc/src/dbghelp.rs | `default_search_path` (port, in part) | dlls/dbghelp/dbghelp.c |
 | win32/winapi_misc/src/msacm32/driver.rs | `acmFormatEnumA` (port, in part) | dlls/msacm32/format.c |
 | win32/winapi_misc/src/msvfw32.rs | `num_colours`, `DrawDibBegin`, `DrawDibDraw` (port, in part) | dlls/msvfw32/drawdib.c |
@@ -157,7 +157,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi_misc/src/shlwapi/printf_wine.rs | `format_shlwapi`: shlwapi/ntdll printf format parser and conversion dispatch (port, whole file) | dlls/ntdll/printf.h |
 | win32/winapi_misc/src/shlwapi/tests_string_wine.rs | `run_printf_tests`, `run_cmp_tests`: `test_printf_format` and `test_StrCmpLogicalW` case tables (Wine test data, in part) | dlls/shlwapi/tests/string.c |
 | win32/winapi_misc/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
-| win32/winapi/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
+| win32/winapi_winmm/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
 | win32/winapi_misc/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items); `WTHelperGetProvSignerFromChain`, `WTHelperGetProvCertFromChain` (port, in part) | dlls/wintrust/wintrust_main.c |
 | win32/winapi/src/d3dim/caps.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c, dlls/ddraw/device.c |
 | win32/winapi/src/d3dim/d3d.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c |
@@ -198,10 +198,10 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/profile_wine.rs | (port; k32crys1-fixes) | dlls/kernel32/profile.c |
 | win32/winapi/src/kernel32/find_short_wine.rs (when present) | `hash_short_file_name`, `is_legal_8dot3_name`, `is_invalid_dos_char`, `lower`, `wine_short_name`, `matches_short` (port, whole file; comes with cov-k32file3-fixes) | dlls/ntdll/unix/file.c |
 | win32/winapi/src/dxdiagn/tree_wine.rs | `system_info`, `display_device` (port; crysdx-fixes) | dlls/dxdiagn/provider.c |
-| win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
+| win32/winapi_winmm/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
 | win32/winapi_misc/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |
 | win32/winapi_misc/src/oleaut32/numparse_wine.rs | `parse_num_from_str`, `num_from_parse_num`, `parse_num_f64`, `parse_num_for_vt`: OLE Automation numeric string parser (port, whole file) | dlls/oleaut32/variant.c |
-| win32/winapi/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |
+| win32/winapi_winmm/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |
 | win32/winapi_dsound/src/dsound_wine.rs | `check_desc` (port) | dlls/dsound/dsound.c |
 | win32/winapi/src/program.rs | `LoadError::win32_error` (two status-to-error entries; data) | dlls/ntdll/error.c |
 | win32/winapi/src/msvcrt/locale_wine.rs (when present) | (port; comes with locale-fixes) | dlls/msvcrt/locale.c |

@@ -6,49 +6,7 @@
 
 use crate::test_util::{context, in_own_process};
 
-/// Logged by the wrapper as the program calls them.
-#[test]
-fn the_wrapper_logs_them() {
-    use crate::stub_kind::{IGNORES, IGNORES_FAILS, name};
-    let silent: Vec<_> = [
-        "d3d6::IDirect3DDevice3::BeginIndexed",
-        "d3d6::IDirect3DDevice3::End",
-        "d3d6::IDirect3DDevice3::Index",
-        "d3d6::IDirect3DDevice3::Vertex",
-        "d3d6::IDirect3DViewport3::NextLight",
-        "d3d6::IDirect3DViewport3::TransformVertices",
-        "d3d6::IDirectDrawClipper::GetClipList",
-        "d3d6::IDirectDrawClipper::SetClipList",
-        "d3d9::IDirect3DVolumeTexture9::GenerateMipSubLevels",
-        "imm32::ImmGetCandidateListA",
-        "imm32::ImmGetCandidateListW",
-        "imm32::ImmGetCompositionStringA",
-        "imm32::ImmGetCompositionStringW",
-        "imm32::ImmGetIMEFileNameA",
-        "user32::DrawEdge",
-        "user32::DrawIcon",
-        "winmm::midiInAddBuffer",
-        "winmm::midiInClose",
-        "winmm::midiInMessage",
-        "winmm::midiInPrepareHeader",
-        "winmm::midiInReset",
-        "winmm::midiInStart",
-        "winmm::midiInStop",
-        "winmm::midiInUnprepareHeader",
-        "winmm::midiOutClose",
-        "winmm::midiOutLongMsg",
-        "winmm::midiOutPrepareHeader",
-        "winmm::midiOutReset",
-        "winmm::midiOutShortMsg",
-        "winmm::midiOutUnprepareHeader",
-        "winmm::mixerClose",
-    ]
-    .into_iter()
-    .map(|f| (f, crate::export_kind(f).map(name)))
-    .filter(|(_, k)| ![Some(name(IGNORES)), Some(name(IGNORES_FAILS))].contains(k))
-    .collect();
-    assert!(silent.is_empty(), "not logged by the wrapper: {silent:?}");
-}
+// the_wrapper_logs_them (over every crate's EXPORT_KINDS) moved to winapi_facade/src/lib.rs.
 
 /// Logged by a faked! of their own, whoever calls them, once a call; and answering as before.
 #[test]
@@ -97,9 +55,6 @@ fn the_others_log_themselves() {
             check("midiInGetDevCapsA:", midiInGetDevCapsA(ctx, 0, P, 44), 2);
             check("midiInGetDevCapsW:", midiInGetDevCapsW(ctx, 0, P, 76), 2);
             check("midiInGetID:", midiInGetID(ctx, 1, P), 5);
-            // Direct3D 8's calls through past its wrapper (dinput8 is checked in winapi_dx_legacy).
-            let r = crate::d3d8::IDirect3DDevice8::SetCursorPosition(ctx, 0, 1, 1, 0);
-            check("SetCursorPosition:", r, 0);
             assert!(seen.is_empty(), "silent, or logged twice: {seen:?}");
         },
     );

@@ -1,5 +1,5 @@
-# win32/winapi/src/winmm/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/winmm/time.rs"
+# win32/winapi_winmm/src/winmm/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_winmm/src/winmm/time.rs"
 class = "wine-data/fact"
 scope = "partial"
 functions = ["MIN_DELAY"]

@@ -503,7 +503,7 @@ pub(super) fn set_message_time(time: u32) {
 /// input (and running due timers, as PeekMessage does). For layers that consume input
 /// themselves (sdl2): paint messages are left out.
 pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
-    crate::winmm::run_timers(ctx);
+    crate::hooks::run_timers(ctx);
     poll_host_all();
     deliver_host_focus(ctx);
     let mut st = lock();
@@ -1850,7 +1850,7 @@ fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Op
 pub(crate) fn pump_work(ctx: &mut Context) {
     // Games poll for messages every frame: run due timer callbacks here, between the game's
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
-    crate::winmm::run_timers(ctx);
+    crate::hooks::run_timers(ctx);
     crate::hooks::dsound_pump(ctx);
     crate::crash::poll(ctx);
     run_pump_hooks(ctx);
@@ -2030,7 +2030,7 @@ pub fn GetMessageW(
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
     }
-    crate::winmm::run_timers(ctx);
+    crate::hooks::run_timers(ctx);
     crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     // Wine: dlls/win32u/message.c peek_message: only a message for the window (null: any; -1:
     // thread messages) and in the range (0, 0: all) is taken; the rest wait.

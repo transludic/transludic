@@ -1,0 +1,32 @@
+# Windows Multimedia leaf crate (`winmm`), split out of win32/winapi so edits here rebuild this
+# crate instead of the core (deusex-web traces/crate-split-map.md step X5;
+# traces/winsplit/DESIGN.md). Users depend on win32/winapi_facade, which re-exports `winmm` as
+# `winapi::winmm`.
+[package]
+name = "winapi_winmm"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name, as winapi_d3dx9, winapi_dsound, winapi_dx_legacy, and winapi_misc:
+# module_path!() stays "winapi::winmm::...".
+name = "winapi"
+# No doctests: rustdoc would get two crates named `winapi` (E0464).
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi", default-features = false }
+bitflags = { workspace = true }
+bitflags-derive = { workspace = true }
+host = { workspace = true }
+log = { workspace = true }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+
+[features]
+x64 = ["winapi/x64"]
+test-util = ["winapi/test-util"]

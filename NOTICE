@@ -144,7 +144,7 @@ in their comments.
     window.rs
     window_rgn.rs
     wnd.rs
-  win32/winapi/src/winmm/:
+  win32/winapi_winmm/src/winmm/:
     errtext_wine.rs (when present)
     mmio_wine.rs (when present)
     play_sound.rs
