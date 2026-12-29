@@ -1,0 +1,37 @@
+// vs_5_0 main 0
+struct S0 { float4 a; };
+struct S1 { S0 s; };
+struct S2 { S1 s; };
+struct S3 { S2 s; };
+struct S4 { S3 s; };
+struct S5 { S4 s; };
+struct S6 { S5 s; };
+struct S7 { S6 s; };
+struct S8 { S7 s; };
+struct S9 { S8 s; };
+struct S10 { S9 s; };
+struct S11 { S10 s; };
+struct S12 { S11 s; };
+struct S13 { S12 s; };
+struct S14 { S13 s; };
+struct S15 { S14 s; };
+struct S16 { S15 s; };
+struct S17 { S16 s; };
+struct S18 { S17 s; };
+struct S19 { S18 s; };
+struct S20 { S19 s; };
+struct S21 { S20 s; };
+struct S22 { S21 s; };
+struct S23 { S22 s; };
+struct S24 { S23 s; };
+struct S25 { S24 s; };
+struct S26 { S25 s; };
+struct S27 { S26 s; };
+struct S28 { S27 s; };
+struct S29 { S28 s; };
+struct S30 { S29 s; };
+struct S31 { S30 s; };
+struct S32 { S31 s; };
+struct S33 { S32 s; };
+cbuffer C { S33 c; };
+float4 main() : SV_Position { return c.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.s.a; }

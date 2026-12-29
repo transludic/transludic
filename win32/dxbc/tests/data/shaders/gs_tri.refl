@@ -1,0 +1,57 @@
+creator Microsoft (R) HLSL Shader Compiler 9.29.952.3111
+desc Version 131136
+desc Flags 256
+desc ConstantBuffers 1
+desc BoundResources 1
+desc InputParameters 3
+desc OutputParameters 4
+desc PatchConstantParameters 0
+desc InstructionCount 28
+desc TempRegisterCount 3
+desc TempArrayCount 0
+desc DefCount 0
+desc DclCount 7
+desc TextureNormalInstructions 0
+desc TextureLoadInstructions 0
+desc TextureCompInstructions 0
+desc TextureBiasInstructions 0
+desc TextureGradientInstructions 0
+desc FloatInstructionCount 1
+desc IntInstructionCount 2
+desc UintInstructionCount 3
+desc StaticFlowControlCount 1
+desc DynamicFlowControlCount 2
+desc MacroInstructionCount 0
+desc ArrayInstructionCount 0
+desc CutInstructionCount 1
+desc EmitInstructionCount 2
+desc GSOutputTopology 5
+desc GSMaxOutputVertexCount 6
+desc InputPrimitive 3
+desc cGSInstanceCount 0
+desc cControlPoints 0
+desc HSOutputPrimitive 0
+desc HSPartitioning 0
+desc TessellatorDomain 0
+desc cBarrierInstructions 0
+desc cInterlockedInstructions 0
+desc cTextureStoreInstructions 0
+desc Mov 21
+desc Movc 0
+desc Conversion 0
+desc Bitwise 0
+desc GSInputPrimitive 3
+desc SampleFrequency 0
+desc InterfaceSlots 0
+desc ThreadGroup 0,0,0
+in SV_Position|0|0|1|3|15|15|0
+in TEXCOORD|0|1|0|3|3|3|0
+in SV_PrimitiveID|0|4294967295|7|1|1|1|0
+out SV_Position|0|0|1|3|15|0|0
+out TEXCOORD|0|1|0|3|3|12|0
+out SV_RenderTargetArrayIndex|0|2|4|1|1|14|0
+out SV_ViewportArrayIndex|0|2|5|1|2|13|0
+bind $Globals|0|0|1|0|0|0|0
+cb $Globals|0|1|48|0
+var k|0|48|2|4294967295|0|4294967295|0|
+type 0||1|3|1|4|3|0|0|
