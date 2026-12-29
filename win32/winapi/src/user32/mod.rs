@@ -220,6 +220,8 @@ mod tests_display_c17;
 #[cfg(test)]
 mod tests_display_fixes;
 #[cfg(all(test, feature = "x64"))]
+mod tests_doom_calls_x64;
+#[cfg(all(test, feature = "x64"))]
 mod tests_enum_callbacks_x64;
 #[cfg(test)]
 mod tests_enum_display_settings;
