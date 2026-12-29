@@ -1333,6 +1333,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "win32-iids"
+version = "0.1.0"
+
+[[package]]
 name = "winapi"
 version = "0.1.0"
 dependencies = [
@@ -1345,7 +1349,6 @@ dependencies = [
  "host",
  "khronos-egl",
  "libc",
- "libm 0.2.16",
  "log",
  "naga",
  "png",
@@ -1353,6 +1356,7 @@ dependencies = [
  "ttf-parser",
  "widestring",
  "win32-derive",
+ "win32-iids",
  "zerocopy",
 ]
 
@@ -1398,6 +1402,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
+name = "winapi_compat"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+]
+
+[[package]]
 name = "winapi_d3dx9"
 version = "0.1.0"
 dependencies = [
@@ -1413,14 +1428,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "winapi_dsound"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.0",
+ "bitflags-derive",
+ "envvar",
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+ "winapi_winmm",
+ "zerocopy",
+]
+
+[[package]]
+name = "winapi_dx_legacy"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+ "zerocopy",
+]
+
+[[package]]
 name = "winapi_facade"
 version = "0.1.0"
 dependencies = [
  "runtime",
  "vulkan_1",
  "winapi 0.1.0",
+ "winapi_compat",
  "winapi_d3dx9",
+ "winapi_dsound",
+ "winapi_dx_legacy",
  "winapi_misc",
+ "winapi_msvcrt",
+ "winapi_winmm",
 ]
 
 [[package]]
@@ -1435,7 +1483,34 @@ dependencies = [
  "runtime",
  "win32-derive",
  "winapi 0.1.0",
+ "winapi_msvcrt",
  "zune-jpeg",
+]
+
+[[package]]
+name = "winapi_msvcrt"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "libm 0.2.16",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+]
+
+[[package]]
+name = "winapi_winmm"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.0",
+ "bitflags-derive",
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+ "zerocopy",
 ]
 
 [[package]]

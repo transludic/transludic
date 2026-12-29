@@ -17,7 +17,7 @@ pub fn OffsetRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool 
 }
 
 #[win32_derive::dllexport(nolock)]
-pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, x: i32, y: i32) -> bool {
+pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, pt: u64) -> bool {
     // Wine: dlls/user32/uitools.c PtInRect: NULL is FALSE; it reads *rect (a bad pointer faults:
     // guest::bad_pointer).
     if lprc.addr == 0 {
@@ -27,8 +27,8 @@ pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, x: i32, y: i32) -> bool {
         crate::guest::bad_pointer("PtInRect", lprc.addr);
         return false;
     };
-    let point = POINT { x, y };
-    rect.contains(point)
+    let (x, y) = crate::point_xy(pt);
+    rect.contains(POINT { x, y })
 }
 
 #[win32_derive::dllexport(nolock)]

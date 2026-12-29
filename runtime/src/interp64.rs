@@ -241,7 +241,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                     if ctx.left_callback64() {
                         return pc;
                     }
-                    returns_below_4g(ctx, from);
+                    check_return(ctx, from);
                     ctx.cpu.fpu.to_plain();
                     pc = match BUILTIN.get() {
                         Some(f) => f(ctx, pc),
@@ -332,15 +332,16 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     }
 }
 
-/// A function of ours answers with 32 bits of its return address: another half than 0 ends the
-/// run here, at the call.
-fn returns_below_4g(ctx: &Context, from: u32) {
+/// A function of ours uses the lower halves of rsp and of its return address: a stack that isn't
+/// there, or an address above 4 GiB, ends the run here, at the call.
+fn check_return(ctx: &Context, from: u32) {
     let rsp = ctx.cpu64.regs.rsp;
-    if isa64::readable(ctx, rsp) {
-        let to = ctx.memory.read::<u64>(rsp as u32);
-        if to >> 32 != 0 {
-            isa64::no_code(ctx, to, from);
-        }
+    if !isa64::readable(ctx, rsp) {
+        isa64::no_stack(ctx, from);
+    }
+    let to = ctx.memory.read::<u64>(rsp as u32);
+    if to >> 32 != 0 {
+        isa64::no_code(ctx, to, from);
     }
 }
 

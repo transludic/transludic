@@ -111,6 +111,7 @@ mod keystate_tests;
 mod layout;
 mod legacy;
 mod listbox;
+mod llkeys;
 #[cfg(test)]
 mod loadstring_tests;
 mod mdi;
@@ -157,6 +158,8 @@ mod tests_activate_owned;
 mod tests_autoradio_c11;
 #[cfg(test)]
 mod tests_broadcast;
+#[cfg(all(test, feature = "x64"))]
+mod tests_byval_x64;
 #[cfg(test)]
 mod tests_cbt_activate;
 #[cfg(test)]
@@ -219,6 +222,10 @@ mod tests_dialog_show;
 mod tests_display_c17;
 #[cfg(test)]
 mod tests_display_fixes;
+#[cfg(all(test, feature = "x64"))]
+mod tests_doom_calls_x64;
+#[cfg(all(test, feature = "x64"))]
+mod tests_enum_callbacks_x64;
 #[cfg(test)]
 mod tests_enum_display_settings;
 #[cfg(test)]
@@ -239,6 +246,12 @@ mod tests_guest_ptrs;
 mod tests_host_focus_sent;
 #[cfg(test)]
 mod tests_key_state;
+#[cfg(test)]
+mod tests_keyboard_ll;
+#[cfg(test)]
+mod tests_keyboard_ll_limit;
+#[cfg(test)]
+mod tests_keyboard_ll_more;
 #[cfg(test)]
 mod tests_layout_rtl;
 #[cfg(test)]
@@ -445,6 +458,8 @@ pub use wnd::*;
 // The exports with pointer-sized values are wide.rs's. The plain functions of the same names,
 // which take u32 and are what code inside winapi calls, stay where they were.
 mod wide;
+// Also for the split-out crates (dinput8).
+pub use wide::call_whole;
 #[cfg(feature = "x64")]
 pub use wide::{
     AppendMenuA_CUT64, AppendMenuA_win64, AppendMenuW_CUT64, AppendMenuW_win64, BeginPaint_CUT64,

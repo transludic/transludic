@@ -283,10 +283,7 @@ pub(crate) fn registered_class_object(
 /// Call method `slot` of the guest COM object `obj` with `args` after `this`; None if its vtable
 /// entry isn't code.
 pub(crate) fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
-    let vtable = ctx.memory.read::<u32>(obj);
-    let method = ctx
-        .memory
-        .read::<u32>(vtable.wrapping_add(slot.wrapping_mul(4)));
+    let method = crate::com::program_method(ctx, obj, slot)?;
     let f = ctx.try_indirect32(method)?;
     let all: Vec<u32> = std::iter::once(obj).chain(args.iter().copied()).collect();
     Some(ctx.call_guest(f, &all))
@@ -311,29 +308,25 @@ pub(crate) fn create_instance(
     if !mine && clsctx & CLSCTX_INPROC_SERVER == 0 {
         return None;
     }
-    // Guest scratch: the factory's slot, the created object's slot, IID_IClassFactory.
+    // Guest scratch: the factory's slot and the created object's, each a pointer of the
+    // program's size, then IID_IClassFactory.
+    let slot = crate::guest::ptr_size(ctx);
+    let iid_offset = slot.wrapping_mul(2);
     let Some(scratch) = crate::kernel32::lock()
         .process_heap
-        .try_alloc(&mut ctx.memory, 24)
+        .try_alloc(&mut ctx.memory, iid_offset.wrapping_add(16))
     else {
         ctx.memory.write::<u32>(ppv, 0);
         return Some(E_OUTOFMEMORY);
     };
-    ctx.memory.write::<u32>(scratch, 0);
-    ctx.memory.write::<u32>(scratch.wrapping_add(4), 0);
-    ctx.memory
-        .write::<[u8; 16]>(scratch.wrapping_add(8), IID_ICLASSFACTORY);
+    let (object_at, iid_at) = (scratch.wrapping_add(slot), scratch.wrapping_add(iid_offset));
+    crate::guest::write_ptr(ctx, scratch, 0);
+    crate::guest::write_ptr(ctx, object_at, 0);
+    ctx.memory.write::<[u8; 16]>(iid_at, IID_ICLASSFACTORY);
     let hr = if mine {
-        registered_class_object(
-            ctx,
-            rclsid,
-            apartment,
-            clsctx,
-            scratch.wrapping_add(8),
-            scratch,
-        )
+        registered_class_object(ctx, rclsid, apartment, clsctx, iid_at, scratch)
     } else {
-        class_object(ctx, rclsid, clsctx, scratch.wrapping_add(8), scratch)
+        class_object(ctx, rclsid, clsctx, iid_at, scratch)
     };
     let hr = match hr {
         None => {
@@ -347,7 +340,7 @@ pub(crate) fn create_instance(
             0 => E_UNEXPECTED,
             factory => {
                 // IClassFactory: QueryInterface, AddRef, Release, CreateInstance, LockServer.
-                let hr = call_method(ctx, factory, 3, &[outer, riid, scratch.wrapping_add(4)]);
+                let hr = call_method(ctx, factory, 3, &[outer, riid, object_at]);
                 let released = call_method(ctx, factory, 2, &[]);
                 match (hr, released) {
                     (Some(hr), Some(_)) => hr,
@@ -362,7 +355,7 @@ pub(crate) fn create_instance(
     let obj = if failed(hr) {
         0
     } else {
-        ctx.memory.read::<u32>(scratch.wrapping_add(4))
+        ctx.memory.read::<u32>(object_at)
     };
     ctx.memory.write::<u32>(ppv, obj);
     crate::kernel32::lock()

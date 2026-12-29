@@ -7,7 +7,9 @@ edition = "2024"
 anyhow = "1.0.102"
 argh = { workspace = true }
 csv = "1.4.0"
-dos = { workspace = true }
+# Disable dos's default `seg-bases` feature: tc only reads static DOS tables and runs real-mode
+# tests, so keeping runtime's feature set identical to winapi_facade avoids compiling winapi twice.
+dos = { path = "../dos", default-features = false }
 exe = { workspace = true }
 iced-x86 = { workspace = true }
 log = { workspace = true }

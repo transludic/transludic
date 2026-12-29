@@ -381,6 +381,14 @@ fn run(ctx: &mut Context, mut pc: u32) -> u32 {
             pc = at;
             break;
         }
+        // Our functions take the lower half of rsp, which would be another place.
+        let rsp = area.gpr[4];
+        if rsp >> 32 != 0 {
+            panic!(
+                "{} called with rsp = {rsp:#x}: no stack there",
+                crate::calls64::name_at(at)
+            );
+        }
         pc = crate::calls64::builtin(ctx, at);
         if ctx.unwinding
             || ctx.terminating

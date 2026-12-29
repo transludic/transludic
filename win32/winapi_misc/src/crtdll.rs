@@ -4,7 +4,7 @@
 
 use runtime::Context;
 
-use crate::msvcrt;
+use msvcrt_leaf::msvcrt;
 
 #[win32_derive::dllexport(cdecl)]
 pub fn wcslen(ctx: &mut Context, s: u32) -> u32 {

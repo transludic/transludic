@@ -259,15 +259,25 @@ pub(crate) fn wake_thread(tid: u32) {
 /// `kernel32::State`).
 pub(super) static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(super) static TEST_AFTER_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>> =
     std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_after_wait_hook(hook: Option<Box<dyn FnMut(u32) + Send>>) {
+    *TEST_AFTER_WAIT_HOOK.lock().unwrap() = hook;
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub fn parked_waiters_count() -> u32 {
+    PARKED_WAITERS_COUNT.load(Ordering::SeqCst)
+}
 
 /// Wake every thread currently parked in a parallel wait that runs timers (skipping waiters inside
 /// a critical section or timer callback) so each recomputes its external timer deadline when an
 /// earlier winmm timer is published while wait threads are blocked (H31, H83). Must be called with
 /// `winmm::STATE` dropped to preserve lock ordering.
-pub(crate) fn wake_timer_waiters() {
+pub fn wake_timer_waiters() {
     std::sync::atomic::fence(Ordering::SeqCst);
     // Waits made with the winapi lock held (gil::wait_until) sleep on the global signal.
     if crate::gil::has_signal_waiters() {
@@ -1027,7 +1037,7 @@ pub(crate) fn nt_wait(
         nt_timeout_ms(t, crate::kernel32::file_time_now())
     };
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
-    let before = last_error();
+    let before = crate::last_error::read_last_error(ctx);
     let r = wait_handles_ex(ctx, handles, all, ms, alertable);
     if r != WAIT_FAILED {
         return r;
@@ -1310,7 +1320,7 @@ fn wait_handles_parallel(
         Vec::new()
     };
 
-    let timers = !crate::kernel32::in_critical_section() && !crate::winmm::in_timer();
+    let timers = !crate::kernel32::in_critical_section() && !crate::hooks::in_timer();
     notify.waiters.fetch_add(1, Ordering::SeqCst);
     k.parked_waiters.push((tid, Arc::clone(&notify), timers));
     PARKED_WAITERS_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -1349,10 +1359,10 @@ fn wait_handles_parallel(
                 None => None,
             };
             let winmm = timers
-                .then(|| crate::winmm::next_timer_in(now))
+                .then(|| crate::hooks::next_timer_in(now))
                 .flatten()
                 .map(|ms| ms as u32);
-            let mix = timers.then(crate::dsound::next_mix_in).flatten();
+            let mix = timers.then(crate::hooks::dsound_next_mix_in).flatten();
             let due = if has_timer {
                 let k = lock();
                 handles
@@ -1375,7 +1385,7 @@ fn wait_handles_parallel(
             };
 
             host::waiting_in_guest(|| notify.wait(seen, cap));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = TEST_AFTER_WAIT_HOOK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1426,12 +1436,12 @@ fn wait_handles_parallel(
             if timers {
                 let mut ran = false;
                 let now2 = host::host().time();
-                if crate::winmm::next_timer_in(now2).is_some_and(|d| d <= 0) {
-                    crate::winmm::run_timers(ctx);
+                if crate::hooks::next_timer_in(now2).is_some_and(|d| d <= 0) {
+                    crate::hooks::run_timers(ctx);
                     ran = true;
                 }
-                if crate::dsound::next_mix_in().is_some() {
-                    crate::dsound::wait_pump(ctx);
+                if crate::hooks::dsound_next_mix_in().is_some() {
+                    crate::hooks::dsound_wait_pump(ctx);
                     ran = true;
                 }
                 if ran {
@@ -1871,8 +1881,8 @@ fn wait_handles_until(
         deadline(ms),
         || {
             if timers && ms != 0 && !std::mem::take(&mut first) {
-                crate::winmm::run_timers(ctx);
-                crate::dsound::wait_pump(ctx);
+                crate::hooks::run_timers(ctx);
+                crate::hooks::dsound_wait_pump(ctx);
             }
             // The objects first, then the user APCs (Wine: server/thread.c check_wait): a
             // signalled object, or a grant a SetEvent or PulseEvent made, satisfies the wait
@@ -1942,14 +1952,17 @@ fn wait_handles_until(
         || {
             let now = host::host().time();
             let winmm = timers
-                .then(|| crate::winmm::next_timer_in(now))
+                .then(|| crate::hooks::next_timer_in(now))
                 .flatten()
                 .map(|ms| ms as u32);
             // And when dsound has a buffer to mix for its position notifications (issue 1341).
-            let winmm = [winmm, timers.then(crate::dsound::next_mix_in).flatten()]
-                .into_iter()
-                .flatten()
-                .min();
+            let winmm = [
+                winmm,
+                timers.then(crate::hooks::dsound_next_mix_in).flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             // Waitable timers among the handles: wake when the first is due.
             let k = lock();
             let due = handles
@@ -2641,7 +2654,7 @@ fn wake_event(
 
 /// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
 /// event.
-pub(crate) fn signal_event(h: HANDLE) -> bool {
+pub fn signal_event(h: HANDLE) -> bool {
     let (ok, plan) = set_event_wake(h, true, Event::set);
     if ok {
         plan.fire();
@@ -2685,7 +2698,7 @@ pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 /// Whether `h` is an auto-reset event that is set (None: not an auto-reset event): for winmm's
 /// WOM_DONE hand-over (issue 1648), which waits only on auto-reset events, since only there do
 /// two sets before the waiter runs merge into one wake-up.
-pub(crate) fn auto_event_is_set(h: HANDLE) -> Option<bool> {
+pub fn auto_event_is_set(h: HANDLE) -> Option<bool> {
     match lock().objects.get_mut(h) {
         Some(Object::Event(e)) if !e.manual_reset => Some(e.signaled),
         _ => None,

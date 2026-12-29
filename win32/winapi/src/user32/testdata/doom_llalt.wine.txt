@@ -1,0 +1,65 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7ABE0000: builtin
+focus 1 hook 1
+alt a alt_up a_up
+ hook   a4:104 41:104 a4:101 41:101
+ posted 12:104 41:104 12:101 41:101
+ chars  61:106
+alt shift alt_up shift_up
+ hook   a4:104 a0:104 a4:101 a0:101
+ posted 12:104 10:104 12:101 10:101
+ chars 
+alt shift shift_up alt_up
+ hook   a4:104 a0:104 a0:105 a4:101
+ posted 12:104 10:104 10:105 12:101
+ chars 
+shift alt alt_up shift_up
+ hook   a0:100 a4:104 a4:105 a0:101
+ posted 10:100 12:104 12:105 10:101
+ chars 
+shift alt shift_up alt_up
+ hook   a0:100 a4:104 a0:105 a4:101
+ posted 10:100 12:104 10:105 12:101
+ chars 
+a alt a_up alt_up
+ hook   41:100 a4:104 41:105 a4:101
+ posted 41:100 12:104 41:105 12:101
+ chars  61:102
+a alt alt_up a_up
+ hook   41:100 a4:104 a4:105 41:101
+ posted 41:100 12:104 12:105 41:101
+ chars  61:102
+ctrl alt alt_up ctrl_up
+ hook   a2:100 a4:100 a4:101 a2:101
+ posted 11:100 12:100 12:101 11:101
+ chars 
+ctrl alt ctrl_up alt_up
+ hook   a2:100 a4:100 a2:105 a4:101
+ posted 11:100 12:100 11:105 12:101
+ chars 
+ctrl alt a alt_up a_up ctrl_up
+ hook   a2:100 a4:100 41:100 a4:101 41:101 a2:101
+ posted 11:100 12:100 41:100 12:101 41:101 11:101
+ chars 
+ctrl f10 f10_up ctrl_up
+ hook   a2:100 79:104 79:105 a2:101
+ posted 11:100 79:104 79:105 11:101
+ chars 
+alt f10 f10_up alt_up
+ hook   a4:104 79:104 79:105 a4:101
+ posted 12:104 79:104 79:105 12:101
+ chars 
+ctrl alt f4 f4_up alt_up ctrl_up
+ hook   a2:100 a4:100 73:100 73:101 a4:101 a2:101
+ posted 11:100 12:100 73:100 73:101 12:101 11:101
+ chars 
+alt alt alt_up
+ hook   a4:104 a4:104 a4:105
+ posted 12:104 12:104 12:105
+ chars 
+alt a a alt_up a_up
+ hook   a4:104 41:104 41:104 a4:101 41:101
+ posted 12:104 41:104 41:104 12:101 41:101
+ chars  61:106 61:106
+own thread, nonzero after 300 ms: down=0 posted
+own thread, nonzero after 3000 ms: down=1 posted 42:100

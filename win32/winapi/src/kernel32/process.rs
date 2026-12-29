@@ -236,7 +236,8 @@ impl kernel32::State {
 
         // Games of this era load whole asset archives into the process heap. It grows as they
         // do (heap.rs), in large segments to keep it mostly contiguous.
-        let process_heap = Heap::create("process heap", 32 << 20, 16 << 20);
+        let process_heap =
+            Heap::create("process heap", 32 << 20, 16 << 20).for_program(ctx.cpu.long_mode());
         peb.ProcessHeap = process_heap.addr;
         self.process_heap = process_heap;
 
@@ -551,7 +552,7 @@ pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) 
 
 /// DuplicateHandle of `h` within this process, DUPLICATE_SAME_ACCESS, for the CRT's _dup: the
 /// new handle's value (a standard handle keeps its own).
-pub(crate) fn duplicate_same_access(h: u32) -> Option<u32> {
+pub fn duplicate_same_access(h: u32) -> Option<u32> {
     if (0xF11E_0001..=0xF11E_0003).contains(&h) {
         return Some(h);
     }

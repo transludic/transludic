@@ -233,11 +233,11 @@ pub fn ordinal13(ctx: &mut Context, hLB: u32) -> bool {
 
 /// LBItemFromPt: no drag-list item matches the point; returns -1.
 // provenance: wine-informed dlls/comctl32/draglist.c LBItemFromPt
-// Wine: dlls/comctl32/draglist.c LBItemFromPt (COMCTL32.14: POINT passed by value as x, y;
+// Wine: dlls/comctl32/draglist.c LBItemFromPt (COMCTL32.14: POINT passed by value;
 // returns -1 when no item is under the point)
 #[win32_derive::dllexport]
-pub fn LBItemFromPt(_ctx: &mut Context, hLB: u32, x: i32, y: i32, bAutoScroll: u32) -> i32 {
-    let _ = (x, y, bAutoScroll);
+pub fn LBItemFromPt(_ctx: &mut Context, hLB: u32, pt: u64, bAutoScroll: u32) -> i32 {
+    let _ = (pt, bAutoScroll);
     if hLB != 0 {
         crate::faked::faked!("comctl32", "LBItemFromPt: -1 (no listbox item hit-test)");
     }
@@ -248,6 +248,6 @@ pub fn LBItemFromPt(_ctx: &mut Context, hLB: u32, x: i32, y: i32, bAutoScroll: u
 // provenance: wine-informed dlls/comctl32/draglist.c LBItemFromPt
 // Wine: dlls/comctl32/comctl32.spec ordinal 14 -> LBItemFromPt
 #[win32_derive::dllexport]
-pub fn ordinal14(ctx: &mut Context, hLB: u32, x: i32, y: i32, bAutoScroll: u32) -> i32 {
-    LBItemFromPt(ctx, hLB, x, y, bAutoScroll)
+pub fn ordinal14(ctx: &mut Context, hLB: u32, pt: u64, bAutoScroll: u32) -> i32 {
+    LBItemFromPt(ctx, hLB, pt, bAutoScroll)
 }

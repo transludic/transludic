@@ -14,7 +14,8 @@ name = "winapi"
 doctest = false
 
 [dependencies]
-winapi = { path = "../winapi", default-features = false }
+winapi = { path = "../winapi" }
+msvcrt_leaf = { package = "winapi_msvcrt", path = "../winapi_msvcrt" }
 envvar = { workspace = true }
 # version.rs: the resource names of a module image.
 exe = { workspace = true }
@@ -28,8 +29,8 @@ win32-derive = { path = "../derive" }
 
 [dev-dependencies]
 # The core's test helpers (test_util, set_modules_for_tests) and its test behaviour switches.
-winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+winapi = { path = "../winapi", features = ["test-util"] }
 
 [features]
 # The core's x64.
-x64 = ["winapi/x64"]
+x64 = ["winapi/x64", "msvcrt_leaf/x64"]

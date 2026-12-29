@@ -67,7 +67,7 @@ pub fn LdrLoadDll(
         0
     };
     let dont_resolve = load_flags & 1 != 0;
-    let prev_err = crate::kernel32::last_error();
+    let prev_err = crate::last_error::read_last_error(ctx);
     let h = crate::kernel32::load_library_ex(
         ctx,
         crate::kernel32::trim_trailing_spaces(&name),
@@ -1120,6 +1120,8 @@ pub fn NtCreateFile(
             };
             break 'open (status, 0, 0);
         }
+        // (It puts the last error back: the one the program may have written to its TEB.)
+        crate::last_error::read_last_error(ctx);
         crate::kernel32::nt_create_file(&dos, access, attributes, sharing, disposition, options)
     };
     let (status, h, info) = status;
@@ -1250,7 +1252,15 @@ pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
 // Wine: dlls/ntdll/process.c RtlGetCurrentPeb (NtCurrentTeb()->Peb)
 #[win32_derive::dllexport]
 pub fn RtlGetCurrentPeb(ctx: &mut Context) -> u32 {
-    // TEB->Peb (offset 0x30 of the 32-bit TEB fs points at).
+    // TEB->Peb: offset 0x60 of the 64-bit TEB gs points at, 0x30 of the 32-bit one at fs
+    // (winternl.h).
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let at = (ctx.cpu64.regs.gs_base as u32).wrapping_add(0x60);
+        return crate::guest::bytes(&ctx.memory, at, 8)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, |b| u64::from_le_bytes(b) as u32);
+    }
     let fs = ctx.cpu.regs.fs_base;
     crate::guest::bytes(&ctx.memory, fs.wrapping_add(0x30), 4)
         .and_then(|b| b.try_into().ok())
@@ -1418,7 +1428,7 @@ pub fn NtUnmapViewOfSection(ctx: &mut Context, process: HANDLE, addr: u32) -> u3
     const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
     let h = process.to_raw();
     if crate::kernel32::selfproc::is_current(h) {
-        let err = crate::kernel32::last_error();
+        let err = crate::last_error::read_last_error(ctx);
         let ok = crate::kernel32::UnmapViewOfFile(ctx, addr);
         crate::kernel32::set_last_error(err);
         return if ok {

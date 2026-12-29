@@ -139,11 +139,11 @@ fn find_and_enum_own_windows() {
             assert_eq!(FindWindowA(ctx, at, 0), newer);
             assert_eq!(FindWindowExA(ctx, HWND::null(), newer, at, 0), top);
 
-            assert!(EnumChildWindows(ctx, top, CALLBACK_2, 7));
+            assert!(EnumChildWindows(ctx, top, CALLBACK_2, 7.into()));
             assert_eq!(*seen.borrow(), vec![kid.to_raw(), grandkid.to_raw()]);
             seen.borrow_mut().clear();
             assert!(
-                !EnumChildWindows(ctx, grandkid, CALLBACK_2, 7),
+                !EnumChildWindows(ctx, grandkid, CALLBACK_2, 7.into()),
                 "no children: FALSE"
             );
             assert!(seen.borrow().is_empty());

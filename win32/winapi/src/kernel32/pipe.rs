@@ -67,7 +67,7 @@ fn end(h: HANDLE) -> Option<(Arc<Mutex<PipeBuf>>, bool)> {
     }
 }
 
-pub(crate) fn is_pipe(h: HANDLE) -> bool {
+pub fn is_pipe(h: HANDLE) -> bool {
     end(h).is_some()
 }
 
@@ -136,7 +136,7 @@ pub(crate) fn pipe_read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u3
 /// Up to `n` bytes from a pipe's read end, waiting while it's empty and a writer is open: None
 /// when `h` isn't a pipe end, Err(ERROR_ACCESS_DENIED) for a write end, Err(ERROR_BROKEN_PIPE)
 /// when it's empty with every write end closed. ReadFile's body, for the C runtime's _read.
-pub(crate) fn pipe_read_bytes(h: HANDLE, n: u32) -> Option<Result<Vec<u8>, u32>> {
+pub fn pipe_read_bytes(h: HANDLE, n: u32) -> Option<Result<Vec<u8>, u32>> {
     let (pipe, write) = end(h)?;
     if write {
         return Some(Err(ERROR_ACCESS_DENIED));
@@ -215,7 +215,7 @@ fn write_to(pipe: &Arc<Mutex<PipeBuf>>, bytes: &[u8]) -> Result<(), u32> {
 /// `bytes` into a pipe's write end: None when `h` isn't a pipe end, Err(ERROR_ACCESS_DENIED)
 /// for a read end, Err(ERROR_NO_DATA) once every read end is closed. WriteFile's body, for the
 /// C runtime's _write.
-pub(crate) fn pipe_write_bytes(h: HANDLE, bytes: &[u8]) -> Option<Result<(), u32>> {
+pub fn pipe_write_bytes(h: HANDLE, bytes: &[u8]) -> Option<Result<(), u32>> {
     let (pipe, write) = end(h)?;
     if !write {
         return Some(Err(ERROR_ACCESS_DENIED));

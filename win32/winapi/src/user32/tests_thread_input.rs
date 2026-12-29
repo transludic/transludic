@@ -58,7 +58,7 @@ fn set_keyboard(ctx: &mut Context, thread: u32, c: bool) {
 
 fn press_x(ctx: &mut Context, down: bool) {
     let flags = if down { 0 } else { KEYEVENTF_KEYUP };
-    keybd_event(on(ctx, MAIN), u32::from(X), 0x2d, flags, 0);
+    keybd_event(on(ctx, MAIN), u32::from(X), 0x2d, flags, 0.into());
 }
 
 fn setup() -> Context {

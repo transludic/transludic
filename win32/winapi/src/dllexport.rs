@@ -51,6 +51,17 @@ impl From<i32> for Iptr {
     }
 }
 
+/// A POINT or POINTL passed by value is one 8-byte argument, which a builtin declares as `u64`
+/// (two stack words on x86, one register or slot on x64): x in the low half, y in the high.
+pub fn point_xy(point: u64) -> (i32, i32) {
+    (point as i32, (point >> 32) as i32)
+}
+
+/// The 8-byte argument that the POINT (x, y) is when passed by value.
+pub fn point_arg(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) | u64::from(y as u32) << 32
+}
+
 /// A builtin's result: 32 bits, 64 (`__int64`, `__time64_t`), which 32-bit code gets in edx:eax,
 /// or a pointer's size (`Uptr`, `Iptr`).
 pub struct ABIReturn(Value);
@@ -294,6 +305,7 @@ impl<T: TryFrom<u32>> FromABIParam for Result<T, u32> {
     }
 }
 
+#[macro_export]
 macro_rules! win32flags {
     (pub struct $name:ident $body:tt) => {
         #[derive(
@@ -319,7 +331,7 @@ macro_rules! win32flags {
         // type's first such call logged with its bits, every one counted as a "flag" fake), never
         // a panic (issue 1600: HeapAlloc's dwFlags 0xd08 from Wine's kernel32 heap.c test).
         // Wine: dlls/ntdll/heap.c heap_get_flags masks HeapAlloc's flags to the ones it handles.
-        impl crate::FromABIParam for $name {
+        impl $crate::FromABIParam for $name {
             fn from_abi(val: u32) -> Self {
                 let flags = $name::from_bits_truncate(val);
                 if flags.bits() != val {
@@ -334,7 +346,7 @@ macro_rules! win32flags {
                             val
                         );
                     }
-                    crate::faked::faked!(
+                    $crate::faked::faked!(
                         kind: "flag",
                         "flags",
                         concat!(stringify!($name), ": unknown bits ignored")
@@ -352,7 +364,7 @@ macro_rules! win32flags {
         }
     };
 }
-pub(crate) use win32flags;
+pub use crate::win32flags;
 
 #[cfg(test)]
 #[path = "dllexport_ptr_tests.rs"]

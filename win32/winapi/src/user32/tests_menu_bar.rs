@@ -172,9 +172,18 @@ fn menu_bar_layout() {
         assert_eq!(item_rect(ctx, hwnd, popup, 0), Some([cx, cy, cx, cy]));
 
         // MenuItemFromPoint: the item under a screen point, -1 for none.
-        assert_eq!(MenuItemFromPoint(ctx, hwnd, hmenu, r1[0], r1[1]), 1);
-        assert_eq!(MenuItemFromPoint(ctx, hwnd, hmenu, r0[0] + 1, r0[1] + 1), 0);
-        assert_eq!(MenuItemFromPoint(ctx, hwnd, hmenu, cx + 1, cy + 50), -1);
+        assert_eq!(
+            MenuItemFromPoint(ctx, hwnd, hmenu, crate::point_arg(r1[0], r1[1])),
+            1
+        );
+        assert_eq!(
+            MenuItemFromPoint(ctx, hwnd, hmenu, crate::point_arg(r0[0] + 1, r0[1] + 1)),
+            0
+        );
+        assert_eq!(
+            MenuItemFromPoint(ctx, hwnd, hmenu, crate::point_arg(cx + 1, cy + 50)),
+            -1
+        );
         assert!(DestroyWindow(ctx, hwnd));
     });
 }

@@ -223,36 +223,59 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
     }
     let (mut err_vt, mut create_vt, mut support_vt) =
         state(|s| (s.err_vtable, s.create_vtable, s.support_vtable));
-    let err_ptr = match com::try_new_object(ctx, "oleaut32", &mut err_vt, IErrorInfo::EXPORTS) {
+    // A 64-bit program's tables are kept by the slot's address: statics', not the copies'.
+    static mut ERR_TABLE64: u32 = 0;
+    static mut CREATE_TABLE64: u32 = 0;
+    static mut SUPPORT_TABLE64: u32 = 0;
+    let (err_slot, create_slot, support_slot) = if ctx.cpu.long_mode() {
+        (
+            std::ptr::addr_of_mut!(ERR_TABLE64),
+            std::ptr::addr_of_mut!(CREATE_TABLE64),
+            std::ptr::addr_of_mut!(SUPPORT_TABLE64),
+        )
+    } else {
+        (
+            std::ptr::addr_of_mut!(err_vt),
+            std::ptr::addr_of_mut!(create_vt),
+            std::ptr::addr_of_mut!(support_vt),
+        )
+    };
+    // SAFETY: a static, or (32-bit) a local of this call.
+    let err_ptr =
+        match unsafe { com::try_new_object_at(ctx, "oleaut32", err_slot, IErrorInfo::EXPORTS) } {
+            Ok(p) => p,
+            Err(hr) => {
+                crate::guest::write_ptr(ctx, pperrinfo, 0);
+                return hr;
+            }
+        };
+    // SAFETY: a static, or (32-bit) a local of this call.
+    let create_ptr = match unsafe {
+        com::try_new_object_at(ctx, "oleaut32", create_slot, ICreateErrorInfo::EXPORTS)
+    } {
         Ok(p) => p,
         Err(hr) => {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, err_ptr);
             crate::guest::write_ptr(ctx, pperrinfo, 0);
             return hr;
         }
     };
-    let create_ptr =
-        match com::try_new_object(ctx, "oleaut32", &mut create_vt, ICreateErrorInfo::EXPORTS) {
-            Ok(p) => p,
-            Err(hr) => {
-                crate::kernel32::lock()
-                    .process_heap
-                    .free(&mut ctx.memory, err_ptr);
-                crate::guest::write_ptr(ctx, pperrinfo, 0);
-                return hr;
-            }
-        };
-    let support_ptr =
-        match com::try_new_object(ctx, "oleaut32", &mut support_vt, ISupportErrorInfo::EXPORTS) {
-            Ok(p) => p,
-            Err(hr) => {
-                let k = crate::kernel32::lock();
-                k.process_heap.free(&mut ctx.memory, err_ptr);
-                k.process_heap.free(&mut ctx.memory, create_ptr);
-                drop(k);
-                crate::guest::write_ptr(ctx, pperrinfo, 0);
-                return hr;
-            }
-        };
+    // SAFETY: a static, or (32-bit) a local of this call.
+    let support_ptr = match unsafe {
+        com::try_new_object_at(ctx, "oleaut32", support_slot, ISupportErrorInfo::EXPORTS)
+    } {
+        Ok(p) => p,
+        Err(hr) => {
+            let k = crate::kernel32::lock();
+            k.process_heap.free(&mut ctx.memory, err_ptr);
+            k.process_heap.free(&mut ctx.memory, create_ptr);
+            drop(k);
+            crate::guest::write_ptr(ctx, pperrinfo, 0);
+            return hr;
+        }
+    };
     if !crate::guest::write_ptr(ctx, pperrinfo, create_ptr.into()) {
         let k = crate::kernel32::lock();
         k.process_heap.free(&mut ctx.memory, err_ptr);

@@ -4,8 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# The Rust port of musl's libm (msvcrt's math), vendored in third_party/libm (MIT).
-libm = { path = "../../third_party/libm" }
 bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
 envvar = { workspace = true }
@@ -22,6 +20,7 @@ png = { version = "0.17.16", default-features = false }
 runtime = { workspace = true }
 widestring = { workspace = true }
 win32-derive = { path = "../derive" }
+win32-iids = { path = "../iids" }
 zerocopy = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

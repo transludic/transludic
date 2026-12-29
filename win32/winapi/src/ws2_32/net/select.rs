@@ -161,7 +161,8 @@ fn now(sock: &Socket, s: &mut State, sets: [bool; 3]) -> [bool; 3] {
         return [r.read, false, false];
     }
     let over = r.hup || r.error || s.reset;
-    [r.read || over, r.write || over, r.except]
+    let read = over || (sets[READ] && r.read && tcp::readable(s));
+    [read, r.write || over, r.except]
 }
 
 /// Look at every socket; with `waiting`, register each in the same hold of its lock. True if

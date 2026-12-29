@@ -1269,6 +1269,8 @@ mod tests_net_review;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_udp;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_urgent;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_util;
 
 /// Thread `tid` has ended: whatever it was blocked in here is over.

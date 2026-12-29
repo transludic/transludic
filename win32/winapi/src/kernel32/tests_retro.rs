@@ -182,10 +182,6 @@ fn create_thread_fails_when_the_host_cannot_spawn() {
                 assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
             }
             assert_eq!(lock().objects.iter().count(), objects_before);
-            assert_eq!(
-                crate::msvcrt::_beginthreadex(&mut ctx, 0, 0, 0x1100, crate::Uptr(0), 0, 0),
-                0
-            );
         },
     );
 }

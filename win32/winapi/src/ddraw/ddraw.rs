@@ -2513,7 +2513,12 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
     let _api = crate::ddraw::api_lock();
     // A layout without "dynamic ddraw" can't make the object: REGDB_E_CLASSNOTREG, as for any
     // class the program's layout leaves out (com::try_new_object_ptr logs it as faked).
-    let vtable = crate::com::load_vtable(std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE));
+    let vtable = crate::com::built(
+        ctx,
+        std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE),
+        "ddraw",
+        ddraw7::IDirectDraw7::EXPORTS,
+    );
     if !crate::com::can_make("ddraw", vtable, ddraw7::IDirectDraw7::EXPORTS) {
         return crate::com::try_new_object_ptr(
             ctx,
@@ -2546,9 +2551,13 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
 /// (DirectDrawCreateClipper, then QueryInterface for `riid`).
 pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
     let _api = crate::ddraw::api_lock();
-    let vtable =
-        crate::com::load_vtable(std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE));
     let methods = crate::ddraw::IDirectDrawClipper::EXPORTS;
+    let vtable = crate::com::built(
+        ctx,
+        std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE),
+        "ddraw",
+        methods,
+    );
     if !crate::com::can_make("ddraw", vtable, methods) {
         return crate::com::try_new_object_ptr(
             ctx,

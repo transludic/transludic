@@ -568,7 +568,8 @@ pub fn MonitorFromWindow(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
 
 /// Wine: dlls/win32u/sysparams.c monitor_from_point: the 1x1 rect at the point.
 #[win32_derive::dllexport(nolock)]
-pub fn MonitorFromPoint(_ctx: &mut Context, x: i32, y: i32, dwFlags: u32) -> u32 {
+pub fn MonitorFromPoint(_ctx: &mut Context, pt: u64, dwFlags: u32) -> u32 {
+    let (x, y) = crate::point_xy(pt);
     monitor_from_rect((x, y, x.saturating_add(1), y.saturating_add(1)), dwFlags)
 }
 
@@ -670,7 +671,7 @@ pub fn EnumDisplayMonitors(
     hdc: u32,
     lprcClip: u32,
     lpfnEnum: u32,
-    dwData: u32,
+    dwData: crate::Iptr,
 ) -> bool {
     if lpfnEnum == 0 {
         return false;
@@ -709,7 +710,13 @@ pub fn EnumDisplayMonitors(
             bottom: b,
         },
     );
-    let r = ctx.call_guest(f, &[HMONITOR, hdc, rect, dwData]);
+    let args = [
+        crate::guest::handle64(HMONITOR),
+        crate::guest::handle64(hdc),
+        u64::from(rect),
+        dwData.0 as u64,
+    ];
+    let r = super::wide::call_whole(ctx, f, args) as u32;
     crate::kernel32::lock()
         .process_heap
         .free(&mut ctx.memory, rect);

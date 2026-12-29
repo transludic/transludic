@@ -14,4 +14,4 @@ doctest = false
 log = { workspace = true }
 runtime = { workspace = true, features = ["x64"] }
 vk_host = { path = "../vk_host" }
-winapi = { path = "../winapi", default-features = false, features = ["x64"] }
+winapi = { path = "../winapi", features = ["x64"] }

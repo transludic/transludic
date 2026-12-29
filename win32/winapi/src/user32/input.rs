@@ -423,6 +423,10 @@ pub struct Input {
     /// tests/input.c 1206-1213, KEY_MSG(WM_KEYDOWN, 0, VK_PACKET) then WM_CHAR(0x3c0)).
     packet_char: Option<u16>,
     keys: [u8; 256],
+    /// The last system key was Alt going down, so its release is one too (note_key).
+    alt_alone: bool,
+    /// The message of the key noted last.
+    last_key_message: WM,
     /// Indexed by DirectInput scan code, holding KEY_DOWN.
     dik: [u8; 256],
     /// Keys pressed since GetAsyncKeyState last reported them, by VK_* code: Wine's 0x40
@@ -450,6 +454,8 @@ impl Default for Input {
             msg_keys: [0; 256],
             packet_char: None,
             keys: [0; 256],
+            alt_alone: false,
+            last_key_message: WM::KEYDOWN,
             dik: [0; 256],
             async_pressed: [false; 256],
             async_released: [0; 256],
@@ -846,14 +852,61 @@ impl Input {
                 self.set_key(generic, down, false, now);
             }
         }
+        self.on_key_dinput(key, down);
+    }
 
+    /// Key `vkey` went down or up (before the key state has it): its message, kept for the one
+    /// posted, and whether Alt's release will be a system key.
+    pub(super) fn note_key(&mut self, vkey: u8, down: bool) {
+        let message = self.key_message(vkey, down);
+        if matches!(message, WM::SYSKEYDOWN | WM::SYSKEYUP) {
+            self.alt_alone = down && super::message::is_alt(vkey);
+        }
+        self.last_key_message = message;
+    }
+
+    /// The message of key `vkey` going down or up, before the key state has it (note_key).
+    pub(super) fn key_message(&self, vkey: u8, down: bool) -> WM {
+        let (alt, ctrl) = (self.alt_after(vkey, down), self.ctrl_after(vkey, down));
+        super::message::key_message(vkey, down, alt, ctrl, self.alt_alone)
+    }
+
+    /// The message of the key noted last.
+    pub(super) fn last_key_message(&self) -> WM {
+        self.last_key_message
+    }
+
+    /// Whether Alt is down once key `vkey` has gone down or up.
+    pub(super) fn alt_after(&self, vkey: u8, down: bool) -> bool {
+        self.down_after(0x12, vkey, down)
+    }
+
+    /// Whether Ctrl is down once key `vkey` has gone down or up.
+    pub(super) fn ctrl_after(&self, vkey: u8, down: bool) -> bool {
+        self.down_after(0x11, vkey, down)
+    }
+
+    /// Whether modifier `generic` (VK_CONTROL, VK_MENU) is down once `vkey` has gone down or up.
+    fn down_after(&self, generic: u8, vkey: u8, down: bool) -> bool {
+        match key_sides(vkey) {
+            Some((g, other)) if g == generic => down || self.key_down(other),
+            _ if vkey == generic => down,
+            _ => self.key_down(generic),
+        }
+    }
+
+    /// DirectInput's part of a key: its state and buffered events.
+    pub(super) fn on_key_dinput(&mut self, key: &host::KeyMessage, down: bool) {
+        let now = key.time.unwrap_or_else(|| host::host().time());
         let dik = key.scancode | if key.extended { 0x80 } else { 0 };
         // DirectInput reports edges, not auto-repeat, and has no key for a VK_PACKET character
         // (scan code 0: KEYEVENTF_UNICODE input).
         if key.repeat || (key.vkey == VK_PACKET && key.scancode == 0) {
             return;
         }
-        self.dik[dik as usize] = if down { KEY_DOWN } else { 0 };
+        if let Some(state) = self.dik.get_mut(dik as usize) {
+            *state = if down { KEY_DOWN } else { 0 };
+        }
         if down {
             if let Some(presses) = self.dik_presses.get_mut(dik as usize) {
                 *presses = presses.wrapping_add(1);
@@ -861,7 +914,7 @@ impl Input {
         } else if let Some(released) = self.dik_released.get_mut(dik as usize) {
             *released = now;
         }
-        if crate::dinput::event_mapped(true, dik as u32) {
+        if crate::hooks::dinput_event_mapped(true, dik as u32) {
             let sequence = self.next_sequence();
             self.keyboard_buffer.push(DeviceEvent {
                 ofs: dik as u32,
@@ -896,7 +949,7 @@ impl Input {
                 self.mouse.buttons_first();
             }
             for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
-                if delta == 0 || !crate::dinput::event_mapped(false, ofs) {
+                if delta == 0 || !crate::hooks::dinput_event_mapped(false, ofs) {
                     continue;
                 }
                 let sequence = self.next_sequence();
@@ -931,7 +984,7 @@ impl Input {
             self.mouse.buttons_first();
         }
         for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
-            if delta == 0 || !crate::dinput::event_mapped(false, ofs) {
+            if delta == 0 || !crate::hooks::dinput_event_mapped(false, ofs) {
                 continue;
             }
             let sequence = self.next_sequence();
@@ -965,7 +1018,7 @@ impl Input {
             let now = time.unwrap_or_else(|| host::host().time());
             self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false, now);
             let ofs = MOUSE_BUTTON_0 + index as u32;
-            if crate::dinput::event_mapped(false, ofs) {
+            if crate::hooks::dinput_event_mapped(false, ofs) {
                 let sequence = self.next_sequence();
                 self.mouse_buffer.push(DeviceEvent {
                     ofs,
@@ -1747,6 +1800,8 @@ pub(super) enum Injected {
     /// KEYEVENTF_UNICODE input's VK_PACKET key, with its character (TranslateMessage's
     /// WM_CHAR); no WM_INPUT (tests/input.c 1576: "no WM_INPUT message for unicode").
     Packet(host::Message, u16),
+    /// A key a WH_KEYBOARD_LL hook has yet to see, from a thread other than the hook's.
+    Held(super::llkeys::Held),
 }
 
 /// The synthesized input not yet taken (message.rs's poll).
@@ -1815,7 +1870,7 @@ fn scan_vkey(scan: u8, extended: bool) -> u8 {
 // todo_state rows are where Wine differs): the right one with KEYEVENTF_EXTENDEDKEY, and for
 // shift also when the caller named VK_RSHIFT (Wine: extended only); a scan code 0x36 without
 // the flag is the left shift's state, though it is the right shift's key (Windows' hook reports
-// VK_RSHIFT; no WH_KEYBOARD_LL here). VK_RCONTROL and VK_RMENU without it are the left keys.
+// VK_RSHIFT; a WH_KEYBOARD_LL hook here gets the state's side). VK_RCONTROL and VK_RMENU without it are the left keys.
 // KEYEVENTF_UNICODE: with no vkey (or VK_PACKET) a VK_PACKET key carrying the character (the
 // whole wScan, or its low byte with VK_PACKET: 1206-1213, 1275-1282); with another vkey an
 // ordinary key with the scan code's low byte (1257-1273). Neither makes WM_INPUT (1576).
@@ -1997,6 +2052,37 @@ pub(crate) fn inject_host(msg: host::Message) {
     HAS_INJECTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// One keyboard event while a WH_KEYBOARD_LL hook is installed, with its KEYBDINPUT's time (0:
+/// now) and dwExtraInfo: on the hook's thread the hook runs at once, after what was held; from
+/// another it is held for that thread.
+fn send_hooked_key(ctx: &mut Context, key: Option<Injected>, time: u32, extra: u64) {
+    let (msg, raw, packet) = match key {
+        Some(Injected::Host(msg, raw)) => (msg, raw, None),
+        Some(Injected::Packet(msg, ch)) => (msg, false, Some(ch)),
+        _ => return,
+    };
+    let time = if time != 0 {
+        time
+    } else {
+        super::message::message_stamp().0
+    };
+    let item = super::llkeys::Item::Input(msg, raw, packet);
+    let held = super::llkeys::Held::injected(item, time, extra);
+    if super::llkeys::owner() == ctx.thread_id {
+        super::message::poll_host_all();
+        super::llkeys::deliver(ctx);
+        super::llkeys::send(ctx, held);
+    } else {
+        // (Windows: the call returns once the hook has run.)
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "SendInput from a thread other than a low-level keyboard hook's returns before the hook has run"
+        );
+        inject(vec![Injected::Held(held)]);
+    }
+}
+
 /// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
 /// the queue's next poll would: on Windows it is the raw input thread's at once too.
 fn inject(inputs: Vec<Injected>) {
@@ -2117,7 +2203,20 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
                     // left them (Wine: server/queue.c takes each INPUT in order).
                     inject(std::mem::take(&mut out));
                 }
-                out.extend(key_input(member(0) as u16, (member(0) >> 16) as u16, flags))
+                let key = key_input(member(0) as u16, (member(0) >> 16) as u16, flags);
+                if super::llkeys::active() {
+                    // (Through the hook one INPUT at a time, in order with what came before.)
+                    inject(std::mem::take(&mut out));
+                    // KEYBDINPUT's dwExtraInfo, a ULONG_PTR: at 12 in the union, 16 for 64 bits.
+                    let extra = if long_mode {
+                        ctx.memory.read::<u64>(at.wrapping_add(24))
+                    } else {
+                        u64::from(member(12))
+                    };
+                    send_hooked_key(ctx, key, member(8), extra);
+                } else {
+                    out.extend(key);
+                }
             }
             2 => {
                 inject(out);
@@ -2134,13 +2233,20 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
 
 // Wine: dlls/user32/input.c keybd_event (one INPUT_KEYBOARD through SendInput).
 #[win32_derive::dllexport(nolock)]
-pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwExtraInfo: u32) {
+pub fn keybd_event(
+    ctx: &mut Context,
+    bVk: u32,
+    bScan: u32,
+    dwFlags: u32,
+    dwExtraInfo: crate::Uptr,
+) {
     // (BYTE arguments: their low bytes.)
-    inject(
-        key_input(bVk as u8 as u16, bScan as u8 as u16, dwFlags)
-            .into_iter()
-            .collect(),
-    );
+    let key = key_input(bVk as u8 as u16, bScan as u8 as u16, dwFlags);
+    if super::llkeys::active() {
+        send_hooked_key(ctx, key, 0, dwExtraInfo.0);
+    } else {
+        inject(key.into_iter().collect());
+    }
 }
 
 // Wine: dlls/user32/input.c mouse_event (one INPUT_MOUSE through SendInput).

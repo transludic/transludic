@@ -235,30 +235,6 @@ mod x64 {
         );
     }
 
-    /// The routine (it returns 1) has no exit code to give.
-    #[test]
-    fn beginthread_exit_code_is_zero() {
-        use std::sync::atomic::Ordering::SeqCst;
-        in_own_process(
-            concat!(module_path!(), "::beginthread_exit_code_is_zero"),
-            || {
-                let mut ctx = process();
-                let args = [u64::from(CALLBACK_64), 0, 0];
-                // The thread's end closes its handle, so it is held until there is a second one.
-                HOLD_64.store(true, SeqCst);
-                let h = call_win64(&mut ctx, crate::msvcrt::_beginthread_win64, &args) as u32;
-                assert_ne!(h, u32::MAX);
-                let to = 0x3050;
-                assert!(DuplicateHandle(&mut ctx, SELF, h, SELF, to, 0, false, 2));
-                HOLD_64.store(false, SeqCst);
-                let h = HANDLE::from_raw(ctx.memory.read::<u32>(to));
-                assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), 0);
-                assert!(GetExitCodeThread(&mut ctx, h, Ptr::new(0x3060)));
-                assert_eq!(ctx.memory.read::<u32>(0x3060), 0, "the exit code");
-            },
-        );
-    }
-
     /// The handles in the block a 64-bit parent's C runtime builds are 8 bytes each: none of
     /// them comes to name an object of the child.
     #[test]

@@ -8,7 +8,7 @@ use crate::{
 
 /// Call the program's `f` with pointer-sized arguments: 64-bit code gets all 8 bytes of each,
 /// 32-bit code the low 4. The result is eax (rax's low half).
-pub(crate) fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]) -> u32 {
+pub fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]) -> u32 {
     #[cfg(feature = "x64")]
     if ctx.cpu.long_mode() {
         ctx.call_x64(f, args);
@@ -28,8 +28,8 @@ pub(crate) fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
 pub struct NT_TIB {
     ExceptionList: u32,
-    pub(crate) StackBase: u32,
-    pub(crate) StackLimit: u32,
+    pub StackBase: u32,
+    pub StackLimit: u32,
     SubSystemTib: u32,
     FiberData: u32,
     ArbitraryUserPointer: u32,
@@ -265,7 +265,7 @@ fn stop_terminated() {
     }
     TERMINATIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     log::info!("thread {tid}: stopped (TerminateThread from another thread)");
-    crate::winmm::thread_exiting(tid);
+    crate::hooks::winmm_thread_exiting(tid);
     crate::opengl32::contexts::thread_exiting(tid);
     crate::gl::thread_exited(tid);
     crate::gil::thread_gone();
@@ -278,6 +278,12 @@ fn stop_terminated() {
 #[cfg(any(test, feature = "test-util"))]
 pub(super) static FAIL_SPAWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Tests (including split-out leaf crates): force thread spawning to fail.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_fail_spawn(fail: bool) {
+    FAIL_SPAWN.store(fail, std::sync::atomic::Ordering::Relaxed);
+}
 
 const CREATE_SUSPENDED: u32 = 4;
 const STILL_ACTIVE: u32 = 259;
@@ -811,7 +817,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
     }
     crate::ole32::thread_exiting(ctx);
     end_thread(ctx, code);
-    crate::winmm::thread_exiting(ctx.thread_id);
+    crate::hooks::winmm_thread_exiting(ctx.thread_id);
     crate::gil::thread_gone();
     runtime::interp_api::thread_exiting();
     host::exit_thread()

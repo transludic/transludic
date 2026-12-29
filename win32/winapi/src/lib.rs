@@ -49,6 +49,7 @@ mod checked64;
 #[cfg(feature = "x64")]
 pub use checked64::{STATES64, State64};
 pub mod com;
+pub mod com_classes;
 pub mod cpu_info;
 pub mod crash;
 pub mod d3d6;
@@ -56,17 +57,9 @@ pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dim;
-mod data_imports;
+pub mod data_imports;
 pub mod ddraw;
-pub mod dinput;
-pub mod dinput7;
-pub mod dinput8;
-mod dllexport;
-pub mod dplayx;
-pub mod dsdmo;
-pub mod dsound;
-pub mod dsound8;
-pub mod dsound_propset;
+pub mod dllexport;
 pub mod dxdiagn;
 pub mod faked;
 pub mod fxhash;
@@ -83,7 +76,9 @@ pub mod hookbench;
 pub mod hooks;
 pub mod host_texture;
 pub mod idle;
-pub mod iids;
+// Generated COM IID/CLSID table, in its own crate (win32/iids) so edits to winapi don't
+// re-parse and re-check 10.6k lines of static GUID data.
+pub use win32_iids as iids;
 pub mod imm32;
 mod interp;
 pub mod kernel32;
@@ -95,7 +90,6 @@ pub mod memstat;
 // The program's translated modules (program.rs loads them; kernel32 and others look them up).
 pub mod modules;
 pub mod msimg32;
-pub mod msvcrt;
 pub mod ntdll;
 pub mod ole32;
 /// The compound file format (structured storage's container), from [MS-CFB].
@@ -116,21 +110,15 @@ pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
-#[cfg(test)]
-mod refused_call_tests;
 pub mod region;
 #[cfg(target_os = "linux")]
 pub mod replay;
-mod resample;
-pub(crate) mod reserved;
+pub mod reserved;
 pub mod sdl2;
 pub mod shell32;
-pub mod shelllink;
 pub(crate) mod stall;
 #[cfg(test)]
 mod stall_tests;
-pub mod starcraft;
-pub mod storm;
 pub(crate) mod stuck;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
@@ -140,8 +128,6 @@ pub mod ucdiff;
 pub mod user32;
 pub mod wbemprox;
 pub mod webgpu;
-pub mod wing32;
-pub mod winmm;
 pub mod ws2_32;
 pub use ws2_32::choice::launcher_asks_for_network;
 pub mod wsock32;
@@ -261,8 +247,7 @@ pub const WIN64_ONLY: &[&str] = &[
     "user32::SetClassLongPtrW",
 ];
 
-#[cfg(test)]
-mod no_guest_write_tests;
+// no_guest_write_tests lives in winapi_facade (whose BUILTIN_TABLE includes winmm::timeGetTime).
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).
@@ -405,7 +390,9 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;
-pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr, whole_size, win64_arg};
+pub use dllexport::{
+    ABIReturn, FromABIParam, Iptr, Uptr, point_arg, point_xy, whole_size, win64_arg,
+};
 #[cfg(feature = "x64")]
 pub use dllexport::{size32, size32_or_nothing};
 pub use handle::{HANDLE, Handles};
@@ -490,7 +477,7 @@ pub(crate) use stub;
 /// 64-bit code's stack pointer (the low half: guest memory is below 4 GB). Only for
 /// `ctx.cpu.long_mode()`, which is never true without the x64 feature.
 #[inline(always)]
-pub(crate) fn rsp(ctx: &Context) -> u32 {
+pub fn rsp(ctx: &Context) -> u32 {
     #[cfg(feature = "x64")]
     return ctx.cpu64.regs.rsp as u32;
     #[cfg(not(feature = "x64"))]
@@ -948,8 +935,7 @@ pub mod test_util {
 
     /// As in_own_process, with settings in place before the child's first clock or
     /// configuration read. Leave the parent's environment and other tests alone.
-    #[cfg(test)]
-    pub(crate) fn in_own_process_with_env(test: &str, vars: &[(&str, &str)], f: impl FnOnce()) {
+    pub fn in_own_process_with_env(test: &str, vars: &[(&str, &str)], f: impl FnOnce()) {
         if own_process_child(test, f) {
             return;
         }

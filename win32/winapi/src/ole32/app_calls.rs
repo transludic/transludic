@@ -8,7 +8,7 @@
 use runtime::Context;
 
 use crate::gdi32::{self, HGDIOBJ, Object};
-use crate::guest::{ptr_size, read_ptr, user_bytes, write_bytes};
+use crate::guest::{ptr_size, user_bytes, write_bytes};
 use crate::kernel32::{self, GMEM, set_last_error};
 
 const S_OK: u32 = 0;
@@ -38,9 +38,7 @@ fn dword(ctx: &Context, at: u32) -> Option<u32> {
 /// Call method `slot` of the program's COM object `obj` with `args` after `this`; None if the
 /// object, its vtable or the method isn't there to call.
 fn method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
-    let vtable = u32::try_from(read_ptr(ctx, obj)?).ok()?;
-    let at = vtable.checked_add(slot.checked_mul(ptr_size(ctx))?)?;
-    let f = u32::try_from(read_ptr(ctx, at)?).ok()?;
+    let f = crate::com::program_method(ctx, obj, slot)?;
     let f = ctx.try_indirect32(f)?;
     let all: Vec<u32> = std::iter::once(obj).chain(args.iter().copied()).collect();
     Some(ctx.call_guest(f, &all))
@@ -222,7 +220,7 @@ pub fn OleDuplicateData(ctx: &mut Context, hSrc: u32, cfFormat: u32, uiFlags: u3
     match cfFormat & 0xffff {
         CF_BITMAP => {
             // The last error stays as it was.
-            let error = crate::last_error::last_error();
+            let error = crate::last_error::read_last_error(ctx);
             let copy = crate::user32::CopyImage(ctx, hSrc, 0, 0, 0, 0);
             set_last_error(error);
             copy

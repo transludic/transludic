@@ -200,10 +200,10 @@ fn message_window_enum_thread_windows_and_ncdestroy_flag() {
                     ctx.cpu.regs.eax = 1;
                 }))
             });
-            assert!(EnumThreadWindows(ctx, ctx.thread_id, CALLBACK_2, 0));
+            assert!(EnumThreadWindows(ctx, ctx.thread_id, CALLBACK_2, 0.into()));
             assert_eq!(*found.borrow(), vec![top.to_raw()]);
             found.borrow_mut().clear();
-            assert!(EnumThreadWindows(ctx, 999, CALLBACK_2, 0));
+            assert!(EnumThreadWindows(ctx, 999, CALLBACK_2, 0.into()));
             assert!(found.borrow().is_empty());
 
             // During WM_NCDESTROY, recursive DestroyWindow fails with ERROR_INVALID_WINDOW_HANDLE.

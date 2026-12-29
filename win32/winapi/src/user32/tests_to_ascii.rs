@@ -89,8 +89,8 @@ fn translate_ctrl_a_is_1() {
         let mut ctx = context();
         let ctx = &mut ctx;
         window(ctx);
-        keybd_event(ctx, VK_CONTROL, 0x1d, 0, 0);
-        keybd_event(ctx, b'A' as u32, 0x1e, 0, 0);
+        keybd_event(ctx, VK_CONTROL, 0x1d, 0, 0.into());
+        keybd_event(ctx, b'A' as u32, 0x1e, 0, 0.into());
         let mut chars = vec![];
         for _ in 0..20 {
             if !PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, 1) {

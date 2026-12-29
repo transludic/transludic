@@ -615,9 +615,25 @@ pub fn GetProcessTimes(
 /// bytes. Thread ids are never reused, so an ended thread's entry is never read again.
 static STACK_GUARANTEE: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
-/// The TEB's GuaranteedStackBytes (x86 offset), written on every SetThreadStackGuarantee so the
-/// guest reads there what the call keeps.
+/// The TEB's GuaranteedStackBytes (winternl.h: its offset in the 32-bit and the 64-bit TEB),
+/// written on every SetThreadStackGuarantee so the guest reads there what the call keeps.
 const TEB_GUARANTEED_STACK_BYTES: u32 = 0xf78;
+const TEB64_GUARANTEED_STACK_BYTES: u32 = 0x1748;
+
+/// A 64-bit program's smallest guarantee other than none: two pages (Wine's kernel32 tests
+/// thread.c 1196-1199: 200 bytes are 4096 * sizeof(void *) / 4).
+const MIN_GUARANTEE_64: u32 = 0x2000;
+
+/// The address of the running thread's GuaranteedStackBytes, None without a TEB.
+fn guaranteed_stack_bytes_at(ctx: &Context) -> Option<u32> {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let gs = ctx.cpu64.regs.gs_base as u32;
+        return (gs != 0).then(|| gs.wrapping_add(TEB64_GUARANTEED_STACK_BYTES));
+    }
+    let fs = ctx.cpu.regs.fs_base;
+    (fs != 0).then(|| fs.wrapping_add(TEB_GUARANTEED_STACK_BYTES))
+}
 
 /// SetThreadStackGuarantee (Vista and later): the stack the running thread keeps for its
 /// stack-overflow handler. The request is rounded up to 4 KB; *StackSizeInBytes gets the
@@ -626,15 +642,18 @@ const TEB_GUARANTEED_STACK_BYTES: u32 = 0xf78;
 /// _resetstkoflw and MSVC 2005+ CRT startup call it.
 // Wine: dlls/kernelbase/thread.c SetThreadStackGuarantee. Wine compares with StackBase -
 // DeallocationStack (the whole reservation); here a thread's stack is all committed, so the
-// TEB's StackLimit is the reservation's bottom. Wine's 64-bit two-page minimum doesn't apply
-// to 32-bit code. The behaviour (rounding, the previous value written back even on failure, a
+// TEB's StackLimit is the reservation's bottom. A 64-bit program's guarantee is at least two
+// pages (MIN_GUARANTEE_64). The behaviour (rounding, the previous value written back even on failure, a
 // guarantee that never shrinks) is what Wine's kernel32/tests/thread.c test_SetThreadStackGuarantee
 // checks on Windows; the structure (a per-thread map mirrored into the TEB) is ours.
 // provenance: wine-informed dlls/kernelbase/thread.c SetThreadStackGuarantee
 #[win32_derive::dllexport]
 pub fn SetThreadStackGuarantee(ctx: &mut Context, StackSizeInBytes: u32) -> bool {
     let requested = ctx.memory.read::<u32>(StackSizeInBytes);
-    let new_size = requested.wrapping_add(4095) & !4095;
+    let mut new_size = requested.wrapping_add(4095) & !4095;
+    if ctx.cpu.long_mode() && new_size != 0 {
+        new_size = new_size.max(MIN_GUARANTEE_64);
+    }
     let mut map = STACK_GUARANTEE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -656,9 +675,8 @@ pub fn SetThreadStackGuarantee(ctx: &mut Context, StackSizeInBytes: u32) -> bool
     if ok && new_size > prev {
         *guarantee = new_size;
     }
-    if fs != 0 {
-        ctx.memory
-            .write::<u32>(fs.wrapping_add(TEB_GUARANTEED_STACK_BYTES), *guarantee);
+    if let Some(at) = guaranteed_stack_bytes_at(ctx) {
+        ctx.memory.write::<u32>(at, *guarantee);
     }
     if !ok {
         set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -1287,19 +1305,18 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
     true
 }
 
-/// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+/// liDistanceToMove is a LARGE_INTEGER passed by value.
 // Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
 // I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport(nolock)]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
     hFile: HANDLE,
-    liDistanceLow: u32,
-    liDistanceHigh: u32,
+    liDistanceToMove: u64,
     lpNewFilePointer: u32,
     dwMoveMethod: u32,
 ) -> bool {
-    let distance = ((liDistanceHigh as u64) << 32 | liDistanceLow as u64) as i64;
+    let distance = liDistanceToMove as i64;
     let from = match dwMoveMethod {
         0 => SeekFrom::Start(distance as u64),
         1 => SeekFrom::Current(distance),
@@ -1352,6 +1369,9 @@ pub fn GetFileAttributesExW(
     fInfoLevelId: u32,
     lpFileInformation: u32,
 ) -> bool {
+    if super::wide::null_path(lpFileName.addr) {
+        return false;
+    }
     let name = wstr(ctx, lpFileName);
     if file_attributes(&name) == 0xffff_ffff {
         return false;
@@ -1467,7 +1487,7 @@ const TEMP_DIR: &str = "C:\\TEMP\\";
 /// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
 /// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
 /// GetTempPath's directory ("C:\\TEMP\\"), made if missing: what Windows' TMP and TEMP name.
-pub(crate) fn temp_dir() -> &'static str {
+pub fn temp_dir() -> &'static str {
     ensure_temp_dir();
     TEMP_DIR
 }
@@ -1598,7 +1618,7 @@ static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 // MAX_PATH - 14 fails (ERROR_BUFFER_OVERFLOW; Wine copies it into a MAX_PATH buffer unchecked),
 // and when no file could be made (another error, or every number taken: ERROR_FILE_EXISTS) the
 // call fails with 0, where Wine returns the number of a name it didn't create.
-pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+pub fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
     if dir.len() > 260 - 14 {
         set_last_error(ERROR_BUFFER_OVERFLOW);
         return (String::new(), 0);
@@ -3434,7 +3454,7 @@ pub(crate) fn nt_map_view_of_section(
         m.pe_info.clone()
     };
 
-    let prev_err = super::last_error();
+    let prev_err = crate::last_error::read_last_error(ctx);
     let (addr, mapped_len) = map_view(
         ctx,
         section,

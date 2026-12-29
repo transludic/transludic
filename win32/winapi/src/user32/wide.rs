@@ -37,6 +37,17 @@ pub(crate) fn call_window(ctx: &mut Context, f: Cont, hwnd: u32, msg: u32, w: u6
     i64::from(ctx.call_guest(f, &[hwnd, msg, w as u32, l as u32]) as i32) as u64
 }
 
+/// Call a callback of the program with whole arguments: a 64-bit program gets them as they are,
+/// a 32-bit one their low halves. The result is rax, or eax; a BOOL is its low 32 bits.
+pub fn call_whole<const N: usize>(ctx: &mut Context, f: Cont, args: [u64; N]) -> u64 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        ctx.call_x64(f, &args);
+        return ctx.cpu64.regs.rax;
+    }
+    u64::from(ctx.call_guest(f, &args.map(|a| a as u32)))
+}
+
 /// The result of a procedure of ours, which has 32 bits, as a 64-bit caller reads it: the top
 /// page is negative (LB_ERR, a pseudo-handle), the rest zero-extended, as an export's u32 result.
 pub(crate) fn builtin_result(r: u32) -> u64 {

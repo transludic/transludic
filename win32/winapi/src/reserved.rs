@@ -14,16 +14,16 @@ const ROWS: [(u32, ContFn); 12] = [
     // msvcrt's C++ exception handling: a catch block's return, its nested-exception frame's
     // handler, and type_info's vector deleting destructor (msvcrt/cxx_eh.rs, rtti.rs).
     (
-        crate::msvcrt::CXX_AFTER_CATCH,
-        crate::msvcrt::cxx_after_catch,
+        crate::hooks::CXX_AFTER_CATCH,
+        crate::hooks::msvcrt_cxx_after_catch,
     ),
     (
-        crate::msvcrt::CXX_CATCH_NESTED_HANDLER,
-        crate::msvcrt::cxx_catch_nested_handler,
+        crate::hooks::CXX_CATCH_NESTED_HANDLER,
+        crate::hooks::msvcrt_cxx_catch_nested_handler,
     ),
     (
-        crate::msvcrt::TYPE_INFO_VECTOR_DTOR,
-        crate::msvcrt::type_info_vector_dtor,
+        crate::hooks::TYPE_INFO_VECTOR_DTOR,
+        crate::hooks::msvcrt_type_info_vector_dtor,
     ),
     // The dialog class's window procedure for a program that doesn't import DefDlgProc
     // (user32/dialog.rs).
@@ -69,7 +69,7 @@ pub fn is_reserved(addr: u32) -> bool {
 
 /// A test's `blocks` with the reserved entries added; an address already in `blocks` keeps its
 /// entry.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub fn with_reserved(mut blocks: Vec<(u32, ContFn)>) -> CodeMap<ContFn> {
     blocks.extend(BLOCKS.iter());
     CodeMap::made(&blocks)

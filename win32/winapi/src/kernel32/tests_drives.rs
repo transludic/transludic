@@ -234,21 +234,3 @@ fn find_cannot_climb_out_of_a_drive() {
         },
     );
 }
-
-// provenance: clean (expected behaviour: Wine 12 dlls/msvcrt/dir.c _wchdir calls
-// SetCurrentDirectoryW; _getcwd and _fullpath read the same current directory)
-/// msvcrt's _chdir onto D: is the same current directory kernel32 sees.
-#[test]
-fn msvcrt_chdir_onto_d() {
-    in_own_process(concat!(module_path!(), "::msvcrt_chdir_onto_d"), || {
-        let mut ctx = context();
-        let c = tree("crtchdir");
-        put_a(&mut ctx, 0x2000, b"D:\\DATA\0");
-        assert_eq!(crate::msvcrt::_chdir(&mut ctx, 0x2000), 0);
-        assert_eq!(current_dir_win(), "D:\\DATA");
-        assert_eq!(resolve_real("..\\disc.txt"), c.join("CD1").join("disc.txt"));
-        put_a(&mut ctx, 0x2000, b"D:..\\..\\..\\..\0");
-        assert_eq!(crate::msvcrt::_chdir(&mut ctx, 0x2000), 0);
-        assert_eq!(current_dir_win(), "D:\\");
-    });
-}

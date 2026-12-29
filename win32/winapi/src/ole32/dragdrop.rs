@@ -26,7 +26,10 @@ use runtime::Context;
 
 use crate::{
     POINT, Ptr,
-    ole32::{CoTaskMemFree, com_process_initialized, guest_method, ole_initialized},
+    ole32::{
+        CoTaskMemFree, com_process_initialized, guest_method, guest_method_args, ole_initialized,
+        pointl_before_last,
+    },
     user32::{self, HWND, MSG},
 };
 
@@ -342,7 +345,8 @@ impl DragSession {
         args: &[u32],
     ) -> u32 {
         write_u32(ctx, self.effect_out, self.allowed_effects);
-        let hr = guest_method(ctx, target, slot, args).unwrap_or(E_FAIL);
+        let args = pointl_before_last(args);
+        let hr = guest_method_args(ctx, target, slot, &args).unwrap_or(E_FAIL);
         let clamped = read_u32(ctx, self.effect_out).unwrap_or(0) & self.allowed_effects;
         write_u32(ctx, self.effect_out, clamped);
         hr

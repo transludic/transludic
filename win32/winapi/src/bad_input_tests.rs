@@ -97,7 +97,11 @@ fn bad_out_pointer_fails_with_noaccess() {
 fn rect_and_points_bad_pointers() {
     let mut ctx = context();
     assert!(!crate::user32::SetRect(&mut ctx, Ptr::new(0), 1, 2, 3, 4));
-    assert!(!crate::user32::PtInRect(&mut ctx, Ptr::new(0), 1, 2));
+    assert!(!crate::user32::PtInRect(
+        &mut ctx,
+        Ptr::new(0),
+        crate::point_arg(1, 2)
+    ));
     crate::kernel32::set_last_error(0);
     assert!(!crate::user32::SetRect(
         &mut ctx,
@@ -108,7 +112,11 @@ fn rect_and_points_bad_pointers() {
         4
     ));
     assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
-    assert!(!crate::user32::PtInRect(&mut ctx, Ptr::new(TAIL), 1, 2));
+    assert!(!crate::user32::PtInRect(
+        &mut ctx,
+        Ptr::new(TAIL),
+        crate::point_arg(1, 2)
+    ));
     assert!(crate::user32::SetRect(
         &mut ctx,
         Ptr::new(0x2000),
@@ -117,7 +125,11 @@ fn rect_and_points_bad_pointers() {
         10,
         10
     ));
-    assert!(crate::user32::PtInRect(&mut ctx, Ptr::new(0x2000), 5, 5));
+    assert!(crate::user32::PtInRect(
+        &mut ctx,
+        Ptr::new(0x2000),
+        crate::point_arg(5, 5)
+    ));
 }
 
 /// MultiByteToWideChar / WideCharToMultiByte: Wine's parameter checks (ERROR_INVALID_PARAMETER)
@@ -235,56 +247,6 @@ fn message_loop_bad_msg_pointer() {
             }
         },
     );
-}
-
-/// DirectSound's CreateSoundBuffer and SetFormat: a NULL or bad descriptor or format is
-/// DSERR_INVALIDPARAM (Wine: dsound.c DirectSoundDevice_CreateSoundBuffer).
-#[test]
-fn dsound_bad_descriptors() {
-    in_own_process(concat!(module_path!(), "::dsound_bad_descriptors"), || {
-        let mut ctx = context();
-        crate::kernel32::init_state(0, 0..0);
-        use crate::dsound::IDirectSound;
-        const DSERR_INVALIDPARAM: u32 = 0x80070057;
-        for desc in [0, PAST, TAIL] {
-            assert_eq!(
-                IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc, 0x2100, 0),
-                DSERR_INVALIDPARAM
-            );
-        }
-        // A descriptor whose format pointer runs off the memory.
-        let mut d = [0u32; 5];
-        (d[0], d[2], d[4]) = (20, 0x1000, PAST);
-        ctx.memory.write(0x2000, d);
-        assert_eq!(
-            IDirectSound::CreateSoundBuffer(&mut ctx, 0, 0x2000, 0x2100, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(
-            crate::dsound::IDirectSoundBuffer::SetFormat(&mut ctx, 0, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(
-            crate::dsound::IDirectSoundBuffer::SetFormat(&mut ctx, 0, PAST),
-            DSERR_INVALIDPARAM
-        );
-    });
-}
-
-/// DirectInput's CreateDevice: a NULL or bad GUID pointer is E_POINTER (Wine: dinput.c).
-#[test]
-fn dinput_create_device_bad_guid() {
-    let mut ctx = context();
-    for guid in [0, PAST, TAIL] {
-        assert_eq!(
-            crate::dinput::IDirectInput::CreateDevice(&mut ctx, 0, guid, 0x2000, 0),
-            0x80004003
-        );
-        assert_eq!(
-            crate::dinput8::IDirectInput8::CreateDevice(&mut ctx, 0, guid, 0x2000, 0),
-            0x80004003
-        );
-    }
 }
 
 /// DirectDraw: methods called on an object that isn't live are DDERR_INVALIDOBJECT; NULL or
@@ -430,55 +392,7 @@ fn create_thread_bad_id_pointer() {
     assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
 }
 
-/// winmm: a bad or unaligned WAVEHDR or format pointer (ref_from_prefix unwrapped an alignment
-/// or size error) is MMSYSERR_INVALPARAM; an unaligned good header works; mmioRead into a
-/// bad buffer is -1 and reads what is left of the data otherwise.
-#[test]
-fn winmm_bad_headers_and_buffers() {
-    in_own_process(
-        concat!(module_path!(), "::winmm_bad_headers_and_buffers"),
-        || {
-            let mut ctx = context();
-            use crate::winmm::{
-                mmioOpenA, mmioRead, waveOutOpen, waveOutPrepareHeader, waveOutWrite,
-            };
-            const MMSYSERR_INVALPARAM: u32 = 11;
-            let size = 32; // sizeof(WAVEHDR)
-            for pwh in [PAST, TAIL] {
-                assert_eq!(
-                    waveOutPrepareHeader(&mut ctx, 1, pwh, size),
-                    MMSYSERR_INVALPARAM
-                );
-                // No device open: the handle is checked before the header (Wine: waveOutWrite).
-                assert_eq!(waveOutWrite(&mut ctx, 1, pwh, size), 5);
-            }
-            // provenance: wine-informed dlls/winmm/waveform.c waveOutPrepareHeader
-            // An unaligned header is read, not refused as a bad pointer: with no device open it
-            // is MMSYSERR_INVALHANDLE, and one already prepared is accepted before the handle
-            // is checked (Wine: waveform.c waveOutPrepareHeader).
-            ctx.memory.write::<u32>(0x2001 + 16, 1); // dwFlags: WHDR_DONE
-            assert_eq!(waveOutPrepareHeader(&mut ctx, 1, 0x2001, size), 5);
-            ctx.memory.write::<u32>(0x2001 + 16, 3); // WHDR_DONE | WHDR_PREPARED
-            assert_eq!(waveOutPrepareHeader(&mut ctx, 1, 0x2001, size), 0);
-            assert_eq!(ctx.memory.read::<u32>(0x2001 + 16), 3);
-            // waveOutOpen with a format running off the memory.
-            assert_eq!(
-                waveOutOpen(&mut ctx, 0x2100, 0, TAIL, 0, 0, 0),
-                MMSYSERR_INVALPARAM
-            );
-            // A memory file of 8 bytes: reads past its end get what is left; a bad buffer is -1.
-            ctx.memory.write::<[u8; 8]>(0x3000, *b"RIFFdata");
-            let mut info = [0u32; 18];
-            (info[1], info[5], info[6]) = (u32::from_le_bytes(*b"MEM "), 8, 0x3000);
-            ctx.memory.write(0x2200, info);
-            let h = mmioOpenA(&mut ctx, 0, 0x2200, 0);
-            assert_ne!(h, 0);
-            assert_eq!(mmioRead(&mut ctx, h, PAST, 4), -1);
-            assert_eq!(mmioRead(&mut ctx, h, 0x3100, 100), 8);
-            assert_eq!(mmioRead(&mut ctx, h, 0x3100, 100), 0);
-        },
-    );
-}
+// winmm_bad_headers_and_buffers moved to win32/winapi_winmm/src/lib.rs.
 
 /// lstrcpyW: a source without a terminator before the end of memory, or NULL, is NULL with
 /// ERROR_INVALID_PARAMETER (Wine: kernel32/virtual.c, under __TRY); GetLogicalDriveStringsA and

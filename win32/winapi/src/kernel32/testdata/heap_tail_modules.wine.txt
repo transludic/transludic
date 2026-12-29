@@ -1,0 +1,129 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B770000: builtin
+HeapCreate heap: 1 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 2 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 3 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 4 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 5 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 6 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 7 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 9 bytes, tail to 12: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 11 bytes, tail to 12: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 13 bytes, tail to 16: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 17 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 18 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 20 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 21 bytes, tail to 24: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 25 bytes, tail to 28: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 28 bytes, tail to 28: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 33 bytes, tail to 36: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 36 bytes, tail to 36: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 49 bytes, tail to 52: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 65 bytes, tail to 68: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 68 bytes, tail to 68: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 100 bytes, tail to 100: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 129 bytes, tail to 132: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 257 bytes, tail to 260: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 260 bytes, tail to 260: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 513 bytes, tail to 516: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 1025 bytes, tail to 1028: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 4097 bytes, tail to 4100: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 4100 bytes, tail to 4100: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 8193 bytes, tail to 8196: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 16385 bytes, tail to 16388: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 32769 bytes, tail to 32772: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 65537 bytes, tail to 65540: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 262145 bytes, tail to 262148: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 520193 bytes, tail to 520196: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapCreate heap: 1048577 bytes, tail to 1048580: again at an old address yes, body bytes set 0, tail bytes set 0
+HeapReAlloc 8 to 17: in place, bytes set 0 past the old size, tail bytes set 0
+HeapReAlloc 8 to 20: in place, bytes set 0 past the old size, tail bytes set 0
+HeapReAlloc 1 to 33: in place, bytes set 0 past the old size, tail bytes set 0
+HeapReAlloc 24 to 49: in place, bytes set 0 past the old size, tail bytes set 0
+HeapReAlloc 100 to 257: in place, bytes set 0 past the old size, tail bytes set 0
+HeapReAlloc 100 to 1025: in place, bytes set 0 past the old size, tail bytes set 0
+HeapReAlloc 1000 to 4097: in place, bytes set 0 past the old size, tail bytes set 0
+process heap: 1 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 2 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 3 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 4 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 5 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 6 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 7 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 9 bytes, tail to 12: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 11 bytes, tail to 12: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 13 bytes, tail to 16: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 17 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 18 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 20 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 21 bytes, tail to 24: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 25 bytes, tail to 28: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 28 bytes, tail to 28: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 33 bytes, tail to 36: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 36 bytes, tail to 36: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 49 bytes, tail to 52: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 65 bytes, tail to 68: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 68 bytes, tail to 68: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 100 bytes, tail to 100: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 129 bytes, tail to 132: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 257 bytes, tail to 260: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 260 bytes, tail to 260: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 513 bytes, tail to 516: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 1025 bytes, tail to 1028: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 4097 bytes, tail to 4100: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 4100 bytes, tail to 4100: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 8193 bytes, tail to 8196: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 16385 bytes, tail to 16388: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 32769 bytes, tail to 32772: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 65537 bytes, tail to 65540: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 262145 bytes, tail to 262148: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 520193 bytes, tail to 520196: again at an old address yes, body bytes set 0, tail bytes set 0
+process heap: 1048577 bytes, tail to 1048580: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 1 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 2 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 3 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 4 bytes, tail to 4: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 5 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 6 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 7 bytes, tail to 8: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 9 bytes, tail to 12: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 11 bytes, tail to 12: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 13 bytes, tail to 16: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 17 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 18 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 20 bytes, tail to 20: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 21 bytes, tail to 24: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 25 bytes, tail to 28: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 28 bytes, tail to 28: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 33 bytes, tail to 36: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 36 bytes, tail to 36: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 49 bytes, tail to 52: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 65 bytes, tail to 68: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 68 bytes, tail to 68: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 100 bytes, tail to 100: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 129 bytes, tail to 132: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 257 bytes, tail to 260: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 260 bytes, tail to 260: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 513 bytes, tail to 516: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 1025 bytes, tail to 1028: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 4097 bytes, tail to 4100: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 4100 bytes, tail to 4100: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 8193 bytes, tail to 8196: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 16385 bytes, tail to 16388: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 32769 bytes, tail to 32772: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 65537 bytes, tail to 65540: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 262145 bytes, tail to 262148: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 520193 bytes, tail to 520196: again at an old address yes, body bytes set 0, tail bytes set 0
+40 blocks of one size: 1048577 bytes, tail to 1048580: again at an old address yes, body bytes set 0, tail bytes set 0
+MODULEENTRY32: 548; th32ModuleID 4 th32ProcessID 8 GlblcntUsage 12 ProccntUsage 16 modBaseAddr 20 modBaseSize 24 hModule 28 szModule 32 szExePath 288
+MODULEENTRY32W: 1064; modBaseAddr 20 modBaseSize 24 hModule 28 szModule 32 szExePath 544
+Module32First, dwSize one short: 0, error 122
+Module32FirstW, dwSize one short: 0, error 122
+Module32First: 1, dwSize sizeof, own pid 1, modBaseAddr is the exe 1, modBaseSize is SizeOfImage 1, hModule is the exe 1, szExePath is its path 1, szModule its name 1
+Module32FirstW: 1, dwSize sizeof, own pid 1, modBaseAddr is the exe 1, modBaseSize is SizeOfImage 1, hModule is the exe 1
+Module32Next: 1, modBaseAddr is hModule 1, GetModuleHandle(szModule) is hModule 1
+SetLastError(77): TEB 77
+TEB = 1234: GetLastError 1234
+77, TEB = 1234, GetCurrentProcessId: TEB 1234
+77, TEB = 1234, NtUnmapViewOfSection(no view): TEB 1234
+77, TEB = 1234, CreateIoCompletionPort made: TEB 1234

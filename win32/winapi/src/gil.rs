@@ -307,7 +307,7 @@ fn holding() -> bool {
 
 /// Whether this thread currently holds the turn (turn mode) or `WINAPI_GIL` (parallel mode).
 #[inline]
-pub(crate) fn holding_gil() -> bool {
+pub fn holding_gil() -> bool {
     holding()
 }
 
@@ -1068,8 +1068,8 @@ fn guest_leave(d: u32) {
 
 /// Tests: run `f` as guest code runs (parallel mode: without the winapi lock, as runtime's guest
 /// hooks leave it), on a thread inside `thread_body`.
-#[cfg(test)]
-pub(crate) fn as_guest<R>(f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-util"))]
+pub fn as_guest<R>(f: impl FnOnce() -> R) -> R {
     let d = guest_enter();
     let r = f();
     guest_leave(d);
@@ -2106,7 +2106,7 @@ static SIGNALED: Condvar = Condvar::new();
 static SIGNAL_WAITERS: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
-pub(crate) fn has_signal_waiters() -> bool {
+pub fn has_signal_waiters() -> bool {
     SIGNAL_WAITERS.load(Ordering::SeqCst) != 0
 }
 

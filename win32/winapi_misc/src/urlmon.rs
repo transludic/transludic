@@ -69,10 +69,7 @@ pub fn URLDownloadToFileA(
 
 /// AddRef on a guest COM object (its vtable's slot 1, stdcall).
 fn add_ref(ctx: &mut Context, obj: u32) {
-    let vtbl = ctx.memory.read::<u32>(obj);
-    let f = ctx.memory.read::<u32>(vtbl.wrapping_add(4));
-    let f = ctx.indirect32(f);
-    ctx.call_guest(f, &[obj]);
+    crate::ole32::guest_method(ctx, obj, 1, &[]);
 }
 
 // provenance: wine-port dlls/urlmon/urlmon_main.c CopyStgMedium (lines 584-636) (LGPL-2.1-or-later)

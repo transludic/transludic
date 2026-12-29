@@ -80,7 +80,7 @@ fn write(ctx: &mut Context, stm: u32, data: &[u8]) {
 }
 
 fn read_all(ctx: &mut Context, stm: u32) -> Vec<u8> {
-    assert_eq!(StgStream::Seek(ctx, stm, 0, 0, 0, 0), 0);
+    assert_eq!(StgStream::Seek(ctx, stm, 0, 0, 0), 0);
     assert_eq!(StgStream::Read(ctx, stm, BUF, 0x200, COUNT), 0);
     let n = rd(ctx, COUNT) as usize;
     crate::guest::bytes(&ctx.memory, BUF, n).unwrap().to_vec()
@@ -209,22 +209,22 @@ fn storage_stream() {
         assert_eq!(rd(&ctx, COUNT), 6);
         assert_eq!(StgStream::Commit(&mut ctx, stm, 0), 0);
         // Three bytes from the end; then past it.
-        assert_eq!(StgStream::Seek(&mut ctx, stm, 3, 0, 0, POS), 0);
+        assert_eq!(StgStream::Seek(&mut ctx, stm, 3, 0, POS), 0);
         assert_eq!(ctx.memory.read::<u64>(POS), 3);
         assert_eq!(StgStream::Read(&mut ctx, stm, BUF, 0x100, COUNT), 0);
         assert_eq!(rd(&ctx, COUNT), 3);
         assert_eq!(StgStream::Read(&mut ctx, stm, BUF, 0x100, COUNT), 0);
         assert_eq!(rd(&ctx, COUNT), 0);
-        assert_eq!(StgStream::Seek(&mut ctx, stm, 10, 0, 0, POS), 0);
+        assert_eq!(StgStream::Seek(&mut ctx, stm, 10, 0, POS), 0);
         assert_eq!(StgStream::Read(&mut ctx, stm, BUF, 0x100, COUNT), 0);
         assert_eq!(rd(&ctx, COUNT), 0);
         assert_eq!(
-            StgStream::Seek(&mut ctx, stm, 0, 0, 3, POS),
+            StgStream::Seek(&mut ctx, stm, 0, 3, POS),
             STG_E_INVALIDFUNCTION
         );
-        assert_eq!(StgStream::Seek(&mut ctx, stm, 0, 0, 0, 0), 0);
-        assert_eq!(StgStream::SetSize(&mut ctx, stm, 3, 0), 0);
-        assert_eq!(StgStream::Seek(&mut ctx, stm, 0, 0, 2, POS), 0);
+        assert_eq!(StgStream::Seek(&mut ctx, stm, 0, 0, 0), 0);
+        assert_eq!(StgStream::SetSize(&mut ctx, stm, 3), 0);
+        assert_eq!(StgStream::Seek(&mut ctx, stm, 0, 2, POS), 0);
         assert_eq!(ctx.memory.read::<u64>(POS), 3);
         // A stream open already can't be opened again.
         assert_eq!(
@@ -391,7 +391,7 @@ fn hglobal_storage_creation() {
             assert_eq!(ole32::CreateILockBytesOnHGlobal(&mut ctx, 0, true, OUT), 0);
             let ilb = rd(&ctx, OUT);
             crate::guest::write_bytes(&mut ctx.memory, BUF, &[b'J'; 512]);
-            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, 0, BUF, 512, 0), 0);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, BUF, 512, 0), 0);
             assert_eq!(ole32::StgIsStorageILockBytes(&mut ctx, ilb), S_FALSE);
             assert_eq!(
                 ole32::StgOpenStorageOnILockBytes(
@@ -805,7 +805,7 @@ fn root_mode_name_and_short_headers() {
             assert_eq!(ole32::CreateILockBytesOnHGlobal(&mut ctx, 0, true, OUT), 0);
             let ilb = rd(&ctx, OUT);
             crate::guest::write_bytes(&mut ctx.memory, BUF, &SIGNATURE[..4]);
-            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, 0, BUF, 4, 0), 0);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, BUF, 4, 0), 0);
             assert_eq!(ole32::StgIsStorageILockBytes(&mut ctx, ilb), S_FALSE);
             // A short header on the ILockBytes: its ReadAt's failure (ours: STG_E_READFAULT).
             assert_eq!(
@@ -821,7 +821,7 @@ fn root_mode_name_and_short_headers() {
                 crate::ole32_stg::STG_E_READFAULT
             );
             crate::guest::write_bytes(&mut ctx.memory, BUF, &SIGNATURE);
-            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, 0, BUF, 8, 0), 0);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, BUF, 8, 0), 0);
             assert_eq!(ole32::StgIsStorageILockBytes(&mut ctx, ilb), 0);
             assert_eq!(ILockBytes::Release(&mut ctx, ilb), 0);
         },

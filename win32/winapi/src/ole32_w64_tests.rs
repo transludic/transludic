@@ -134,6 +134,7 @@ fn hglobal_of_lockbytes_and_user_type_64() {
             let get = GetHGlobalFromILockBytes_win64;
             assert_eq!(call_win64(&mut ctx, get, &args) as u32, 0);
             assert_eq!(ctx.memory.read::<u64>(OUT), u64::from(h));
+            ctx.cpu.long_mode = false; // for the storage's 32-bit objects
 
             // STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE
             let hr = StgCreateDocfileOnILockBytes(&mut ctx, lockbytes, 0x1012, 0, OUT);

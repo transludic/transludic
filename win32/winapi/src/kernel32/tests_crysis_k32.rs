@@ -239,18 +239,14 @@ fn file_size_ex_and_set_file_pointer_ex() {
             let out = 0x3000u32;
             assert!(GetFileSizeEx(&mut ctx, f, out));
             assert_eq!(ctx.memory.read::<u64>(out), 10);
-            let neg = |d: i64| ((d as u64) as u32, ((d as u64) >> 32) as u32);
-            let (lo, hi) = neg(4);
-            assert!(SetFilePointerEx(&mut ctx, f, lo, hi, out, 0)); // FILE_BEGIN
+            assert!(SetFilePointerEx(&mut ctx, f, 4, out, 0)); // FILE_BEGIN
             assert_eq!(ctx.memory.read::<u64>(out), 4);
-            let (lo, hi) = neg(3);
-            assert!(SetFilePointerEx(&mut ctx, f, lo, hi, out, 1)); // FILE_CURRENT
+            assert!(SetFilePointerEx(&mut ctx, f, 3, out, 1)); // FILE_CURRENT
             assert_eq!(ctx.memory.read::<u64>(out), 7);
-            let (lo, hi) = neg(-1);
-            assert!(SetFilePointerEx(&mut ctx, f, lo, hi, out, 2)); // FILE_END
+            assert!(SetFilePointerEx(&mut ctx, f, -1i64 as u64, out, 2)); // FILE_END
             assert_eq!(ctx.memory.read::<u64>(out), 9);
             set_last_error(0xdead_beef);
-            assert!(!SetFilePointerEx(&mut ctx, f, 0, 0, out, 3));
+            assert!(!SetFilePointerEx(&mut ctx, f, 0, out, 3));
             assert_eq!(last_error(), 87, "ERROR_INVALID_PARAMETER");
             // The size is unchanged by the seeks.
             assert!(GetFileSizeEx(&mut ctx, f, out));

@@ -243,7 +243,7 @@ pub(crate) fn system_search_path() -> Vec<String> {
 
 /// SearchPath's search: the full path of the file found, or None (ERROR_FILE_NOT_FOUND).
 // provenance: wine-informed dlls/kernelbase/file.c SearchPathW
-pub(crate) fn search_path(path: Option<&str>, name: &str, ext: Option<&str>) -> Option<String> {
+pub fn search_path(path: Option<&str>, name: &str, ext: Option<&str>) -> Option<String> {
     if contains_path(name) {
         if exists(name) {
             return Some(super::extra::full_path(name));

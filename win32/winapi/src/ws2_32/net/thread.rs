@@ -111,9 +111,15 @@ fn wanted(sock: &Socket) -> Option<(Arc<HostSocket>, Want)> {
     Some((s.host.clone()?, want))
 }
 
-/// Take the waiters of `sock` that `r` answers.
-fn answered(sock: &Socket, r: Ready) -> Vec<HANDLE> {
+/// How long the thread rests when all the host reported was "readable" with nothing to receive
+/// (tcp::readable): the host goes on saying so at once until more comes.
+const REST_MS: i32 = 10;
+
+/// Take the waiters of `sock` that `r` answers. The flag: `r` said readable, and nothing is there.
+fn answered(sock: &Socket, mut r: Ready) -> (Vec<HANDLE>, bool) {
     let mut s = sock.lock();
+    let empty = sock.stream && r.read && !r.error && !r.hup && !super::tcp::readable(&mut s);
+    r.read &= !empty;
     if r.hup && sock.stream && s.tcp() == Tcp::Connected {
         s.hung_up = true;
     }
@@ -132,7 +138,7 @@ fn answered(sock: &Socket, r: Ready) -> Vec<HANDLE> {
         }
         !hit
     });
-    events
+    (events, empty)
 }
 
 fn run(wake: &Wake) {
@@ -161,12 +167,20 @@ fn run(wake: &Wake) {
             }
         };
         wake.drain();
+        let (mut signalled, mut empty) = (false, false);
         for ((sock, ..), r) in polled.iter().zip(ready) {
             if r != Ready::default() {
-                for event in answered(sock, r) {
+                let (events, nothing_there) = answered(sock, r);
+                empty |= nothing_there;
+                for event in events {
+                    signalled = true;
                     crate::kernel32::signal_event(event);
                 }
             }
+        }
+        if empty && !signalled {
+            // Anything asked of the thread meanwhile ends the rest.
+            let _ = super::sys::poll(&[], Some(wake), REST_MS);
         }
     }
 }

@@ -4093,9 +4093,10 @@ fn com_call(ctx: &mut Context, obj: u32, release: bool) {
         }
         return;
     }
-    let vtable: u32 = ctx.memory.read(obj);
-    let slot = if release { 8 } else { 4 };
-    let method: u32 = ctx.memory.read(vtable.wrapping_add(slot));
+    let slot = if release { 2 } else { 1 };
+    let Some(method) = crate::com::program_method(ctx, obj, slot) else {
+        return;
+    };
     let f = ctx.indirect32(method);
     crate::ddraw::without_api_lock(|| {
         ctx.call_guest(f, &[obj]);

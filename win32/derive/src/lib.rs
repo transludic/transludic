@@ -740,6 +740,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 }
                 #set_ret64
                 drop(winapi_lock);
+                // An error the builtin set, to the TEB (gs:[68h]).
+                ::winapi::last_error::flush_last_error(ctx);
                 ctx.cpu64.regs.rsp += 8;
                 ctx.indirect32(return_addr)
             }

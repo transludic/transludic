@@ -682,8 +682,15 @@ pub(crate) fn create_file_stream(
     // Check our COM vtable opt-in before opening/truncating any file on disk so an unopted
     // layout never destroys an existing file with STGM_CREATE.
     let mut vt = VTABLE.load(Ordering::Relaxed);
+    // A 64-bit program's table is kept by the slot's address: the static's, not the copy's.
+    let slot = if ctx.cpu.long_mode() {
+        VTABLE.as_ptr()
+    } else {
+        std::ptr::addr_of_mut!(vt)
+    };
     if !com::can_make(DLL, vt, FileStream::EXPORTS) {
-        if let Err(hr) = com::try_new_object(ctx, DLL, &mut vt, FileStream::EXPORTS) {
+        // SAFETY: a static (which a 64-bit program's table leaves alone) or a local of this call.
+        if let Err(hr) = unsafe { com::try_new_object_at(ctx, DLL, slot, FileStream::EXPORTS) } {
             return hr;
         }
         return com::REGDB_E_CLASSNOTREG;
@@ -703,7 +710,8 @@ pub(crate) fn create_file_stream(
         return hresult_from_win32(kernel32::last_error());
     }
 
-    let obj = match com::try_new_object(ctx, DLL, &mut vt, FileStream::EXPORTS) {
+    // SAFETY: as above.
+    let obj = match unsafe { com::try_new_object_at(ctx, DLL, slot, FileStream::EXPORTS) } {
         Ok(o) => {
             VTABLE.store(vt, Ordering::Relaxed);
             o

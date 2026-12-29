@@ -1,0 +1,34 @@
+# DirectSound / DirectSound8 / IKsPropertySet / DirectSound DMO leaf crate (`dsound`, `dsound8`,
+# `dsound_propset`, `dsdmo`), split out of win32/winapi so edits here rebuild this crate instead
+# of the core (deusex-web traces/crate-split-map.md step X3; traces/winsplit/DESIGN.md). Users
+# depend on win32/winapi_facade, which re-exports these modules as `winapi::<dll>`.
+[package]
+name = "winapi_dsound"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name, as winapi_d3dx9, winapi_dx_legacy, and winapi_misc: module_path!() stays
+# "winapi::<dll>::...".
+name = "winapi"
+# No doctests: rustdoc would get two crates named `winapi` (E0464).
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi" }
+bitflags = { workspace = true }
+bitflags-derive = { workspace = true }
+envvar = { workspace = true }
+host = { workspace = true }
+log = { workspace = true }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+winapi = { path = "../winapi", features = ["test-util"] }
+winmm_leaf = { package = "winapi_winmm", path = "../winapi_winmm", features = ["test-util"] }
+
+[features]
+x64 = ["winapi/x64"]
+test-util = ["winapi/test-util"]

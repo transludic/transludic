@@ -822,8 +822,15 @@ fn pure_builtins() -> &'static [ContFn] {
         crate::kernel32::HeapFree_stdcall,
         crate::kernel32::HeapReAlloc_stdcall,
         crate::kernel32::HeapSize_stdcall,
-        crate::winmm::timeGetTime_stdcall,
     ]
+}
+
+/// Pure builtin registered by a split-out leaf crate (`winmm::timeGetTime_stdcall`).
+static EXTRA_PURE: std::sync::OnceLock<ContFn> = std::sync::OnceLock::new();
+
+/// Register a leaf-crate pure builtin (idempotent).
+pub fn register_pure_builtin(func: ContFn) {
+    let _ = EXTRA_PURE.set(func);
 }
 
 /// A builtin the tests' guest function calls, allowed as if it were in `pure_builtins`.
@@ -833,6 +840,12 @@ static TEST_PURE: AtomicUsize = AtomicUsize::new(0);
 fn is_pure(func: ContFn) -> bool {
     #[cfg(test)]
     if TEST_PURE.load(Relaxed) == func as usize {
+        return true;
+    }
+    if EXTRA_PURE
+        .get()
+        .is_some_and(|&f| f as usize == func as usize)
+    {
         return true;
     }
     pure_builtins().iter().any(|&f| f as usize == func as usize)

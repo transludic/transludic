@@ -1078,7 +1078,7 @@ fn key_state() {
         let c = b'C' as u32;
         drain(ctx);
         assert_eq!(GetKeyState(ctx, x) as u16 & 0x8000, 0);
-        keybd_event(ctx, x, 0, 0, 0);
+        keybd_event(ctx, x, 0, 0, 0.into());
         assert_ne!(
             GetAsyncKeyState(ctx, x) as u16 & 0x8000,
             0,
@@ -1096,7 +1096,7 @@ fn key_state() {
         assert_ne!(s & 0x8000, 0, "down once its message is taken: {s:#x}");
         assert_eq!(s & 0x007e, 0, "undefined bits: {s:#x}");
         assert_eq!(GetKeyState(ctx, c) as u16 & 0x8000, 0);
-        keybd_event(ctx, x, 0, 2, 0); // KEYEVENTF_KEYUP
+        keybd_event(ctx, x, 0, 2, 0.into()); // KEYEVENTF_KEYUP
         drain(ctx);
         let s = GetKeyState(ctx, x) as u16;
         assert_eq!(s & 0x8000, 0, "up: {s:#x}");

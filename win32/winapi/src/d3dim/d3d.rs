@@ -508,9 +508,12 @@ pub mod IDirect3D3 {
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
         let vb = crate::d3d6::IDirect3DVertexBuffer::EXPORTS;
-        let vtable = crate::com::load_vtable(std::ptr::addr_of!(
-            crate::d3d6::IDirect3DVertexBuffer::VTABLE
-        ));
+        let vtable = crate::com::built(
+            ctx,
+            std::ptr::addr_of!(crate::d3d6::IDirect3DVertexBuffer::VTABLE),
+            "d3d6",
+            vb,
+        );
         // Wine: d3d3_CreateVertexBuffer: aggregation, then a NULL out or desc, first.
         if outer != 0 {
             return CLASS_E_NOAGGREGATION;

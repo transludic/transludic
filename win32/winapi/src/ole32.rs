@@ -13,6 +13,8 @@ mod security;
 pub use security::*;
 #[cfg(test)]
 mod tests_app_calls;
+#[cfg(all(test, feature = "x64"))]
+mod tests_com64;
 #[cfg(test)]
 mod tests_com_misc;
 #[cfg(test)]
@@ -176,7 +178,7 @@ fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
 /// should call [`mta_usage_release`] (or [`revoke_ended`]) when dropping a hold so any ended
 /// apartment revokes and releases immediately.
 // Wine: dlls/combase/combase.c CoIncrementMTAUsage / CoDecrementMTAUsage (the MTA's refcount)
-pub(crate) fn mta_usage(hold: bool) {
+pub fn mta_usage(hold: bool) {
     apartments(|a| {
         if hold {
             a.mta_usage = a.mta_usage.saturating_add(1);
@@ -222,7 +224,7 @@ pub(crate) static TEST_APARTMENT_LEFT: std::sync::Mutex<Option<Box<dyn FnOnce() 
 /// them (issue 1342), outside the apartments' lock: Release calls back into the program.
 // Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
 // Wine: dlls/combase/apartment.c apartment_release (apt->filter: IMessageFilter_Release)
-pub(crate) fn revoke_ended(ctx: &mut Context) {
+pub fn revoke_ended(ctx: &mut Context) {
     let ended = apartments(|a| std::mem::take(&mut a.ended));
     revoke(ctx, ended);
 }
@@ -591,6 +593,9 @@ const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
 const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
 const CLSID_WBEMLOCATOR: u128 = 0x4590f811_1d3a_11d0_891f_00aa004b2e24;
+const CLSID_DIRECTPLAY: u128 = 0xd1eb6d20_8923_11d0_9d97_00a0c90a43cb;
+const CLSID_DIRECTPLAYLOBBY: u128 = 0x2fe8f810_b2a5_11d0_a787_0000f803abfc;
+const CLSID_SHELLLINK: u128 = 0x00021401_0000_0000_c000_000000000046;
 
 /// Each class in CLASSES: its CLSID and the DLL whose methods a program translated whole needs in
 /// its layout ("dynamic <dll>") for CoCreateInstance to make it. deusex-web's
@@ -600,24 +605,12 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
     ("CLSID_DirectSound", CLSID_DIRECTSOUND, "dsound"),
     ("CLSID_DirectSound8", CLSID_DIRECTSOUND8, "dsound"),
     ("CLSID_DxDiagProvider", CLSID_DXDIAGPROVIDER, "dxdiagn"),
-    (
-        "CLSID_DirectPlay",
-        crate::dplayx::CLSID_DIRECTPLAY,
-        "dplayx",
-    ),
-    (
-        "CLSID_DirectPlayLobby",
-        crate::dplayx::CLSID_DIRECTPLAYLOBBY,
-        "dplayx",
-    ),
+    ("CLSID_DirectPlay", CLSID_DIRECTPLAY, "dplayx"),
+    ("CLSID_DirectPlayLobby", CLSID_DIRECTPLAYLOBBY, "dplayx"),
     ("CLSID_DirectDraw", CLSID_DIRECTDRAW, "ddraw"),
     ("CLSID_DirectDraw7", CLSID_DIRECTDRAW7, "ddraw"),
     ("CLSID_DirectDrawClipper", CLSID_DIRECTDRAWCLIPPER, "ddraw"),
-    (
-        "CLSID_ShellLink",
-        crate::shelllink::CLSID_SHELLLINK,
-        "shelllink",
-    ),
+    ("CLSID_ShellLink", CLSID_SHELLLINK, "shelllink"),
     ("CLSID_WbemLocator", CLSID_WBEMLOCATOR, "wbemprox"),
 ];
 
@@ -638,12 +631,36 @@ pub fn CoCreateInstance(
     riid: u32,
     ppv: u32,
 ) -> u32 /* HRESULT */ {
-    const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     const E_POINTER: u32 = 0x8000_4003;
     // Wine: dlls/combase/combase.c CoCreateInstance (no out-pointer: E_POINTER, checked first)
     if ppv == 0 {
         return E_POINTER;
     }
+    // A 64-bit program's *ppv is 8 bytes: cleared whole here, so that the makers below, which
+    // store the object's address (below 4 GB) or 0 in its low half, leave it whole.
+    if ctx.cpu.long_mode() {
+        crate::guest::write_ptr(ctx, ppv, 0);
+    }
+    let hr = create_class(ctx, rclsid, pUnkOuter, dwClsContext, riid, ppv);
+    if hr & 0x8000_0000 != 0 {
+        let class = crate::guest::bytes(&ctx.memory, rclsid, 16)
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .map_or_else(String::new, |g| crate::faked::guid_text(&g));
+        log::warn!("CoCreateInstance: class {class} refused, {hr:#010x}");
+    }
+    hr
+}
+
+/// CoCreateInstance's object, stored at `ppv` (which isn't NULL).
+fn create_class(
+    ctx: &mut Context,
+    rclsid: u32,
+    pUnkOuter: u32,
+    dwClsContext: u32,
+    riid: u32,
+    ppv: u32,
+) -> u32 {
+    const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     // Wine refuses a thread outside any apartment (CO_E_NOTINITIALIZED, unless an MTA gives it
     // the implicit one: tools/wineprobe/ole32_misccov.wine.txt "CoCreateInstance uninitialised:
     // 0x800401f0"); winapi makes the object anyway, so programs that never called CoInitialize
@@ -674,53 +691,6 @@ pub fn CoCreateInstance(
         return hr;
     }
     let obj = match clsid {
-        // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
-        // Wine: CoCreateInstanceEx -> dsound's DSCF_CreateInstance: an outer unknown
-        // CLASS_E_NOAGGREGATION; IUnknown, IDirectSound, (DirectSound8's class) IDirectSound8,
-        // else E_NOINTERFACE.
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 if pUnkOuter != 0 => {
-            ctx.memory.write::<u32>(ppv, 0);
-            return 0x8004_0110; // CLASS_E_NOAGGREGATION
-        }
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8
-            if !dsound_iid_ok(read_guid(ctx, riid), clsid == CLSID_DIRECTSOUND8) =>
-        {
-            ctx.memory.write::<u32>(ppv, 0);
-            return 0x8000_4002; // E_NOINTERFACE
-        }
-        // Wine: dlls/dsound/duplex.c DSOUND_FullDuplexCreate, through the same factory.
-        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX => {
-            if pUnkOuter != 0 {
-                ctx.memory.write::<u32>(ppv, 0);
-                return 0x8004_0110; // CLASS_E_NOAGGREGATION
-            }
-            return crate::dsound8::full_duplex_create(ctx, riid, ppv);
-        }
-        // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
-        // DirectSound8's class makes a DirectSound8 object (its vtable has IDirectSound8's
-        // methods), as DirectSoundCreate8 does. Was: an IDirectSound for both, so a program
-        // calling VerifyCertification through it jumped past the vtable (dsound8.c).
-        // Wine: dlls/dsound/dsound_main.c DSCF_CreateInstance -> IDirectSoundImpl_Create(.., TRUE)
-        // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
-        CLSID_DIRECTSOUND8 => match crate::dsound::try_create8(ctx) {
-            Ok(obj) => obj,
-            Err(hr) => {
-                ctx.memory.write::<u32>(ppv, 0);
-                return hr;
-            }
-        },
-        CLSID_DIRECTSOUND => match crate::dsound::try_create(ctx) {
-            Ok(obj) => obj,
-            Err(hr) => {
-                ctx.memory.write::<u32>(ppv, 0);
-                return hr;
-            }
-        },
-        // DirectSound's standard effects (dsdmo.rs), the DMOs IDirectSoundBuffer8::SetFX makes.
-        // Wine: dlls/dsdmo/tests/dsdmo.c makes each through CoCreateInstance (in-process servers).
-        _ if crate::dsdmo::is_class(ctx, rclsid) => {
-            return crate::dsdmo::create_instance(ctx, rclsid, pUnkOuter, riid, ppv);
-        }
         // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
         CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
             Ok(obj) => obj,
@@ -737,18 +707,6 @@ pub fn CoCreateInstance(
                 return hr;
             }
         },
-        // Wine: dlls/dplayx/dpclassfactory.c IClassFactoryImpl_CreateInstance -> dplay_create,
-        // dplobby_create
-        crate::dplayx::CLSID_DIRECTPLAY | crate::dplayx::CLSID_DIRECTPLAYLOBBY => {
-            let lobby = clsid == crate::dplayx::CLSID_DIRECTPLAYLOBBY;
-            match crate::dplayx::create_instance(ctx, lobby, pUnkOuter, riid) {
-                Ok(obj) => obj,
-                Err(hr) => {
-                    ctx.memory.write::<u32>(ppv, 0);
-                    return hr;
-                }
-            }
-        }
         // Wine: dlls/ddraw/main.c CF_CreateDirectDraw, CF_CreateDirectDrawClipper. A layout
         // without "dynamic ddraw" can't make the object: refused, faked (com::try_new_object).
         CLSID_DIRECTDRAW | CLSID_DIRECTDRAW7 | CLSID_DIRECTDRAWCLIPPER => {
@@ -762,16 +720,14 @@ pub fn CoCreateInstance(
             }
             return hr;
         }
-        // Wine: dlls/shell32/shellole.c InterfaceTable (DllGetClassObject) -> IShellLink_Constructor
-        // provenance: wine-informed dlls/shell32/shelllink.c IShellLink_Constructor
-        crate::shelllink::CLSID_SHELLLINK => match crate::shelllink::create(ctx, pUnkOuter, riid) {
-            Ok(obj) => obj,
-            Err(hr) => {
-                ctx.memory.write::<u32>(ppv, 0);
+        _ => {
+            // Built-in COM classes registered by split-out DLL crates (dplayx, shelllink, dsound,
+            // dsdmo; com_classes.rs).
+            if let Some(hr) =
+                crate::com_classes::try_create_instance(ctx, rclsid, clsid, pUnkOuter, riid, ppv)
+            {
                 return hr;
             }
-        },
-        _ => {
             // A class registered as an in-process server of one of the program's translated
             // modules (a game's own msxml3, ole32_inproc.rs).
             if let Some(hr) = crate::ole32_inproc::create_instance(
@@ -809,15 +765,6 @@ pub fn CoCreateInstance(
     }
 }
 
-/// Whether dsound's class factory makes `iid`: IUnknown, IDirectSound, and IDirectSound8 from
-/// DirectSound8's class.
-fn dsound_iid_ok(iid: u128, ds8: bool) -> bool {
-    const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
-    const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
-    const IID_IDIRECTSOUND8: u128 = 0xc50a7e93_f395_4834_9ef6_7fa99de50966;
-    iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8)
-}
-
 // provenance: wine-informed dlls/combase/combase.c CoGetClassObject, com_get_class_object
 /// CoGetClassObject: the class object of an in-process class: dsound's classes from its
 /// DllGetClassObject (dsound8.rs); any other class isn't registered (REGDB_E_CLASSNOTREG, faked
@@ -834,13 +781,6 @@ pub fn CoGetClassObject(
     ppv: u32,
 ) -> u32 {
     const E_INVALIDARG: u32 = 0x8007_0057;
-    const DSOUND_CLASSES: [u128; 5] = [
-        CLSID_DIRECTSOUND,
-        CLSID_DIRECTSOUND8,
-        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX,
-        0xb0210780_89cd_11d0_af08_00a0c925cd16, // CLSID_DirectSoundCapture
-        0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1, // CLSID_DirectSoundCapture8
-    ];
     if ppv == 0 {
         return E_INVALIDARG;
     }
@@ -858,8 +798,8 @@ pub fn CoGetClassObject(
         return hr;
     }
     let clsid = read_guid(ctx, rclsid);
-    if DSOUND_CLASSES.contains(&clsid) {
-        return crate::dsound8::get_class_object(ctx, rclsid, riid, ppv);
+    if let Some(hr) = crate::com_classes::try_get_class_object(ctx, rclsid, clsid, riid, ppv) {
+        return hr;
     }
     // A class registered as an in-process server of one of the program's translated modules.
     if let Some(hr) = crate::ole32_inproc::class_object(ctx, rclsid, dwClsContext, riid, ppv) {
@@ -1101,18 +1041,79 @@ pub fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Opt
 }
 
 fn try_guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
-    let read = |ctx: &Context, addr: u32| {
-        crate::guest::bytes(&ctx.memory, addr, 4)
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-            .map(u32::from_le_bytes)
-    };
-    let vtable = read(ctx, obj)?;
-    let method = read(ctx, vtable.checked_add(slot.checked_mul(4)?)?)?;
+    let method = crate::com::program_method(ctx, obj, slot)?;
     let mut all = vec![obj];
     all.extend_from_slice(args);
     // A slot that isn't code (NULL, or data) is None, not a panic.
     let f = ctx.try_indirect32(method)?;
     Some(ctx.call_guest(f, &all))
+}
+
+/// An argument of a method of the program's that takes an 8-byte value by value.
+#[derive(Clone, Copy)]
+pub(crate) enum Arg {
+    /// Anything of 32 bits or fewer, a handle or an address.
+    Word(u32),
+    /// ULARGE_INTEGER, POINTL: two words on x86, low first, and one slot on x64.
+    Quad(u64),
+}
+
+impl Arg {
+    pub(crate) fn word(self) -> u32 {
+        match self {
+            Arg::Word(v) => v,
+            Arg::Quad(v) => v as u32,
+        }
+    }
+
+    pub(crate) fn quad(self) -> u64 {
+        match self {
+            Arg::Word(v) => v.into(),
+            Arg::Quad(v) => v,
+        }
+    }
+}
+
+/// The arguments of a method whose last is preceded by a POINTL passed as its two words, x
+/// first (IDropTarget's DragEnter, DragOver and Drop: ..., pt, pdwEffect).
+pub(crate) fn pointl_before_last(args: &[u32]) -> Vec<Arg> {
+    match args {
+        [before @ .., x, y, last] => {
+            let pt = crate::point_arg(*x as i32, *y as i32);
+            let before = before.iter().map(|&v| Arg::Word(v));
+            before.chain([Arg::Quad(pt), Arg::Word(*last)]).collect()
+        }
+        _ => args.iter().map(|&v| Arg::Word(v)).collect(),
+    }
+}
+
+/// `guest_method` for a method with 8-byte arguments.
+pub(crate) fn guest_method_args(
+    ctx: &mut Context,
+    obj: u32,
+    slot: u32,
+    args: &[Arg],
+) -> Option<u32> {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let f = crate::com::program_method(ctx, obj, slot).and_then(|m| ctx.try_indirect32(m));
+        if let Some(f) = f {
+            let mut all = vec![u64::from(obj)];
+            all.extend(args.iter().map(|a| a.quad()));
+            ctx.call_x64(f, &all);
+            return Some(ctx.cpu64.regs.rax as u32);
+        }
+        // guest_method finds the same and says so.
+        return guest_method(ctx, obj, slot, &[]);
+    }
+    let mut words = Vec::with_capacity(args.len().saturating_mul(2));
+    for arg in args {
+        match *arg {
+            Arg::Word(v) => words.push(v),
+            Arg::Quad(v) => words.extend([v as u32, (v >> 32) as u32]),
+        }
+    }
+    guest_method(ctx, obj, slot, &words)
 }
 
 /// OleRun: asks the object for IRunnableObject; one that doesn't have it is already running
@@ -1477,12 +1478,16 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         crate::guest::write_ptr(ctx, phglobal, h.into());
         return if h == 0 { E_INVALIDARG } else { 0 };
     }
-    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole.
+    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole. ReadAt's
+    // count goes after the STATSTG.
+    let crate::ole32_stg::Statstg {
+        cb_size, size: len, ..
+    } = crate::ole32_stg::statstg(ctx);
     let st = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, 72 + 4);
+        .alloc(&mut ctx.memory, len.saturating_add(4));
     let hr = guest_method(ctx, plkbyt, 9, &[st, 1]).unwrap_or(0x8000_4005);
-    let size = ctx.memory.read::<u32>(st.wrapping_add(8));
+    let size = ctx.memory.read::<u32>(st.wrapping_add(cb_size));
     let mut out = hr;
     if hr == 0 {
         let h = crate::kernel32::GlobalAlloc(ctx, crate::kernel32::GMEM::MOVEABLE, size);
@@ -1491,8 +1496,14 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         } else {
             crate::guest::write_ptr(ctx, phglobal, h.into());
             let p = crate::kernel32::GlobalLock(ctx, h);
-            out = guest_method(ctx, plkbyt, 3, &[0, 0, p, size, st.wrapping_add(72)])
-                .unwrap_or(0x8000_4005);
+            let count = st.wrapping_add(len);
+            let args = [
+                Arg::Quad(0),
+                Arg::Word(p),
+                Arg::Word(size),
+                Arg::Word(count),
+            ];
+            out = guest_method_args(ctx, plkbyt, 3, &args).unwrap_or(0x8000_4005);
             crate::kernel32::GlobalUnlock(ctx, h);
         }
     }
@@ -1723,16 +1734,17 @@ pub fn ReadClassStg(ctx: &mut Context, pstg: u32, pclsid: u32) -> u32 {
     if pstg == 0 || pclsid == 0 {
         return 0x8007_0057;
     }
+    let at = crate::ole32_stg::statstg(ctx);
     let p = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, 72);
+        .alloc(&mut ctx.memory, at.size);
     if p == 0 {
         return 0x8007_000e;
     }
     let hr = crate::ole32_stg::storage::storage_stat(ctx, pstg, p, 1);
     if hr & 0x8000_0000 == 0
         && let Some(id) =
-            crate::guest::bytes(&ctx.memory, p.wrapping_add(48), 16).map(|b| b.to_vec())
+            crate::guest::bytes(&ctx.memory, p.wrapping_add(at.clsid), 16).map(|b| b.to_vec())
     {
         crate::guest::write_user(&mut ctx.memory, pclsid, &id);
     }
@@ -1938,55 +1950,40 @@ mod tests {
                 let mut ctx = crate::test_util::context();
                 crate::kernel32::init_state(0, 0..0);
                 crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
-                // Each class's interfaces, by the DLL CLASS_DLLS names.
-                let ifaces = |dll: &str| -> &[&[&str]] {
+                // Each core-owned class's interfaces, by the DLL CLASS_DLLS names (leaf-crate
+                // classes are covered by winapi_facade's ole32_classes_without_layout_opt_in).
+                let ifaces = |dll: &str| -> Option<&[&[&str]]> {
                     match dll {
-                        "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
-                        "dxdiagn" => &[
+                        "dxdiagn" => Some(&[
                             crate::dxdiagn::IDxDiagProvider::EXPORTS,
                             crate::dxdiagn::IDxDiagContainer::EXPORTS,
-                        ],
-                        "dplayx" => &[
-                            crate::dplayx::IDirectPlay::EXPORTS,
-                            crate::dplayx::IDirectPlay2A::EXPORTS,
-                            crate::dplayx::IDirectPlay2::EXPORTS,
-                            crate::dplayx::IDirectPlay3A::EXPORTS,
-                            crate::dplayx::IDirectPlay3::EXPORTS,
-                            crate::dplayx::IDirectPlay4A::EXPORTS,
-                            crate::dplayx::IDirectPlay4::EXPORTS,
-                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
-                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
-                        ],
-                        "ddraw" => &[
+                        ]),
+                        "dplayx" | "shelllink" | "dsound" => None,
+                        "ddraw" => Some(&[
                             crate::ddraw::IDirectDraw::EXPORTS,
                             crate::ddraw::IDirectDraw2::EXPORTS,
                             crate::ddraw::IDirectDraw4::EXPORTS,
                             crate::ddraw::IDirectDraw7::EXPORTS,
                             crate::ddraw::IDirectDrawClipper::EXPORTS,
-                        ],
-                        "shelllink" => &[
-                            crate::shelllink::IShellLinkA::EXPORTS,
-                            crate::shelllink::IShellLinkW::EXPORTS,
-                            crate::shelllink::IPersistFile::EXPORTS,
-                        ],
-                        "wbemprox" => &[
+                        ]),
+                        "wbemprox" => Some(&[
                             crate::wbemprox::IWbemLocator::EXPORTS,
                             crate::wbemprox::IWbemServices::EXPORTS,
                             crate::wbemprox::IEnumWbemClassObject::EXPORTS,
                             crate::wbemprox::IWbemClassObject::EXPORTS,
-                        ],
+                        ]),
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }
                 };
-                let classes: Vec<(&str, u128, &str, &[&[&str]])> = CLASS_DLLS
-                    .iter()
-                    .map(|&(n, g, dll)| (n, g, dll, ifaces(dll)))
-                    .collect();
                 assert_eq!(
-                    classes.iter().map(|c| c.0).collect::<Vec<_>>(),
+                    CLASS_DLLS.iter().map(|c| c.0).collect::<Vec<_>>(),
                     CLASSES,
                     "CLASS_DLLS and CLASSES differ"
                 );
+                let classes: Vec<(&str, u128, &str, &[&[&str]])> = CLASS_DLLS
+                    .iter()
+                    .filter_map(|&(n, g, dll)| ifaces(dll).map(|ifs| (n, g, dll, ifs)))
+                    .collect();
                 let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
                 let write_guid = |ctx: &mut Context, at: u32, g: u128| {
                     ctx.memory.write::<u32>(at, (g >> 96) as u32);

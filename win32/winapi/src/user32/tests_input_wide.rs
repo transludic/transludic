@@ -5,9 +5,10 @@
 //!
 //! TrackMouseEvent: its cbSize check and the query with nothing tracked.
 //!
-//! Not asserted: TrackMouseEvent's rows of a request (nothing is tracked), the rows of the WH_KEYBOARD_LL, WH_KEYBOARD and WH_MOUSE hooks (never called
-//! here), the messages' and keyboard raw data's extra info (not kept), and the 32-bit
-//! "rawinput buffer" rows (recorded under WoW64, see tests_raw_input_buffer.rs).
+//! Not asserted: TrackMouseEvent's rows of a request (nothing is tracked), the rows of the
+//! WH_KEYBOARD and WH_MOUSE hooks (never called here; WH_KEYBOARD_LL's are in
+//! tests_keyboard_ll.rs), the messages' and keyboard raw data's extra info (not kept), and the
+//! 32-bit "rawinput buffer" rows (recorded under WoW64, see tests_raw_input_buffer.rs).
 
 use std::{cell::RefCell, rc::Rc};
 

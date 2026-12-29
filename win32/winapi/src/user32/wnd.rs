@@ -3883,7 +3883,7 @@ pub(crate) fn next_tab_stop(dlg: u32, from: Option<u32>, prev: bool) -> Option<u
 }
 
 /// A handle naming a window of the program: one of `windows`, or the legacy host window.
-pub(crate) fn is_window(hwnd: u32) -> bool {
+pub fn is_window(hwnd: u32) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -4369,19 +4369,15 @@ fn child_window_from_point(parent: u32, x: i32, y: i32, flags: u32) -> u32 {
 
 /// Wine: dlls/win32u/window.c NtUserChildWindowFromPointEx (POINT by value: x, y).
 #[win32_derive::dllexport(nolock)]
-pub fn ChildWindowFromPointEx(
-    _ctx: &mut Context,
-    hwndParent: u32,
-    x: i32,
-    y: i32,
-    flags: u32,
-) -> u32 {
+pub fn ChildWindowFromPointEx(_ctx: &mut Context, hwndParent: u32, pt: u64, flags: u32) -> u32 {
+    let (x, y) = crate::point_xy(pt);
     child_window_from_point(hwndParent, x, y, flags)
 }
 
 /// Wine: dlls/user32/win.c ChildWindowFromPoint: ChildWindowFromPointEx with CWP_ALL.
 #[win32_derive::dllexport(nolock)]
-pub fn ChildWindowFromPoint(_ctx: &mut Context, hWndParent: u32, x: i32, y: i32) -> u32 {
+pub fn ChildWindowFromPoint(_ctx: &mut Context, hWndParent: u32, pt: u64) -> u32 {
+    let (x, y) = crate::point_xy(pt);
     child_window_from_point(hWndParent, x, y, 0)
 }
 
@@ -4390,7 +4386,8 @@ pub fn ChildWindowFromPoint(_ctx: &mut Context, hWndParent: u32, x: i32, y: i32)
 /// children: Wine's user32/tests/win.c test_child_window_from_point todo_wine rows; Wine
 /// doesn't, nor do we.)
 #[win32_derive::dllexport(nolock)]
-pub fn RealChildWindowFromPoint(_ctx: &mut Context, hwndParent: u32, x: i32, y: i32) -> u32 {
+pub fn RealChildWindowFromPoint(_ctx: &mut Context, hwndParent: u32, pt: u64) -> u32 {
+    let (x, y) = crate::point_xy(pt);
     child_window_from_point(hwndParent, x, y, CWP_SKIPTRANSPARENT | CWP_SKIPINVISIBLE)
 }
 

@@ -146,6 +146,8 @@ pub struct MessageQueue {
     /// cleared by GetQueueStatus for the kinds it asks about and by PeekMessage/GetMessage for
     /// the kinds they look at).
     changed: u32,
+    /// Input held for a WH_KEYBOARD_LL hook (llkeys.rs), oldest first.
+    pub(super) held: VecDeque<super::llkeys::Held>,
 }
 
 /// Deferred DirectInput notifications collected while holding `user32::lock()` and fired after
@@ -154,15 +156,27 @@ pub struct MessageQueue {
 pub(super) struct DinputNotify {
     kbd: bool,
     mouse: bool,
+    /// Input is held for a low-level hook: its thread's wait for messages ends.
+    hook: bool,
 }
 
 impl DinputNotify {
+    /// Input is held for a low-level hook: fire() ends its thread's wait for messages.
+    pub(super) fn wake_hook(&mut self) {
+        self.hook = true;
+    }
+
     pub(super) fn fire(self) {
         if self.kbd {
-            crate::dinput::notify(crate::dinput::DeviceKind::Keyboard);
+            crate::hooks::dinput_notify(true);
         }
         if self.mouse {
-            crate::dinput::notify(crate::dinput::DeviceKind::Mouse);
+            crate::hooks::dinput_notify(false);
+        }
+        if self.hook {
+            wake_main();
+            wake_thread_readers();
+            crate::gil::signal();
         }
     }
 }
@@ -328,6 +342,33 @@ fn mouse_coords_in(st: &State, hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
     )
 }
 
+/// VK_MENU, VK_LMENU, VK_RMENU.
+pub(super) fn is_alt(vkey: u8) -> bool {
+    matches!(vkey, 0x12 | 0xa4 | 0xa5)
+}
+
+/// The message of key `vkey` going down or up; `alt`, `ctrl`: Alt and Ctrl are down once it
+/// has; `alt_alone`: the last system key was Alt going down (input.rs note_key).
+pub(super) fn key_message(vkey: u8, down: bool, alt: bool, ctrl: bool, alt_alone: bool) -> WM {
+    // "System" keys: F10, keys with Alt held, and Alt itself (Microsoft's WM_SYSKEYDOWN
+    // page), but none that leaves Ctrl down (AltGr is Ctrl with Alt; Windows: Wine's
+    // tests/msg.c WmCtrlAltVkN, tests/input.c lmenu_lcontrol_vkey). Letting Alt go is one
+    // only if no system key came after it went down as one, Ctrl held or not (recorded:
+    // testdata/doom_llalt.wine.txt, doom_llkeys.wine.txt).
+    let is_alt = is_alt(vkey);
+    let system = if is_alt && !down {
+        alt_alone
+    } else {
+        vkey == 0x79 || ((alt || is_alt) && !ctrl)
+    };
+    match (down, system) {
+        (true, false) => WM::KEYDOWN,
+        (false, false) => WM::KEYUP,
+        (true, true) => WM::SYSKEYDOWN,
+        (false, true) => WM::SYSKEYUP,
+    }
+}
+
 fn key_msg_in(st: &State, hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
     // lParam packs the key's physical details, as documented for WM_KEYDOWN.
     let mut lParam = 1; // repeat count; the host reports repeats one at a time
@@ -348,14 +389,8 @@ fn key_msg_in(st: &State, hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG
         lParam |= 1 << 31;
     }
 
-    // Keys pressed with alt held are "system" keys, as is alt itself.
-    let system = alt || key.vkey == 0xa4 || key.vkey == 0xa5;
-    let message = match (down, system) {
-        (true, false) => WM::KEYDOWN,
-        (false, false) => WM::KEYUP,
-        (true, true) => WM::SYSKEYDOWN,
-        (false, true) => WM::SYSKEYUP,
-    };
+    // (enqueue_now noted this key.)
+    let message = st.input.last_key_message();
 
     MSG {
         hwnd,
@@ -529,8 +564,9 @@ pub(super) fn set_message_time(time: u32) {
 /// input (and running due timers, as PeekMessage does). For layers that consume input
 /// themselves (sdl2): paint messages are left out.
 pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
-    crate::winmm::run_timers(ctx);
+    crate::hooks::run_timers(ctx);
     poll_host_all();
+    super::llkeys::deliver(ctx);
     deliver_host_focus(ctx);
     let mut st = lock();
     st.message_queue.looked_at(0, true);
@@ -619,7 +655,12 @@ fn take_queue_bits(ctx: &Context, clear: u32) -> (u32, u32) {
         // while one waits, its changed bit once per arrival.
         let (sent_wake, sent_changed) =
             super::sent::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
-        return (bits | sent_wake, bits | sent_changed);
+        let (key_wake, key_changed) =
+            super::llkeys::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
+        return (
+            bits | sent_wake | key_wake,
+            bits | sent_changed | key_changed,
+        );
     }
     // Other processes' posts join the queue (QS_POSTMESSAGE), and their sent messages waiting
     // set QS_SENDMESSAGE (its changed bit once per arrival), so a wait ends for them. Wine:
@@ -646,6 +687,12 @@ fn take_queue_bits(ctx: &Context, clear: u32) -> (u32, u32) {
         super::sent::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
     wake |= sent_wake;
     changed |= sent_changed;
+    // A key waiting for this thread's low-level keyboard hook (llkeys.rs) is a sent message to
+    // the queue's status; the next PeekMessage or GetMessage runs the hook.
+    let (key_wake, key_changed) =
+        super::llkeys::take_bits(ctx.thread_id, clear & QS_SENDMESSAGE != 0);
+    wake |= key_wake;
+    changed |= key_changed;
     (wake, changed)
 }
 
@@ -793,6 +840,7 @@ impl MessageQueue {
 /// so concurrent pollers preserve event order.
 pub(super) fn poll_host() {
     crate::bot::tick();
+    super::llkeys::expire();
     let host_msg = host::host().poll();
     if host_msg.is_none() && !super::script::may_have_due() && !super::input::has_injected() {
         return;
@@ -817,6 +865,7 @@ pub(super) fn poll_host() {
 /// input state without going through the window message queue.
 pub fn poll_host_all() {
     crate::bot::tick();
+    super::llkeys::expire();
     let mut host_msgs = Vec::new();
     while let Some(message) = host::host().poll() {
         host_msgs.push(message);
@@ -987,8 +1036,38 @@ impl State {
                 super::input::Injected::Packet(message, ch) => {
                     self.enqueue_key_inner(message, false, Some(ch), notify)
                 }
-                super::input::Injected::Raw(event) => self.push_raw(event),
+                super::input::Injected::Raw(event) => {
+                    if super::llkeys::holding() {
+                        let held = super::llkeys::Held::new(super::llkeys::Item::Raw(event));
+                        self.hold_input(held, notify);
+                    } else {
+                        self.push_raw(event);
+                    }
+                }
+                super::input::Injected::Held(held) => self.hold_input(held, notify),
             }
+        }
+    }
+
+    fn hold_input(&mut self, held: super::llkeys::Held, notify: &mut DinputNotify) {
+        super::llkeys::hold(&mut self.message_queue.held, held);
+        notify.hook = true;
+    }
+
+    /// Held input goes on (llkeys.rs). A `swallowed` key changes no key state and posts no
+    /// message; DirectInput and raw input still have it, as they have the mouse input a
+    /// WH_MOUSE_LL hook drops (input.rs inject_mouse).
+    pub(super) fn enqueue_held(
+        &mut self,
+        item: super::llkeys::Item,
+        swallowed: bool,
+        notify: &mut DinputNotify,
+    ) {
+        match item {
+            super::llkeys::Item::Input(msg, raw, packet) => {
+                self.enqueue_now(msg, raw, packet, swallowed, notify)
+            }
+            super::llkeys::Item::Raw(event) => self.push_raw(event),
         }
     }
 
@@ -1004,6 +1083,22 @@ impl State {
         msg: host::Message,
         raw: bool,
         packet: Option<u16>,
+        notify: &mut DinputNotify,
+    ) {
+        // A low-level keyboard hook sees a key before anything else does.
+        if super::llkeys::active() && super::llkeys::keeps(&msg) {
+            let item = super::llkeys::Item::Input(msg, raw, packet);
+            return self.hold_input(super::llkeys::Held::new(item), notify);
+        }
+        self.enqueue_now(msg, raw, packet, false, notify)
+    }
+
+    fn enqueue_now(
+        &mut self,
+        msg: host::Message,
+        raw: bool,
+        packet: Option<u16>,
+        swallowed: bool,
         notify: &mut DinputNotify,
     ) {
         if raw && let Some(event) = super::rawinput::mouse_from_host(&msg) {
@@ -1107,7 +1202,15 @@ impl State {
         // Every host input event updates the shared input state, whether or not
         // the app reads it through the message queue: DirectInput reads the
         // same state, and this is the only place host events are consumed.
+        // (A swallowed key too counts as used with Alt.)
+        match &msg {
+            host::Message::KeyDown(key) => self.input.note_key(key.vkey, true),
+            host::Message::KeyUp(key) => self.input.note_key(key.vkey, false),
+            _ => {}
+        }
         match &mut msg {
+            host::Message::KeyDown(key) if swallowed => self.input.on_key_dinput(key, true),
+            host::Message::KeyUp(key) if swallowed => self.input.on_key_dinput(key, false),
             host::Message::KeyDown(key) => self.input.on_key(key, true),
             host::Message::KeyUp(key) => self.input.on_key(key, false),
             host::Message::MouseDown(mouse)
@@ -1172,7 +1275,9 @@ impl State {
                     msg.lParam,
                 ));
             }
-            self.message_queue.push_input_key(msg, key);
+            if !swallowed {
+                self.message_queue.push_input_key(msg, key);
+            }
         }
     }
 
@@ -1246,7 +1351,7 @@ impl State {
             }
             let mouse = self.input.mouse.at_in(x, y, (w, h));
             self.input.mouse.own_cursor = None;
-            return self.enqueue_message_inner(host::Message::MouseMove(mouse), notify);
+            return self.enqueue_now(host::Message::MouseMove(mouse), true, None, false, notify);
         }
         static STEP: LazyLock<i32> = LazyLock::new(|| {
             host::env_var("THESEUS_CURSOR_STEP")
@@ -1971,7 +2076,7 @@ pub(super) static TEST_NAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic:
 /// With SetTimer timers, the wait for input lasts until the next is due and makes its WM_TIMER
 /// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
 fn get_main_message() -> WideMsg {
-    loop {
+    'wait: loop {
         // Each look counts for SMTO_ABORTIFHUNG (Wine: server/queue.c get_message sets the
         // queue's access_time on every call; review round 2, finding 4).
         super::sent::looked(MAIN_THREAD_ID);
@@ -1988,7 +2093,12 @@ fn get_main_message() -> WideMsg {
         // 1422: Wine's clipboard.c test_messages). Otherwise the loop below naps.
         // Nor while another process may post to this one (kernel32 xproc.rs).
         // (A thread of the host posts without the turn, and ends the wait: wake_main.)
-        if next.is_none() && crate::gil::thread_count() <= 1 && !crate::kernel32::xproc::linked() {
+        // Nor while input is held for a hook, whose time limit the polls below watch.
+        if next.is_none()
+            && crate::gil::thread_count() <= 1
+            && !crate::kernel32::xproc::linked()
+            && !super::llkeys::holding()
+        {
             loop {
                 let waiting;
                 {
@@ -2014,6 +2124,9 @@ fn get_main_message() -> WideMsg {
                     st.enqueue_message_inner(message, &mut notify);
                 }
                 notify.fire();
+                if super::llkeys::holding() {
+                    continue 'wait;
+                }
             }
         }
         poll_host();
@@ -2107,8 +2220,8 @@ fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Op
 pub(crate) fn pump_work(ctx: &mut Context) {
     // Games poll for messages every frame: run due timer callbacks here, between the game's
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
-    crate::winmm::run_timers(ctx);
-    crate::dsound::pump(ctx);
+    crate::hooks::run_timers(ctx);
+    crate::hooks::dsound_pump(ctx);
     crate::crash::poll(ctx);
     run_pump_hooks(ctx);
     // Text drawn into a window DC that is kept (never released): shown here, as Wine flushes
@@ -2135,6 +2248,7 @@ fn peek_message(
     queue_foreign_posts();
 
     poll_host();
+    super::llkeys::deliver(ctx);
     {
         let mut st = lock();
         queue_due_timers(&mut st.message_queue);
@@ -2297,7 +2411,7 @@ pub fn GetMessageW(
         let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
     }
-    crate::winmm::run_timers(ctx);
+    crate::hooks::run_timers(ctx);
     crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     // Wine: dlls/win32u/message.c peek_message: only a message for the window (null: any; -1:
     // thread messages) and in the range (0, 0: all) is taken; the rest wait.
@@ -2393,10 +2507,13 @@ fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Opt
         if super::sent::waiting(thread_id) {
             continue;
         }
+        // While input is held for a hook the wait ends by itself: the next look (process) is
+        // what sees the hook's time limit run out, also from inside the hook.
+        let held = super::llkeys::holding();
         // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
         if crate::gil::deterministic() {
             let _ = crate::gil::wait_until(
-                None,
+                held.then(|| host::host().time().wrapping_add(nap_ms())),
                 || {
                     (THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq
                         || super::sent::waiting(thread_id))
@@ -2414,6 +2531,11 @@ fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Opt
                 while THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire) == seq
                     && !super::sent::waiting(thread_id)
                 {
+                    if held {
+                        let nap = std::time::Duration::from_millis(nap_ms().into());
+                        drop(THREAD_MESSAGE_POSTED.wait_timeout(queue, nap));
+                        break;
+                    }
                     queue = THREAD_MESSAGE_POSTED
                         .wait(queue)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2463,6 +2585,10 @@ pub(super) fn take_injected_input() {
 /// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go, and
 /// its key state.
 pub fn thread_exited(thread_id: u32) {
+    // Its hooks go, also when TerminateThread ends it (thread_ended runs only for a thread
+    // that ends itself), and the keys they held up.
+    super::hooks::thread_ended(thread_id);
+    super::llkeys::thread_gone(thread_id);
     nappers(|list| list.retain(|&t| t != thread_id));
     lock().input.thread_exited(thread_id);
     // What was sent to it fails, its senders going on with 0 (sent.rs).
