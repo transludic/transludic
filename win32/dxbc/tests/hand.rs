@@ -9,7 +9,7 @@ use dxbc::opcode::{Kind, Opcode};
 use dxbc::operands::Components;
 use dxbc::program::*;
 use dxbc::text::disassemble;
-use dxbc::{Error, Result, Shader};
+use dxbc::{Container, Error, Result, Shader};
 
 fn chunk(tag: &[u8; 4], words: &[u32]) -> Vec<u8> {
     let mut out = tag.to_vec();
@@ -738,4 +738,33 @@ fn containers() {
     assert!(
         matches!(Shader::decode(&zero), Err(Error::Checksum { offset: 4, stored, .. }) if stored == [0; 16])
     );
+}
+
+/// Stripped shaders have the signatures and the program and nothing else: each recorded one without its other
+/// chunks must give the same, and the rest as absent.
+#[test]
+fn signatures_and_program_alone() {
+    let mut with_signatures = 0;
+    for file in files(&data().join("shaders"), "dxbc") {
+        let bytes = std::fs::read(&file).unwrap();
+        let whole = decode_unverified(&bytes).unwrap();
+        let chunks: Vec<_> = Container::parse_unverified(&bytes)
+            .unwrap()
+            .chunks
+            .iter()
+            .filter(|c| [b"ISGN", b"OSGN", b"OSG5", b"PCSG", b"SHDR", b"SHEX"].contains(&&c.tag))
+            .map(|c| [&c.tag[..], &(c.data.len() as u32).to_le_bytes(), c.data].concat())
+            .collect();
+        let stripped = container(&chunks);
+        let shader = decode_unverified(&stripped).unwrap();
+        assert!(shader.resources.is_none() && shader.stats.is_none());
+        assert!(shader.others.is_empty() && shader.requires == 0);
+        assert_eq!(shader.inputs, whole.inputs);
+        assert_eq!(shader.outputs, whole.outputs);
+        assert_eq!(shader.patch_constants, whole.patch_constants);
+        let text = |shader: &Shader| disassemble(shader.program.as_ref().unwrap());
+        assert_eq!(text(&shader), text(&whole));
+        with_signatures += usize::from(!shader.inputs.is_empty() && !shader.outputs.is_empty());
+    }
+    assert!(with_signatures > 0);
 }

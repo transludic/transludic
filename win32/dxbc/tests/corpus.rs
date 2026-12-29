@@ -120,12 +120,15 @@ fn shader_cache_decodes() {
     assert_eq!((shaders, distinct.len()), (74_412, 74_242));
 }
 
-/// DXBC_SKYRIM_FXP is a game's shader file with plain containers in it, which have signatures and the program
+/// DXBC_SKYRIM_FXP (or THESEUS_DXBC_SKYRIM_FXP, since the clean room hands a cargo job only variables of
+/// that prefix) is a game's shader file with plain containers in it, which have signatures and the program
 /// but neither RDEF nor STAT. The counts are from a walk over the tokens that wasn't this crate's.
 #[test]
 #[ignore = "needs a game's shader file (DXBC_SKYRIM_FXP)"]
 fn containers_without_definitions() {
-    let file = std::env::var_os("DXBC_SKYRIM_FXP").and_then(|path| std::fs::read(path).ok());
+    let path =
+        std::env::var_os("DXBC_SKYRIM_FXP").or_else(|| std::env::var_os("THESEUS_DXBC_SKYRIM_FXP"));
+    let file = path.and_then(|path| std::fs::read(path).ok());
     let Some(file) = file else {
         println!("skipped: DXBC_SKYRIM_FXP names no file");
         return;
