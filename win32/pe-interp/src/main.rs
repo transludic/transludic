@@ -700,7 +700,12 @@ fn is_builtin_dll(dll: &str) -> bool {
     alias(&stem).is_some()
         || winapi::BUILTIN_TABLE
             .iter()
-            .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem))
+            .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem) && found(n))
+}
+
+/// Whether this program finds a builtin: some are 64-bit Windows's only.
+fn found(name: &str) -> bool {
+    wide() || !winapi::win64_only(name)
 }
 
 /// The winapi module serving a DLL stem: THESEUS_PE_ALIAS's or THESEUS_PE_LAYER's when they name
@@ -992,6 +997,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     let index: std::collections::HashMap<&str, usize> = winapi::BUILTIN_TABLE
         .iter()
         .enumerate()
+        .filter(|(_, (name, _))| found(name))
         .map(|(i, (name, _))| (*name, i))
         .collect();
     let mut missing: Vec<String> = Vec::new();
@@ -1260,7 +1266,7 @@ fn register() {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
-                && (wide() || !winapi::WIN64_ONLY.contains(name))
+                && found(name)
             {
                 // An msvcrt builtin from another runtime (msvcr80's _set_invalid_parameter_handler,
                 // msvcr70/71's __security_error_handler) isn't an export of this one.
@@ -1281,7 +1287,7 @@ fn register() {
         let Some((dll, func)) = name.split_once("::") else {
             continue;
         };
-        if !wide() && winapi::WIN64_ONLY.contains(name) {
+        if !found(name) {
             continue;
         }
         // A function that is a whole stub isn't exported (GetProcAddress answers NULL, as a
@@ -1526,6 +1532,20 @@ mod tests {
             assert_eq!(find(func), (0, 127), "{func}");
         }
         assert_ne!(find("GetWindowLongA").0, 0);
+        // vulkan-1's functions have 64-bit entries only (deusex-web issue 3490): to a 32-bit
+        // program there is no such DLL.
+        #[cfg(feature = "x64")]
+        assert!(
+            winapi::BUILTIN_TABLE
+                .iter()
+                .any(|(n, _)| *n == "vulkan-1::vkCreateInstance")
+        );
+        assert!(!super::is_builtin_dll("vulkan-1.dll"));
+        winapi::program::hooks::install_all();
+        assert_eq!(
+            winapi::hooks::lookup_export("vulkan-1", "vkCreateInstance"),
+            None
+        );
     }
 
     #[test]

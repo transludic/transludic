@@ -5,9 +5,10 @@
 //! - right by reading only: one THESEUS_READ64 line at the end of the run, naming all it called;
 //! - right by a test: nothing.
 //!
-//! And a THESEUS_WIDE_ARG line for an argument whose upper half a 32-bit value doesn't have.
+//! And a THESEUS_WIDE_ARG line for an argument whose upper half a 32-bit value doesn't have. If
+//! that is an address in memory mapped by Vulkan, the run ends (deusex-web issue 3571): our
+//! functions take 32 bits of it and would go on with other memory of the program's.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -17,11 +18,10 @@ use winapi::State64;
 /// What is known of one builtin.
 struct Call {
     name: &'static str,
-    /// Integer argument registers it reads (0 when its argument count isn't known: cdecl but for
-    /// `cdecl_regs`; an 8-byte argument counts as two).
-    regs: u8,
+    /// The arguments of which it takes 32 bits only (winapi's BUILTIN_CUT64).
+    cut: u32,
     state: Option<State64>,
-    /// Bit 7: called. Bits 0-3: the arguments a line was printed for.
+    /// Bit 7: called. Bits 0-3: the registers' arguments a line was printed for.
     said: AtomicU8,
 }
 
@@ -46,9 +46,6 @@ static CALLS: OnceLock<Vec<Call>> = OnceLock::new();
 
 fn calls() -> &'static [Call] {
     CALLS.get_or_init(|| {
-        // (u16::MAX: written by hand, not known.)
-        let known = winapi::EXPORT_POPS.iter().filter(|(_, n)| *n != u16::MAX);
-        let pops: HashMap<&str, u16> = known.copied().collect();
         // At the end of the run, whichever way it exits.
         #[cfg(unix)]
         // Safety: a function without arguments, which the process keeps.
@@ -57,10 +54,10 @@ fn calls() -> &'static [Call] {
         }
         winapi::BUILTIN_TABLE
             .iter()
-            .map(|&(name, _)| Call {
+            .zip(winapi::BUILTIN_CUT64)
+            .map(|(&(name, _), &cut)| Call {
                 name,
-                regs: cdecl_regs(name)
-                    .unwrap_or((pops.get(name).copied().unwrap_or(0) / 4).min(4) as u8),
+                cut,
                 state: state(name),
                 said: AtomicU8::new(0),
             })
@@ -68,13 +65,11 @@ fn calls() -> &'static [Call] {
     })
 }
 
-/// The C functions that copy memory, which a program calls with whatever pointers it has.
-fn cdecl_regs(name: &str) -> Option<u8> {
-    let func = name.split_once("::")?.1;
-    matches!(func, "memcpy" | "memmove" | "memset").then_some(3)
-}
-
 fn state(name: &str) -> Option<State64> {
+    // One macro makes them all, from vk.xml (win32/vulkan_1); no list of 700 names.
+    if name.starts_with("vulkan-1::") {
+        return Some(State64::Read);
+    }
     let i = winapi::STATES64.binary_search_by(|(n, _)| (*n).cmp(name));
     i.ok().map(|i| winapi::STATES64[i].1)
 }
@@ -117,6 +112,30 @@ fn call_at(at: u32) -> Option<&'static Call> {
 thread_local! {
     /// The builtin this thread's program called last, for reports.
     static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The one that runs now, the innermost when one called back. 0: none, or no thread of the
+    /// program's.
+    static RUNNING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets RUNNING back, however the builtin is left.
+struct Running(u32);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.set(self.0);
+    }
+}
+
+/// The name of the builtin that runs on this thread, for a signal handler: it allocates nothing and
+/// waits for no lock, so a missing import has no name here.
+pub fn running() -> Option<&'static str> {
+    let at = RUNNING.get();
+    if at == 0 {
+        return None;
+    }
+    let call = CALLS.get().zip(crate::builtin_index(at));
+    let call = call.and_then(|(calls, i)| calls.get(i));
+    Some(call.map_or("a missing import", |c| c.name))
 }
 
 /// The builtin this thread's program called last (a signal handler asks too).
@@ -165,6 +184,7 @@ fn plain_upper_half(v: u64) -> bool {
 /// as ExitThread as a thread's start, doesn't come through here and isn't reported.)
 pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
     LAST.set(at);
+    let _running = Running(RUNNING.replace(at));
     refuse(ctx, at);
     if let Some(i) = crate::builtin_index(at)
         && let Some(call) = calls().get(i)
@@ -214,8 +234,39 @@ fn note(ctx: &Context, call: &Call) {
     }
     let r = &ctx.cpu64.regs;
     let args = [r.rcx, r.rdx, r.r8, r.r9];
-    for (i, &v) in args.iter().take(call.regs as usize).enumerate() {
-        if !plain_upper_half(v) {
+    // Which of printf's arguments there are only printf knows, so a register may hold a value left
+    // over from the program's own work: a line, and the run goes on.
+    let known = call.cut != u32::MAX;
+    let mut left = if known { call.cut } else { 0b1111 };
+    while left != 0 {
+        let i = left.trailing_zeros();
+        left &= left - 1;
+        let v = match args.get(i as usize) {
+            Some(&v) => v,
+            // Behind the return address, in 8-byte slots. (No THESEUS_WIDE_ARG for these: above
+            // a 32-bit value is whatever was there.)
+            None => ctx
+                .memory
+                .read::<u64>((r.rsp as u32).wrapping_add(8 + 8 * i)),
+        };
+        if plain_upper_half(v) {
+            continue;
+        }
+        if winapi::vulkan_1::mapped_by_driver(v) {
+            let what = format!(
+                "pe-interp: {}: argument {} is memory mapped by Vulkan ({v:#x}), which our functions can't reach yet (issue 3571)",
+                call.name,
+                i + 1
+            );
+            if known {
+                eprintln!("{what}");
+                std::process::exit(2);
+            }
+            let bit = 1 << i;
+            if call.said.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                eprintln!("{what}, unless it takes fewer");
+            }
+        } else if known && i < 4 {
             new |= 1 << i;
         }
     }
@@ -260,6 +311,14 @@ pub fn no_entry(_ctx: &mut Context) -> runtime::Cont {
 }
 
 #[cfg(test)]
+#[path = "tests_review_calls64.rs"]
+mod tests_review;
+
+#[cfg(test)]
+#[path = "tests_review2_calls64.rs"]
+mod tests_review2;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -283,12 +342,60 @@ mod tests {
         }
     }
 
-    /// Their arguments are looked at although the table of argument sizes has no cdecl function.
+    /// Vulkan's functions take whole pointers: no line about their arguments, and no 32-bit
+    /// entry in their place.
     #[test]
-    fn copying_functions_have_their_argument_count() {
-        for name in ["msvcrt::memcpy", "msvcrt::memmove", "msvcrt::memset"] {
-            let call = calls().iter().find(|c| c.name == name);
-            assert_eq!(call.map(|c| c.regs), Some(3), "{name}");
+    fn vulkan_rows() {
+        let rows: Vec<usize> = (0..winapi::BUILTIN_TABLE.len())
+            .filter(|&i| winapi::BUILTIN_TABLE[i].0.starts_with("vulkan-1::"))
+            .collect();
+        assert!(rows.len() > 600, "{}", rows.len());
+        for i in rows {
+            let call = &calls()[i];
+            assert_eq!(
+                (call.cut, call.state),
+                (0, Some(State64::Read)),
+                "{}",
+                call.name
+            );
+            assert!(winapi::BUILTIN_TABLE64[i].is_some());
+        }
+        // What vulkan-1.dll exports, and what only vkGetInstanceProcAddr finds.
+        let has = |n: &str| winapi::BUILTIN_TABLE.iter().any(|(b, _)| *b == n);
+        assert!(
+            has("vulkan-1::vkQueuePresentKHR") && has("vulkan-1::lookup::vkCmdDrawMeshTasksEXT")
+        );
+    }
+
+    /// Microsoft's signatures: which arguments are pointers, handles or 32-bit values, and which
+    /// are LONG_PTR, SIZE_T or 64-bit integers that the function has whole.
+    #[test]
+    fn what_functions_cut() {
+        let cut = |n: &str| {
+            let call = calls().iter().find(|c| c.name == n);
+            call.unwrap_or_else(|| panic!("{n}")).cut
+        };
+        for name in ["memcpy", "memmove", "memset"] {
+            let cut = cut(&format!("msvcrt::{name}"));
+            assert_eq!(cut & 0b1, 1, "{name}: {cut:b}");
+            assert_eq!(cut >> 3, 0, "{name}: {cut:b}");
+        }
+        assert_eq!(cut("msvcrt::memcpy") & 0b10, 0b10);
+        assert_eq!(cut("user32::SetWindowLongPtrW"), 0b011);
+        // Five and eight arguments: those on the stack too.
+        assert_eq!(cut("kernel32::WriteFile"), 0b1_1111);
+        assert_eq!(cut("kernel32::WideCharToMultiByte"), 0b1111_1111);
+        assert_eq!(cut("kernel32::GetTickCount"), 0);
+        // Its size, marked `#[size_t]`, arrives whole; the heap and the flags don't.
+        assert_eq!(cut("kernel32::HeapAlloc"), 0b011);
+        assert_eq!(cut("kernel32::RaiseException"), 0b1111);
+        for name in [
+            "msvcrt::printf",
+            "msvcrt::sscanf",
+            "user32::wsprintfA",
+            "user32::wsprintfW",
+        ] {
+            assert_eq!(cut(name), u32::MAX, "{name}");
         }
     }
 

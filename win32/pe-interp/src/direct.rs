@@ -182,6 +182,7 @@ pub fn install(stubs: Vec<u32>) {
     if !ok || !winapi::program::set_memory_hooks(allocate, guarded) {
         stop("another engine is installed");
     }
+    winapi::vulkan_1::host_addresses();
 }
 
 /// The guest memory at the program's own addresses and at a high alias, ours.
@@ -418,6 +419,59 @@ fn store(area: &Area, ctx: &mut Context) {
 
 static mut OLD: [Option<libc::sigaction>; 32] = [None; 32];
 
+/// A line for stderr that needs no memory of malloc's: the thread it is about may hold the heap's
+/// lock. What doesn't fit is left out.
+struct Line {
+    text: [u8; 1024],
+    len: usize,
+}
+
+impl Line {
+    fn push(&mut self, bytes: impl Iterator<Item = u8>) {
+        for (to, from) in self.text.iter_mut().skip(self.len).zip(bytes) {
+            *to = from;
+            self.len += 1;
+        }
+    }
+
+    /// Write it, with its end.
+    fn say(mut self) {
+        self.len = self.len.min(self.text.len() - 1);
+        self.push(std::iter::once(b'\n'));
+        // Safety: `text` has `len` bytes. (An error has nowhere to go.)
+        unsafe { libc::write(2, self.text.as_ptr().cast(), self.len) };
+    }
+}
+
+impl std::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push(s.bytes());
+        Ok(())
+    }
+}
+
+/// Add the library that a host address is in, and where in it. (dladdr allocates nothing.)
+fn host_place(line: &mut Line, at: usize) {
+    use std::fmt::Write;
+    // Safety: dladdr fills `info`, whose name is the loader's and stays.
+    let base = unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(at as *const _, &mut info) == 0 || info.dli_fname.is_null() {
+            0
+        } else {
+            let path = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes();
+            let name = path.rsplit(|c| *c == b'/').next().unwrap_or_default();
+            line.push(name.iter().map(|&c| match c {
+                b'"' | b'\\' | 0..0x20 => b'?',
+                c => c,
+            }));
+            line.push(std::iter::once(b'+'));
+            info.dli_fbase as usize
+        }
+    };
+    let _ = write!(line, "{:#x}", at.wrapping_sub(base));
+}
+
 /// A fault in the program's code, or of ours on an address the program gave: say where and end
 /// the run. (No exception is raised in the program.) Others go to the handler before ours.
 extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
@@ -472,6 +526,28 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
         // Safety: ends the process.
         unsafe { libc::_exit(101) };
     }
+    // Host code: a driver's, a library's or ours. (Its own message has a thread out of stack, from
+    // the handlers before ours.)
+    if !host::stack::is_host_stack_guard(at) {
+        use std::fmt::Write;
+        let mut line = Line {
+            text: [0; 1024],
+            len: 0,
+        };
+        // (`Line` never refuses.)
+        let _ = write!(
+            line,
+            "THESEUS_FAIL {{\"kind\":\"exception\",\"signal\":{sig},\"at\":\"host code "
+        );
+        host_place(&mut line, rip as usize);
+        let _ = write!(
+            line,
+            "\",\"address\":\"{at:#x}\",\"last\":\"{}\"}}",
+            crate::calls64::running().unwrap_or("none on this thread")
+        );
+        line.say();
+        // (No say_read: it allocates, and the fault may be in malloc itself.)
+    }
     // Safety: OLD was filled before this handler was installed and isn't written since.
     unsafe {
         match (*(&raw const OLD))[sig as usize] {
@@ -491,6 +567,10 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_review2_direct.rs"]
+mod tests_review2;
 
 #[cfg(test)]
 mod tests {
