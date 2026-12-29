@@ -228,7 +228,7 @@ fn enum_devices_passes_the_whole_pvref() {
 
 /// DIPROP_APPDATA and GetDeviceData's uAppData, as Wine's tests/device8.c test_appdata_property
 /// (all ones until set, chosen by offset or ID, reset by SetDataFormat; by usage unsupported,
-/// for the device invalid) and tests/joystick8.c (DIERR_ACQUIRED while acquired,
+/// for the device unsupported: recorded, dinput64.w64.wine.txt "appdata.device") and tests/joystick8.c (DIERR_ACQUIRED while acquired,
 /// DIERR_NOTFOUND for an object not in the format).
 #[test]
 fn app_data_is_8_bytes() {
@@ -251,7 +251,7 @@ fn app_data_is_8_bytes() {
         let value = 0xfedc_ba98_7654_3210;
         assert_eq!(
             property(ctx, set, device, (0, DIPH_DEVICE), 1),
-            DIERR_INVALIDPARAM
+            DIERR_UNSUPPORTED
         );
         assert_eq!(
             property(ctx, set, device, (2, DIPH_BYUSAGE), 2),

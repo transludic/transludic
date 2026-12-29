@@ -1045,7 +1045,8 @@ pub mod IDirectInputDevice {
         match how {
             DIPH_BYOFFSET | DIPH_BYID => {}
             DIPH_BYUSAGE => return DIERR_UNSUPPORTED,
-            0 if !set => return DIERR_UNSUPPORTED,
+            // DIPH_DEVICE: the device as a whole has no such value, to read or to write.
+            0 => return DIERR_UNSUPPORTED,
             _ => return DIERR_INVALIDPARAM,
         }
         let dev_objs = objects(kind);
