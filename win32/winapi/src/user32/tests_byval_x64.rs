@@ -10,7 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 use runtime::Context;
 
 use crate::{
-    kernel32, msvcrt, ole32,
+    kernel32, ole32,
     ole32_stg::{ILockBytes, IStorage, IStream, StgStream},
     point_arg,
     test_util::{CALLBACK_64, ON_CALLBACK, call_win64, context_of, in_own_process},
@@ -161,7 +161,8 @@ fn points_in_windows_and_menus() {
     );
 }
 
-/// The position is the file's 10 bytes plus what each call moves it by.
+/// The position is the file's 10 bytes plus what each call moves it by. (_lseeki64's part is in
+/// winapi_msvcrt's tests_byval_x64.rs.)
 #[test]
 fn file_positions_above_4_gb() {
     in_own_process(
@@ -192,16 +193,6 @@ fn file_positions_above_4_gb() {
             // No out pointer: the file moves all the same.
             assert_eq!(seek(ctx, 4, 0, 0).0, 1);
             assert_eq!(seek(ctx, 0, OUT, 1), (1, 4));
-
-            // _O_BINARY (0x8000), read only.
-            let fd = call(ctx, msvcrt::_open_win64, &[name, 0x8000, 0]);
-            assert!(fd as u32 != u32::MAX);
-            let seek = |ctx: &mut Context, offset: u64, origin: u64| {
-                call(ctx, msvcrt::_lseeki64_win64, &[fd, offset, origin])
-            };
-            assert_eq!(seek(ctx, 0x1_0000_0000, 0), 0x1_0000_0000);
-            assert_eq!(seek(ctx, minus(4), 1), 0xffff_fffc);
-            assert_eq!(seek(ctx, minus(4), 2), 6);
         },
     );
 }
