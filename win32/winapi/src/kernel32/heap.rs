@@ -292,10 +292,9 @@ fn generates_exceptions(heap: u32) -> bool {
 // SUBHEAP whose block header is the first block's): 0x488, the first block header at 0x480.
 const HEAP_STRUCT_SIZE: u32 = 0x488;
 
-/// The same for a 64-bit program. Wine's kernel32 tests bound it (heap.c 443-459: of a heap of
-/// 0x40000 bytes a block of all but 0xc00 fits and one of all but 0x600 doesn't); the value
-/// between is not yet recorded.
-const HEAP_STRUCT_SIZE_64: u32 = 0x900;
+/// The same for a 64-bit program, as recorded under Wine 12 (deusex-web tools/wineprobe
+/// heap_3710.c: a fixed heap's first block is at +0x8f0).
+const HEAP_STRUCT_SIZE_64: u32 = 0x8f0;
 
 /// HeapAlloc on `heap`, which is locked for the call: the block, or 0 (NULL) when the heap is
 /// full.

@@ -1059,9 +1059,8 @@ pub fn GetDiskFreeSpaceW(
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableW(ctx: &mut Context, lpName: u32, lpValue: u32) -> bool {
     if lpName == 0 {
-        // Wine's kernel32 tests environ.c 313-316: FALSE, ERROR_INVALID_PARAMETER or
-        // ERROR_ENVVAR_NOT_FOUND.
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        // As recorded under Wine 12 (tools/wineprobe null_strings.c); environ.c 313-316 allows it.
+        super::set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return false;
     }
     let name = ctx.memory.read_wstr(lpName).to_string_lossy();

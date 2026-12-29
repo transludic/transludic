@@ -78,8 +78,8 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
     if lpName.addr == 0 {
-        // As SetEnvironmentVariableW's (environ.c 313-316); waits for probe null_strings.c.
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        // As recorded under Wine 12 (tools/wineprobe null_strings.c).
+        super::set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return false;
     }
     let name = ctx.memory.read_str(lpName.addr).to_string();

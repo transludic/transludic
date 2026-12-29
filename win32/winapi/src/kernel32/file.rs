@@ -2893,7 +2893,7 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 // Wine: dlls/kernelbase/file.c SetCurrentDirectoryA
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
-    if super::wide::null_path(lpPathName.addr) {
+    if super::wide::null_directory(lpPathName.addr) {
         return false;
     }
     let name = ctx.memory.read_str(lpPathName.addr);

@@ -84,6 +84,23 @@ fn small_fixed_heap(ctx: &mut Context, pointer: u32) {
     assert!(HeapDestroy(ctx, heap));
 }
 
+/// heap_3710.c, recorded in both widths: where a fixed heap's first block is, and the largest one
+/// it gives (ours has a shorter header in 64 bits and may give up to 4 bytes more).
+fn first_and_largest_block(ctx: &mut Context, first: u32, overhead: u32) {
+    for size in [0x1_0000, 0x4_0000] {
+        let heap = HeapCreate(ctx, 0, size, size);
+        let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 1);
+        assert_eq!(p - heap, first, "heap of {size:#x}");
+        assert!(HeapFree(ctx, heap, 0, Ptr::new(p)));
+        let largest = size - overhead;
+        let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), largest);
+        assert_ne!(p, 0, "heap of {size:#x}");
+        assert!(HeapFree(ctx, heap, 0, Ptr::new(p)));
+        assert_eq!(HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), largest + 5), 0);
+        assert!(HeapDestroy(ctx, heap));
+    }
+}
+
 /// heap.c 462-515: a heap of 8 times alloc_size.
 fn big_fixed_heap(ctx: &mut Context, pointer: u32) {
     let alloc_size = 0x8000 * pointer;
@@ -113,7 +130,7 @@ fn big_fixed_heap(ctx: &mut Context, pointer: u32) {
 /// The largest block of a fixed heap is Wine's: 0x7efe8 in a 32-bit program, 0xfefd8 in a 64-bit
 /// one (deusex-web tools/wineprobe/kernel32_heap_large_zero.c). One byte more is refused by
 /// HeapAlloc and HeapReAlloc, and a growable heap's block doesn't grow to it in place.
-/// (The 64-bit growable rows wait for the recording of probe heap_3710.c.)
+/// (The growable rows: tools/wineprobe heap_3710.c, both widths.)
 fn largest_block(ctx: &mut Context, largest: u32) {
     let (none, in_place) = (HEAP_FLAGS::empty(), HEAP_FLAGS::REALLOC_IN_PLACE_ONLY);
     let fixed = HeapCreate(ctx, 0, 0x30_0000, 0x30_0000);
@@ -140,11 +157,12 @@ fn largest_block(ctx: &mut Context, largest: u32) {
 fn every_row(long_mode: bool) {
     let mut ctx = program(long_mode);
     let ctx = &mut ctx;
-    let (pointer, largest) = if long_mode {
-        (8, 0xf_efd8)
+    let (pointer, largest, first, overhead) = if long_mode {
+        (8, 0xf_efd8, 0x8f0, 0x8f8)
     } else {
-        (4, 0x7_efe8)
+        (4, 0x7_efe8, 0x488, 0x488)
     };
+    first_and_largest_block(ctx, first, overhead);
     growable_heap(ctx, pointer);
     small_fixed_heap(ctx, pointer);
     big_fixed_heap(ctx, pointer);

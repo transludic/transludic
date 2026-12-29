@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! NULL for a string argument (issue 3711): the call fails; address 0 is never read, which a
 //! 64-bit program can't do. Each call finds a string at address 0 that would make it succeed.
-//! Rows marked "recording" wait for probe null_strings.c: only their failure is asserted.
+//! The errors are those recorded under Wine 12, equal in both widths (tools/wineprobe
+//! null_strings.c, move_null.c).
 // provenance: wine-data dlls/kernel32/tests/environ.c 180-190, 299-316; file.c 1688-1691,
 // 1881-1884, 1959-1966 (test expectations)
 
@@ -13,7 +14,7 @@ use runtime::Context;
 const BUF: u32 = 0x2_0000;
 
 const PATH_NOT_FOUND: u32 = 3;
-const INVALID_PARAMETER: u32 = 87;
+const INVALID_NAME: u32 = 123;
 const ENVVAR_NOT_FOUND: u32 = 203;
 
 fn process(long_mode: bool) -> Context {
@@ -58,10 +59,10 @@ fn environment(ctx: &mut Context) {
             GetEnvironmentVariableA(c, none, Ptr::new(out), size)
         });
         assert_eq!(n, 0, "environ.c 180-188");
-        assert!(e == INVALID_PARAMETER || e == ENVVAR_NOT_FOUND, "{e}");
+        assert_eq!(e, ENVVAR_NOT_FOUND);
     }
-    let (ok, _) = call(ctx, |c| SetEnvironmentVariableA(c, none, Ptr::new(0)));
-    assert!(!ok, "recording");
+    let set = call(ctx, |c| SetEnvironmentVariableA(c, none, Ptr::new(0)));
+    assert_eq!(set, (false, ENVVAR_NOT_FOUND));
 
     let wide: Vec<u8> = "NULLREAD\0"
         .encode_utf16()
@@ -73,11 +74,10 @@ fn environment(ctx: &mut Context) {
             GetEnvironmentVariableW(c, Ptr::new(0), Ptr::new(out), size)
         });
         assert_eq!(n, 0, "environ.c 299-309");
-        assert!(e == INVALID_PARAMETER || e == ENVVAR_NOT_FOUND, "{e}");
+        assert_eq!(e, ENVVAR_NOT_FOUND);
     }
-    let (ok, e) = call(ctx, |c| SetEnvironmentVariableW(c, 0, 0));
-    assert!(!ok, "environ.c 313");
-    assert!(e == INVALID_PARAMETER || e == ENVVAR_NOT_FOUND, "{e}");
+    let set = call(ctx, |c| SetEnvironmentVariableW(c, 0, 0));
+    assert_eq!(set, (false, ENVVAR_NOT_FOUND), "environ.c 313");
     assert_eq!(env_get("NULLREAD").as_deref(), Some("x"));
 }
 
@@ -87,10 +87,7 @@ fn files(ctx: &mut Context) {
     let open = || Ok(CreationDisposition::OPEN_EXISTING);
 
     let (ok, e) = call(ctx, |c| DeleteFileA(c, Ptr::new(0)));
-    assert!(
-        !ok && (e == INVALID_PARAMETER || e == PATH_NOT_FOUND),
-        "file.c 1882: {e}"
-    );
+    assert_eq!((ok, e), (false, PATH_NOT_FOUND), "file.c 1882");
     let (ok, e) = call(ctx, |c| DeleteFileW(c, Ptr::new(0)));
     assert_eq!((ok, e), (false, PATH_NOT_FOUND), "file.c 1964");
     let (h, e) = call(ctx, |c| {
@@ -109,8 +106,7 @@ fn files(ctx: &mut Context) {
     assert!(h.is_invalid(), "file.c 1690");
     assert_eq!(e, PATH_NOT_FOUND, "file.c 1690");
 
-    // recording: every row below.
-    let (h, _) = call(ctx, |c| {
+    let (h, e) = call(ctx, |c| {
         CreateFileA(
             c,
             Ptr::new(0),
@@ -123,30 +119,93 @@ fn files(ctx: &mut Context) {
         )
     });
     assert!(h.is_invalid());
-    assert!(!call(ctx, |c| SetCurrentDirectoryA(c, Ptr::new(0))).0);
-    assert!(!call(ctx, |c| SetCurrentDirectoryW(c, Ptr::new(0))).0);
-    let (h, _) = call(ctx, |c| FindFirstFileA(c, Ptr::new(0), Ptr::new(BUF)));
+    assert_eq!(e, PATH_NOT_FOUND);
+    let (h, e) = call(ctx, |c| FindFirstFileA(c, Ptr::new(0), Ptr::new(BUF)));
     assert!(h.is_invalid());
-    let (h, _) = call(ctx, |c| FindFirstFileW(c, Ptr::new(0), Ptr::new(BUF)));
+    assert_eq!(e, PATH_NOT_FOUND);
+    let (h, e) = call(ctx, |c| FindFirstFileW(c, Ptr::new(0), Ptr::new(BUF)));
     assert!(h.is_invalid());
-    assert_eq!(
-        call(ctx, |c| GetFileAttributesA(c, Ptr::new(0))).0,
-        u32::MAX
-    );
-    assert_eq!(
-        call(ctx, |c| GetFileAttributesW(c, Ptr::new(0))).0,
-        u32::MAX
-    );
-    assert!(!call(ctx, |c| GetFileAttributesExA(c, Ptr::new(0), 0, BUF)).0);
-    assert!(!call(ctx, |c| GetFileAttributesExW(c, Ptr::new(0), 0, BUF)).0);
-    assert!(!call(ctx, |c| SetFileAttributesA(c, Ptr::new(0), 0x80)).0);
-    assert!(!call(ctx, |c| SetFileAttributesW(c, Ptr::new(0), 0x80)).0);
-    assert!(!call(ctx, |c| RemoveDirectoryA(c, Ptr::new(0))).0);
-    assert!(!call(ctx, |c| RemoveDirectoryW(c, Ptr::new(0))).0);
-    assert!(!call(ctx, |c| MoveFileA(c, Ptr::new(0), Ptr::new(0))).0);
-    assert!(!call(ctx, |c| MoveFileW(c, Ptr::new(0), Ptr::new(0))).0);
-    assert!(!call(ctx, |c| MoveFileExA(c, Ptr::new(0), Ptr::new(0), 0)).0);
-    assert!(!call(ctx, |c| MoveFileExW(c, Ptr::new(0), Ptr::new(0), 0)).0);
+    assert_eq!(e, PATH_NOT_FOUND);
+    let no_attributes = (u32::MAX, PATH_NOT_FOUND);
+    let got = call(ctx, |c| GetFileAttributesA(c, Ptr::new(0)));
+    assert_eq!(got, no_attributes);
+    let got = call(ctx, |c| GetFileAttributesW(c, Ptr::new(0)));
+    assert_eq!(got, no_attributes);
+
+    let name = |c: &mut Context, text: &str, wide: bool| {
+        for (i, b) in text.bytes().chain([0]).enumerate() {
+            let i = i as u32;
+            if wide {
+                c.memory.write::<u16>(BUF + 2 * i, u16::from(b));
+            } else {
+                c.memory.write::<u8>(BUF + i, b);
+            }
+        }
+    };
+    type Row = (&'static str, u32, fn(&mut Context) -> bool);
+    let rows: [Row; 13] = [
+        ("SetCurrentDirectoryA", INVALID_NAME, |c| {
+            SetCurrentDirectoryA(c, Ptr::new(0))
+        }),
+        ("SetCurrentDirectoryW", INVALID_NAME, |c| {
+            SetCurrentDirectoryW(c, Ptr::new(0))
+        }),
+        ("RemoveDirectoryA", INVALID_NAME, |c| {
+            RemoveDirectoryA(c, Ptr::new(0))
+        }),
+        ("RemoveDirectoryW", INVALID_NAME, |c| {
+            RemoveDirectoryW(c, Ptr::new(0))
+        }),
+        ("GetFileAttributesExA", PATH_NOT_FOUND, |c| {
+            GetFileAttributesExA(c, Ptr::new(0), 0, BUF)
+        }),
+        ("GetFileAttributesExW", PATH_NOT_FOUND, |c| {
+            GetFileAttributesExW(c, Ptr::new(0), 0, BUF)
+        }),
+        ("SetFileAttributesA", PATH_NOT_FOUND, |c| {
+            SetFileAttributesA(c, Ptr::new(0), 0x80)
+        }),
+        ("SetFileAttributesW", PATH_NOT_FOUND, |c| {
+            SetFileAttributesW(c, Ptr::new(0), 0x80)
+        }),
+        ("MoveFileA", PATH_NOT_FOUND, |c| {
+            MoveFileA(c, Ptr::new(0), Ptr::new(0))
+        }),
+        ("MoveFileW", PATH_NOT_FOUND, |c| {
+            MoveFileW(c, Ptr::new(0), Ptr::new(0))
+        }),
+        ("MoveFileExA", PATH_NOT_FOUND, |c| {
+            MoveFileExA(c, Ptr::new(0), Ptr::new(0), 0)
+        }),
+        ("MoveFileExW", PATH_NOT_FOUND, |c| {
+            MoveFileExW(c, Ptr::new(0), Ptr::new(0), 0)
+        }),
+        ("DeleteFileW", PATH_NOT_FOUND, |c| {
+            DeleteFileW(c, Ptr::new(0))
+        }),
+    ];
+    for (what, error, f) in rows {
+        assert_eq!(call(ctx, f), (false, error), "{what}(NULL)");
+    }
+
+    // A NULL target: a source that isn't there is error 2, one that is there is deleted.
+    let file = std::env::temp_dir().join(format!("null-target-{}", std::process::id()));
+    let there = file.to_str().expect("a temporary folder with a plain name");
+    for wide in [false, true] {
+        let move_it = |c: &mut Context| {
+            if wide {
+                MoveFileW(c, Ptr::new(BUF), Ptr::new(0))
+            } else {
+                MoveFileA(c, Ptr::new(BUF), Ptr::new(0))
+            }
+        };
+        name(ctx, "no_such_source", wide);
+        assert_eq!(call(ctx, move_it), (false, 2), "wide {wide}");
+        std::fs::write(&file, b"x").expect("a file in the temporary folder");
+        name(ctx, there, wide);
+        assert!(call(ctx, move_it).0, "wide {wide}");
+        assert!(!file.exists(), "wide {wide}");
+    }
 }
 
 fn every_row(long_mode: bool) {

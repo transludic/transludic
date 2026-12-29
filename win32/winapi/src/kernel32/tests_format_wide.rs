@@ -135,6 +135,18 @@ fn a_64_bit_program_prints_pointer_sized_inserts() {
                 ctx.memory.write::<u64>(ARGS, 1);
                 ctx.memory.write::<u64>(ARGS + 8, 2);
                 check(&mut ctx, flags, args, "%1!u! %2!u!", "1 2");
+                // Recorded under Wine 12 (tools/wineprobe format_msg_3714.c): the insert after a
+                // 64-bit one is the next number.
+                ctx.memory.write::<i64>(ARGS, -0x1_0000_0002);
+                ctx.memory.write::<u64>(ARGS + 8, 7);
+                ctx.memory.write::<u64>(ARGS + 16, 8);
+                check(&mut ctx, flags, args, "%1!I64d! %2!d!", "-4294967298 7");
+                check(&mut ctx, flags, args, "%1!I64d! %3!d!", "-4294967298 8");
+                ctx.memory.write::<u64>(ARGS, 0x1_2345_6789);
+                check(&mut ctx, flags, args, "%1!llu!", "4886718345");
+                check(&mut ctx, flags, args, "%1!p!", "0000000123456789");
+                check(&mut ctx, flags, args, "%1!lu!", "591751049");
+                check(&mut ctx, flags, args, "%1!I32u!", "591751049");
             }
         },
     );
