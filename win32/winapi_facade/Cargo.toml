@@ -22,6 +22,9 @@ winmm_leaf = { package = "winapi_winmm", path = "../winapi_winmm" }
 # BUILTIN_TABLE's entries are runtime::ContFn; load/load_x64 take runtime::EXEData.
 runtime = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+vulkan_1 = { path = "../vulkan_1", optional = true }
+
 [dev-dependencies]
 winapi_core = { package = "winapi", path = "../winapi", features = ["test-util"] }
 dsound_leaf = { package = "winapi_dsound", path = "../winapi_dsound", features = ["test-util"] }
@@ -31,6 +34,9 @@ dsound_leaf = { package = "winapi_dsound", path = "../winapi_dsound", features =
 default = ["interp"]
 interp = ["winapi_core/interp"]
 x64 = ["winapi_core/x64", "compat_leaf/x64", "d3dx9/x64", "dsound_leaf/x64", "dx_legacy/x64", "misc/x64", "msvcrt_leaf/x64", "winmm_leaf/x64"]
+# vulkan-1.dll (win32/vulkan_1) and its rows in the tables: for whoever runs 64-bit programs. Off, a
+# program for 32 bits has nothing of it, with or without x64. No effect on the web.
+vulkan = ["x64", "dep:vulkan_1"]
 host-heap-stats = ["winapi_core/host-heap-stats"]
 # This crate's BUILTIN_TABLE (every crate's builtins), for win32/pe-interp; the core's own table
 # isn't needed.

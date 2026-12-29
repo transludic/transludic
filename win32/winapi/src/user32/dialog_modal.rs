@@ -93,9 +93,22 @@ fn switch_value() -> String {
 ///
 /// A player's run (a real video driver, an ordinary browser) is never unattended.
 pub(crate) fn unattended() -> bool {
-    host::env_var("THESEUS_HEADLESS").is_some_and(|v| !v.is_empty())
-        || host::env_var("THESEUS_UNATTENDED").is_some_and(|v| !v.is_empty() && v != "0")
-        || host::env_var("SDL_VIDEODRIVER").is_some_and(|v| v.eq_ignore_ascii_case("dummy"))
+    unattended_of(
+        host::env_var("THESEUS_HEADLESS").as_deref(),
+        host::env_var("THESEUS_UNATTENDED").as_deref(),
+        host::env_var("SDL_VIDEODRIVER").as_deref(),
+    )
+}
+
+/// `unattended` of the three variables' values.
+pub(crate) fn unattended_of(
+    headless: Option<&str>,
+    unattended: Option<&str>,
+    video_driver: Option<&str>,
+) -> bool {
+    headless.is_some_and(|v| !v.is_empty())
+        || unattended.is_some_and(|v| !v.is_empty() && v != "0")
+        || video_driver.is_some_and(|v| v.eq_ignore_ascii_case("dummy"))
 }
 
 /// THE SWITCH (see the module comment): the mode from THESEUS_DIALOG, THESEUS_DIALOG_AUTO and

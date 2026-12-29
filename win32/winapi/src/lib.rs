@@ -129,6 +129,7 @@ pub mod user32;
 pub mod wbemprox;
 pub mod webgpu;
 pub mod ws2_32;
+pub use ws2_32::choice::launcher_asks_for_network;
 pub mod wsock32;
 
 /// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as

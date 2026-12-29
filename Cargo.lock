@@ -1171,6 +1171,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vulkan_1"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "runtime",
+ "vk_host",
+ "winapi 0.1.0",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1446,6 +1456,7 @@ name = "winapi_facade"
 version = "0.1.0"
 dependencies = [
  "runtime",
+ "vulkan_1",
  "winapi 0.1.0",
  "winapi_compat",
  "winapi_d3dx9",

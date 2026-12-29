@@ -40,6 +40,7 @@ members = [
   "win32/iids",
   "win32/vk_host",
   "win32/vk_host/so",
+  "win32/vulkan_1",
   "win32/winapi",
   "win32/winapi_compat",
   "win32/winapi_d3dx9",

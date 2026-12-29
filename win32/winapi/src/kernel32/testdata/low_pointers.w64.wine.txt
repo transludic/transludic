@@ -1,0 +1,35 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 00006FD834690000: builtin
+64-bit
+ReadProcessMemory 0: 0, error 299
+  read 0, buffer kept
+IsBadStringPtrA 0: 1, error 1234
+IsBadStringPtrW 0: 1, error 1234
+IsBadStringPtrA of 0 0: 1, error 1234
+IsBadReadPtr 0: 1, error 1234
+IsBadWritePtr 0: 1, error 1234
+IsBadCodePtr 0: 1, error 1234
+ReadProcessMemory 0x10: 0, error 299
+  read 0, buffer kept
+IsBadStringPtrA 0x10: 1, error 1234
+IsBadStringPtrW 0x10: 1, error 1234
+IsBadStringPtrA of 0 0x10: 0, error 1234
+IsBadReadPtr 0x10: 1, error 1234
+IsBadWritePtr 0x10: 1, error 1234
+IsBadCodePtr 0x10: 1, error 1234
+ReadProcessMemory 0x1000: 0, error 299
+  read 0, buffer kept
+IsBadStringPtrA 0x1000: 1, error 1234
+IsBadStringPtrW 0x1000: 1, error 1234
+IsBadStringPtrA of 0 0x1000: 0, error 1234
+IsBadReadPtr 0x1000: 1, error 1234
+IsBadWritePtr 0x1000: 1, error 1234
+IsBadCodePtr 0x1000: 1, error 1234
+ReadProcessMemory 0xffff: 0, error 299
+  read 0, buffer kept
+IsBadStringPtrA 0xffff: 1, error 1234
+IsBadStringPtrW 0xffff: 1, error 1234
+IsBadStringPtrA of 0 0xffff: 0, error 1234
+IsBadReadPtr 0xffff: 1, error 1234
+IsBadWritePtr 0xffff: 1, error 1234
+IsBadCodePtr 0xffff: 1, error 1234

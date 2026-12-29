@@ -384,6 +384,8 @@ mod tests_lockfileex;
 #[cfg(all(test, feature = "x64"))]
 mod tests_lockfileex_x64;
 #[cfg(test)]
+mod tests_low_pointers;
+#[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;

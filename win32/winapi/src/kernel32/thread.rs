@@ -198,6 +198,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
     crate::gl::thread_exited(tid);
     super::apc::drop_thread_apcs(tid);
     super::event::thread_terminated(tid);
+    crate::ws2_32::thread_ended(tid);
     kernel32::thread_ended(handle, tid, code);
 }
 
@@ -775,6 +776,7 @@ fn end_thread(ctx: &mut Context, code: u32) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(ctx.thread_id);
     super::apc::drop_thread_apcs(ctx.thread_id);
+    crate::ws2_32::thread_ended(ctx.thread_id);
     // Its windows and hooks (Wine: user32's thread detach, win32u destroy_thread_windows),
     // then its queue: nothing run on the way can make the queue again.
     let tid = ctx.thread_id;

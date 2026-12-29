@@ -43,8 +43,9 @@
 //! - Speed: the interpreter, not compiled code. Wine's tests are mostly checks that run once.
 //!
 //! **64-bit programs** (PE32+) load the same way, below the guest memory's end, and call the
-//! builtins' `_win64` entries (calls64.rs). Their code runs on the processor for now (direct.rs,
-//! x86-64 Linux only; deusex-web plans/NATIVE64.md).
+//! builtins' `_win64` entries (calls64.rs). Their code runs on the processor (direct.rs, the
+//! default, x86-64 Linux only) or is interpreted (runtime interp64.rs: THESEUS_ENGINE64=interp,
+//! and elsewhere); deusex-web plans/NATIVE64.md and INTERP64.md.
 
 #[cfg(feature = "x64")]
 mod calls64;
@@ -699,7 +700,12 @@ fn is_builtin_dll(dll: &str) -> bool {
     alias(&stem).is_some()
         || winapi::BUILTIN_TABLE
             .iter()
-            .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem))
+            .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem) && found(n))
+}
+
+/// Whether this program finds a builtin: some are 64-bit Windows's only.
+fn found(name: &str) -> bool {
+    wide() || !winapi::win64_only(name)
 }
 
 /// The winapi module serving a DLL stem: THESEUS_PE_ALIAS's or THESEUS_PE_LAYER's when they name
@@ -822,14 +828,8 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         return Err("a DLL, not an exe".into());
     }
     WIDE.store(pes[0].wide, Ordering::Relaxed);
-    if wide()
-        && !cfg!(all(
-            feature = "x64",
-            target_os = "linux",
-            target_arch = "x86_64"
-        ))
-    {
-        return Err("a 64-bit program needs x86-64 Linux and feature x64".into());
+    if wide() && !cfg!(feature = "x64") {
+        return Err("a 64-bit program needs feature x64".into());
     }
     let same_bits = |pe: Pe| {
         if pe.wide == wide() {
@@ -997,6 +997,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     let index: std::collections::HashMap<&str, usize> = winapi::BUILTIN_TABLE
         .iter()
         .enumerate()
+        .filter(|(_, (name, _))| found(name))
         .map(|(i, (name, _))| (*name, i))
         .collect();
     let mut missing: Vec<String> = Vec::new();
@@ -1193,14 +1194,14 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         .collect();
     // The whole pool: GetProcAddress misses take stubs past the static imports' (SoftExports).
     builtins.extend(STUBS.iter().enumerate().map(|(k, &f)| (stub_at(k), f)));
-    #[cfg(all(feature = "x64", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(feature = "x64")]
     if wide() {
         winapi::program::set_x64();
-        // The processor's lock prefix is atomic, whatever the program's.
+        // The lock prefix is atomic in both engines, whatever the program's.
         for m in &modules {
             runtime::interrupt::note_atomic_locks(m.name);
         }
-        direct::install(builtins.iter().map(|&(at, _)| at).collect());
+        calls64::install_engine(builtins.iter().map(|&(at, _)| at).collect())?;
     }
     let builtins = CodeMap::made(&builtins);
     let _ = SOFT.set(soft_imports());
@@ -1265,7 +1266,7 @@ fn register() {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
-                && (wide() || !winapi::WIN64_ONLY.contains(name))
+                && found(name)
             {
                 // An msvcrt builtin from another runtime (msvcr80's _set_invalid_parameter_handler,
                 // msvcr70/71's __security_error_handler) isn't an export of this one.
@@ -1286,7 +1287,7 @@ fn register() {
         let Some((dll, func)) = name.split_once("::") else {
             continue;
         };
-        if !wide() && winapi::WIN64_ONLY.contains(name) {
+        if !found(name) {
             continue;
         }
         // A function that is a whole stub isn't exported (GetProcAddress answers NULL, as a
@@ -1531,6 +1532,20 @@ mod tests {
             assert_eq!(find(func), (0, 127), "{func}");
         }
         assert_ne!(find("GetWindowLongA").0, 0);
+        // vulkan-1's functions have 64-bit entries only (deusex-web issue 3490): to a 32-bit
+        // program there is no such DLL.
+        #[cfg(feature = "x64")]
+        assert!(
+            winapi::BUILTIN_TABLE
+                .iter()
+                .any(|(n, _)| *n == "vulkan-1::vkCreateInstance")
+        );
+        assert!(!super::is_builtin_dll("vulkan-1.dll"));
+        winapi::program::hooks::install_all();
+        assert_eq!(
+            winapi::hooks::lookup_export("vulkan-1", "vkCreateInstance"),
+            None
+        );
     }
 
     #[test]

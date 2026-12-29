@@ -63,8 +63,19 @@ pub(crate) fn current_process_id() -> u32 {
 
 // ---- pointer checks
 
+/// The first address a program can have been given. Windows maps nothing in the first 64 KB
+/// (testdata/low_pointers.wine.txt, both widths). For a 32-bit program only the null page counts
+/// here: our own tests use memory above it, and ReadProcessMemory asks the mappings too.
+fn lowest_address(ctx: &Context) -> u32 {
+    if ctx.cpu.long_mode() {
+        0x1_0000
+    } else {
+        crate::guest::NULL_PAGE_END
+    }
+}
+
 fn bad_ptr(ctx: &Context, p: u32, n: u32) -> bool {
-    p == 0 || (p as usize).saturating_add(n as usize) > ctx.memory.bytes.len()
+    p < lowest_address(ctx) || (p as usize).saturating_add(n as usize) > ctx.memory.bytes.len()
 }
 
 // Wine: its recorded behaviour for a size of 4 GB or more (testdata/sizes_more.w64.wine.txt).
@@ -85,10 +96,13 @@ pub fn IsBadCodePtr(ctx: &mut Context, lpfn: u32) -> bool {
 }
 
 /// IsBadStringPtrA/W: NULL is bad; otherwise the string is read up to its terminator or `max`
-/// characters, and a character outside guest memory makes it bad.
+/// characters, and a character outside guest memory, or in the pages at 0, makes it bad.
 // Wine: dlls/kernel32/virtual.c IsBadStringPtrA, dlls/kernelbase/memory.c IsBadStringPtrW
 fn bad_string(ctx: &Context, p: u32, max: u32, unit: u32) -> bool {
     if p == 0 {
+        return true;
+    }
+    if max != 0 && p < lowest_address(ctx) {
         return true;
     }
     let len = ctx.memory.bytes.len();
@@ -1529,9 +1543,7 @@ pub fn ReadProcessMemory(
     match super::child::suspended_read(hProcess, lpBaseAddress, nSize) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
-            if lpNumberOfBytesRead != 0
-                && mapped(super::mappings().vec(), lpNumberOfBytesRead, count)
-            {
+            if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
                 let read = if ok { nSize } else { 0 };
                 crate::guest::write_ptr(ctx, lpNumberOfBytesRead, u64::from(read));
             }
@@ -1548,14 +1560,14 @@ pub fn ReadProcessMemory(
         Err(super::child::Target::Own) => {}
     }
     let ok = {
-        let m = super::mappings();
-        mapped(m.vec(), lpBaseAddress, nSize)
+        let low = nSize != 0 && lpBaseAddress < lowest_address(ctx);
+        !low && mapped(super::mappings().vec(), lpBaseAddress, nSize)
     };
     if !ok {
         log::warn!(
             "ReadProcessMemory({lpBaseAddress:#x}, {lpBuffer:#x}, {nSize:#x}): outside guest memory"
         );
-        if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, count) {
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
             crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         set_last_error(ERROR_PARTIAL_COPY);

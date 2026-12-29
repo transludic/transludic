@@ -59,6 +59,7 @@ mod tests_w64_leaf;
 pub mod urlmon;
 pub mod uxtheme;
 pub mod version;
+pub mod winhttp;
 pub mod wininet;
 pub mod winspool;
 pub mod wintrust;
