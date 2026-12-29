@@ -1,7 +1,10 @@
 //! DirectInput 8 for a 64-bit program: out pointers, the structures with pointers in them and the
-//! callbacks' values. Structure layouts are include/dinput.h's compiled for x64 (the probe
-//! dinput64.c prints them, to be recorded). Behaviour: Wine's dlls/dinput/tests, named at each
-//! test.
+//! callbacks' values. Structure layouts are include/dinput.h's compiled for x64. Behaviour:
+//! Wine's dlls/dinput/tests, named at each test.
+//!
+//! Waiting for a recording: the structures' sizes and offsets (probe doom_layouts.c), the whole
+//! pvRef of enum_devices_passes_the_whole_pvref and the 64-bit values of app_data_is_8_bytes
+//! (probe dinput64.c: "EnumDevices.cb", "appdata.*", "GetProperty.appdata", "data ofs=").
 
 use super::*;
 use crate::test_util::{CALLBACK_64, ON_CALLBACK, call_win64, context_with, in_own_process};

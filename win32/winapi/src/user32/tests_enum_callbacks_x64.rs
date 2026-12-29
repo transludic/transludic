@@ -4,6 +4,8 @@
 //! are passed to the callback, an LPARAM, and a callback returning FALSE stops the enumeration.
 //! Wine: dlls/user32/tests/monitor.c test_EnumDisplayMonitors (the FALSE result, the last error
 //! unchanged).
+//!
+//! Waiting for a recording: the whole LPARAM of the four functions (probe doom_enums.c).
 
 use runtime::Context;
 

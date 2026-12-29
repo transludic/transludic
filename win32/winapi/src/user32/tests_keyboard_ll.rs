@@ -2,6 +2,10 @@
 //! testdata/user32_64_input{,.w64}.wine.txt; Microsoft's "LowLevelKeyboardProc callback function"
 //! and "KBDLLHOOKSTRUCT structure"; Wine's dlls/user32/tests/input.c (lines cited per test).
 //! Each test runs in its own process: a keyboard hook holds every key of the process.
+//!
+//! Waiting for a recording (probe doom_llkeys.c, SendInput keys): the state and messages after a
+//! swallowed key in swallowed_and_passed ("case swallowed"), and the message and flags of
+//! alt_tab_is_seen_with_alt_down ("case alt_tab_swallowed").
 
 use std::{cell::RefCell, rc::Rc};
 
