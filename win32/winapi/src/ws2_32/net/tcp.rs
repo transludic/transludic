@@ -82,6 +82,28 @@ fn find_reset(s: &mut State) {
     }
 }
 
+/// Whether a receive on a connection that the host calls readable would find something. Linux
+/// also calls one readable whose only byte is out of band when its receive buffer is small or
+/// its memory runs short; a receive would then block. The recording has it not readable
+/// (sock_select: "oob byte only", "oob byte read").
+pub fn readable(s: &mut State) -> bool {
+    if s.oob_inline || s.tcp() != Tcp::Connected {
+        return true;
+    }
+    let Some(host) = &s.host else {
+        return true;
+    };
+    match host.recv(&mut [0u8; 1], true, false) {
+        Err(libc::EAGAIN) => false,
+        Err(e) => {
+            // The look may take a reset's report off the host socket: keep it.
+            transfer_error(s, e);
+            true
+        }
+        Ok(_) => true,
+    }
+}
+
 pub fn connect(ctx: &mut Context, sock: &Arc<Socket>, name: u32, len: u32) -> Result<i32, u32> {
     {
         let mut s = sock.lock();
