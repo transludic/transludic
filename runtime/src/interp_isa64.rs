@@ -161,10 +161,17 @@ pub fn raise(ctx: &mut Context, i: &Instruction, t: &Trap) -> u32 {
 }
 
 /// Control went to `to`, which isn't code, from the instruction at `from`: the run ends there.
+/// (`from` is `to` where a function of ours called it, and below 64 KiB can't be read.)
 #[cold]
 #[inline(never)]
 pub fn no_code(ctx: &Context, to: u64, from: u32) -> ! {
-    let (i, _) = super::decode_as::<64>(ctx, from);
+    let i = if from as usize >= crate::ZERO_BASE_MIN {
+        super::decode_as::<64>(ctx, from).0
+    } else {
+        let mut i = Instruction::default();
+        i.set_ip(from as u64);
+        i
+    };
     let t = Trap::access(to, Access::Execute);
     end(ctx, &i, "interp64-exception", &t.text())
 }

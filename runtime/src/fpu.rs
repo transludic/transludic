@@ -720,7 +720,8 @@ pub fn ldmxcsr(v: u32) {
 }
 
 /// `ldmxcsr` for 64-bit code: the report names `at`, the instruction that loads `v`. A function
-/// of ours that loads one for the program gives the address it returns to.
+/// of ours that loads one for the program is to give the address it returns to; none does yet
+/// (issue 3695).
 #[cfg(feature = "x64")]
 #[inline]
 pub fn ldmxcsr_at(v: u32, at: u32) {

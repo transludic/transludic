@@ -504,19 +504,7 @@ mod tests {
         if let Ok(at) = std::env::var(AT) {
             let mut memory = Memory::leak_new(1 << 20);
             guarded_interpreted(&memory);
-            // The report of an unoptimized build needs more than the 8 KB std gives a thread.
-            let stack = libc::stack_t {
-                ss_sp: Box::leak(vec![0u8; 1 << 16].into_boxed_slice())
-                    .as_mut_ptr()
-                    .cast(),
-                ss_flags: 0,
-                ss_size: 1 << 16,
-            };
-            // Safety: the stack is this thread's alone, and stays.
-            assert_eq!(
-                unsafe { libc::sigaltstack(&stack, std::ptr::null_mut()) },
-                0
-            );
+            let _alt = winapi::program::install_altstack().unwrap();
             memory.write::<u32>(runtime::ZERO_BASE_MIN as u32, 1);
             let v = memory.read::<u32>(at.parse().unwrap());
             println!("read {v}");

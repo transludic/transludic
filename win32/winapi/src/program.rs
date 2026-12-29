@@ -501,8 +501,12 @@ pub(crate) fn web_depth_limit(frame: u32) -> u32 {
     WEB_SLOTS.checked_div(level).unwrap_or(2).max(2)
 }
 
-/// How a program that isn't mapped as others are gets its memory (pe-interp's direct run of
-/// 64-bit code).
+/// The signal stack `run` gives its thread, for a test that reports a crash without it.
+#[cfg(unix)]
+pub use host::stack::install_altstack;
+
+/// How a program that isn't mapped as others are gets its memory (pe-interp's 64-bit programs:
+/// the direct run, and the interpreted one, which closes the first 64 KiB of it).
 #[cfg(feature = "x64")]
 struct MemoryHooks {
     allocate: fn(usize) -> Memory<'static>,
@@ -537,6 +541,10 @@ pub fn run(
     builtins: CodeMap<ContFn>,
     register: fn(),
 ) {
+    // Before anything can fault: TLS callbacks and DllMains run ahead of `run_on_protected_stack`,
+    // which nests its own, and a report doesn't fit on the signal stack std gives a thread.
+    #[cfg(unix)]
+    let _alt = install_altstack();
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);

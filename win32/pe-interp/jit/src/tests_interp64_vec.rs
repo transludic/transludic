@@ -65,7 +65,7 @@ fn sse_cases() -> Vec<Case> {
         set_mxcsr(a, l, MXCSR)?;
         a.mov(rdi, l.data + 0x400)?;
         a.db(&[0x0f, 0xae, 0x07])?;
-        a.mov(ebx, dword_ptr(rdi + 28))?;
+        a.movzx(ebx, word_ptr(rdi + 28))?;
         a.mov(dword_ptr(rdi + 24), 0x9fc0)?;
         a.db(&[0x0f, 0xae, 0x0f])?;
         a.stmxcsr(dword_ptr(l.data + CW + 4))?;
@@ -465,6 +465,8 @@ fn x87_cases() -> Vec<Case> {
                 }
                 if word != 0 {
                     a.mov(word_ptr(rdi + word), 0)?;
+                    // (Bits 16 and up of the mask are the processor's own: AMD's bit 17.)
+                    a.and(dword_ptr(rdi + 28), 0xffff)?;
                 }
                 if mmx && word == 0 {
                     // Of the tags, only which are empty: the processor calls the others special

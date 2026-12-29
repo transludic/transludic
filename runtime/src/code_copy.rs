@@ -447,6 +447,10 @@ impl Context {
     /// The translated address standing in for `pc`, when `pc` lies in a copy of translated code
     /// that still equals its original. Called for addresses that have no translation.
     pub(crate) fn copied_code(&self, pc: u32) -> Option<u32> {
+        // A 64-bit program's first 64 KiB can't be read, and what calls into them is refused by name.
+        if self.cpu.long_mode() && (pc as usize) < crate::ZERO_BASE_MIN {
+            return None;
+        }
         let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = copies
             .found

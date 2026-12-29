@@ -126,8 +126,10 @@ impl Drop for GuardRecord {
     }
 }
 
+/// An installed alternate signal stack: dropped, the one before it is this thread's again.
 #[cfg(unix)]
 pub struct AltStack {
+    /// The whole mapping, the closed page included.
     base: *mut libc::c_void,
     len: usize,
     old: libc::stack_t,
@@ -144,11 +146,13 @@ impl Drop for AltStack {
 }
 
 /// Install a per-thread alternate signal stack (`sigaltstack`) so `SA_ONSTACK` fault handlers
-/// can still run after exhausting the main/worker stack.
+/// can still run after exhausting the main/worker stack. The page below it is closed: a handler
+/// that needs more ends the process instead of writing over what is mapped there.
 #[cfg(unix)]
 pub fn install_altstack() -> Option<AltStack> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-    let len = ALTSTACK_SIZE.max(libc::SIGSTKSZ).next_multiple_of(page);
+    let usable = ALTSTACK_SIZE.max(libc::SIGSTKSZ).next_multiple_of(page);
+    let len = usable + page;
     let base = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -163,12 +167,14 @@ pub fn install_altstack() -> Option<AltStack> {
         return None;
     }
     let ss = libc::stack_t {
-        ss_sp: base,
+        ss_sp: base.wrapping_byte_add(page),
         ss_flags: 0,
-        ss_size: len,
+        ss_size: usable,
     };
     let mut old: libc::stack_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sigaltstack(&ss, &mut old) } != 0 {
+    if unsafe {
+        libc::mprotect(base, page, libc::PROT_NONE) != 0 || libc::sigaltstack(&ss, &mut old) != 0
+    } {
         unsafe { libc::munmap(base, len) };
         return None;
     }
@@ -481,6 +487,40 @@ mod tests {
         assert!(!is_host_stack_guard(lo - 1));
         drop(rec);
         assert!(!is_host_stack_guard(lo));
+    }
+
+    /// The signal stack's own bytes can be written, the page below them can't, and a nested one
+    /// gives way to it again.
+    #[cfg(unix)]
+    #[test]
+    fn altstack_has_a_closed_page() {
+        fn current() -> (usize, usize) {
+            let mut s: libc::stack_t = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::sigaltstack(std::ptr::null(), &mut s) }, 0);
+            (s.ss_sp as usize, s.ss_size)
+        }
+        // (The kernel reads the byte: EFAULT where this process can't.)
+        let open = |at: usize| {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let n = unsafe { libc::write(fds[1], at as *const libc::c_void, 1) };
+            fds.map(|fd| unsafe { libc::close(fd) });
+            n == 1
+        };
+        let before = current();
+        let outer = install_altstack().unwrap();
+        let (lo, len) = current();
+        assert!(len >= ALTSTACK_SIZE);
+        assert!(open(lo) && open(lo + len - 1));
+        assert!(!open(lo - 1));
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        assert!(!open(lo - page));
+        let inner = install_altstack().unwrap();
+        assert_ne!(current().0, lo);
+        drop(inner);
+        assert_eq!(current(), (lo, len));
+        drop(outer);
+        assert_eq!(current(), before);
     }
 
     #[cfg(target_os = "linux")]
