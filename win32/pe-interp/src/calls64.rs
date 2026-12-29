@@ -128,6 +128,7 @@ impl Drop for Running {
 
 /// The name of the builtin that runs on this thread, for a signal handler: it allocates nothing and
 /// waits for no lock, so a missing import has no name here.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn running() -> Option<&'static str> {
     let at = RUNNING.get();
     if at == 0 {
@@ -148,6 +149,8 @@ pub fn last() -> u32 {
 /// (runtime interp64.rs), which is the only one elsewhere. `ours`: the addresses that are our
 /// functions'.
 pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
+    #[cfg(unix)]
+    end_run_on_panic();
     const DEFAULT: &str = match cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         true => "direct",
         false => "interp",
@@ -169,6 +172,26 @@ pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
         true => Ok(()),
         false => Err("another engine for 64-bit code is installed".into()),
     }
+}
+
+/// A panic on another thread of the program than the first ends the run: a refused call, the
+/// interpreter's `end`. Unwinding would end that thread alone, and the others would go on or wait
+/// for it. (The first thread's panic ends the run in main.) On macOS too, for the interpreter.
+#[cfg(unix)]
+fn end_run_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if winapi::crash::thread_id().is_some_and(|id| id != 1) {
+            // (Another thread may have panicked first and still be writing; crash.rs's hook runs
+            // before this one.)
+            winapi::crash::wait_for_report();
+            say_read();
+            // As after a crash (direct.rs): another thread may be anywhere, so no exit functions.
+            // Safety: ends the process.
+            unsafe { libc::_exit(101) };
+        }
+    }));
 }
 
 /// Whether the upper half of an argument is what the convention's callers produce for a 32-bit

@@ -165,6 +165,17 @@ pub fn raise(ctx: &mut Context, i: &Instruction, t: &Trap) -> u32 {
 #[cold]
 #[inline(never)]
 pub fn no_code(ctx: &Context, to: u64, from: u32) -> ! {
+    end_at(ctx, from, Trap::access(to, Access::Execute))
+}
+
+/// The instruction at `from` went to a function of ours with rsp where there is no stack.
+#[cold]
+#[inline(never)]
+pub fn no_stack(ctx: &Context, from: u32) -> ! {
+    end_at(ctx, from, Trap::access(ctx.cpu64.regs.rsp, Access::Read))
+}
+
+fn end_at(ctx: &Context, from: u32, t: Box<Trap>) -> ! {
     let i = if from as usize >= crate::ZERO_BASE_MIN {
         super::decode_as::<64>(ctx, from).0
     } else {
@@ -172,7 +183,6 @@ pub fn no_code(ctx: &Context, to: u64, from: u32) -> ! {
         i.set_ip(from as u64);
         i
     };
-    let t = Trap::access(to, Access::Execute);
     end(ctx, &i, "interp64-exception", &t.text())
 }
 
