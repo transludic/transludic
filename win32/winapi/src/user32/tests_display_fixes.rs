@@ -31,14 +31,14 @@ fn enum_display_monitors_honors_callback_return() {
                     ctx.cpu.regs.eax = 0;
                 }))
             });
-            assert!(!EnumDisplayMonitors(ctx, 0, 0, CALLBACK_4, 0));
+            assert!(!EnumDisplayMonitors(ctx, 0, 0, CALLBACK_4, 0.into()));
 
             ON_CALLBACK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, _a| {
                     ctx.cpu.regs.eax = 1;
                 }))
             });
-            assert!(EnumDisplayMonitors(ctx, 0, 0, CALLBACK_4, 0));
+            assert!(EnumDisplayMonitors(ctx, 0, 0, CALLBACK_4, 0.into()));
         },
     );
 }

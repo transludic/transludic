@@ -73,16 +73,19 @@ fn enum_windows_and_update_rgn() {
             let kid = window(ctx, 0x4000_0000, a); // WS_CHILD
             let b = window(ctx, 0x9000_0000, HWND::null()); // WS_POPUP | WS_VISIBLE
 
-            assert!(EnumWindows(ctx, CALLBACK_2, 1));
+            assert!(EnumWindows(ctx, CALLBACK_2, 1.into()));
             let tops = seen.borrow().clone();
             assert!(tops.contains(&a.to_raw()) && tops.contains(&b.to_raw()));
             assert!(!tops.contains(&kid.to_raw()), "a child isn't top-level");
             seen.borrow_mut().clear();
-            assert!(!EnumWindows(ctx, CALLBACK_2, 0), "the callback's FALSE");
+            assert!(
+                !EnumWindows(ctx, CALLBACK_2, 0.into()),
+                "the callback's FALSE"
+            );
             assert_eq!(seen.borrow().len(), 1);
             // A NULL callback: FALSE, logged, not a host panic (Windows faults calling it).
-            assert!(!EnumWindows(ctx, 0, 1));
-            assert!(!EnumChildWindows(ctx, a, 0, 1));
+            assert!(!EnumWindows(ctx, 0, 1.into()));
+            assert!(!EnumChildWindows(ctx, a, 0, 1.into()));
 
             let rgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
             assert_eq!(GetUpdateRgn(ctx, b, 0x7777, false), crate::gdi32::RGN_ERROR);

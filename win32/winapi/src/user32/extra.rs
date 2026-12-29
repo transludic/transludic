@@ -28,7 +28,7 @@
 use runtime::Context;
 
 use crate::{
-    Ptr, RECT,
+    Iptr, Ptr, RECT,
     gdi32::{self, HDC},
     user32::{
         HWND,
@@ -101,7 +101,13 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
 /// each window of the list until it returns FALSE; the result is the last call's, starting
 /// TRUE for EnumWindows and FALSE for EnumChildWindows (an empty list). The list is made first:
 /// the callback may create or destroy windows; one destroyed meanwhile is passed over.
-fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, children: bool) -> bool {
+fn enum_windows(
+    ctx: &mut Context,
+    list: Vec<u32>,
+    func: u32,
+    lparam: Iptr,
+    children: bool,
+) -> bool {
     let mut ret = !children;
     for h in list {
         if !super::wnd::is_window(h) {
@@ -112,7 +118,8 @@ fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, child
             crate::guest::bad_pointer("EnumWindows/EnumChildWindows callback", func);
             return false;
         };
-        ret = ctx.call_guest(f, &[h, lparam]) != 0;
+        let args = [crate::guest::handle64(h), lparam.0 as u64];
+        ret = super::wide::call_whole(ctx, f, args) as u32 != 0;
         if !ret {
             break;
         }
@@ -124,7 +131,12 @@ fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, child
 /// z-order: wnd.rs children). Issue 1031: TRUE
 /// without a callback.
 #[win32_derive::dllexport(nolock)]
-pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
+pub fn EnumChildWindows(
+    ctx: &mut Context,
+    hWndParent: HWND,
+    lpEnumFunc: u32,
+    lParam: Iptr,
+) -> bool {
     let parent = hWndParent.to_raw();
     let parent = if parent == super::DESKTOP_HWND {
         0
@@ -147,13 +159,13 @@ pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lP
 /// first), the
 /// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
 #[win32_derive::dllexport(nolock)]
-pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
+pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: Iptr) -> bool {
     enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
 }
 
 /// Wine: dlls/user32/win.c EnumThreadWindows: top-level windows belonging to `dwThreadId`.
 #[win32_derive::dllexport]
-pub fn EnumThreadWindows(ctx: &mut Context, dwThreadId: u32, lpfn: u32, lParam: u32) -> bool {
+pub fn EnumThreadWindows(ctx: &mut Context, dwThreadId: u32, lpfn: u32, lParam: Iptr) -> bool {
     let list: Vec<u32> = top_level_windows()
         .into_iter()
         .filter(|&h| {
