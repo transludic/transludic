@@ -347,7 +347,7 @@ fn lb_size(ctx: &mut Context, lb: u32) -> Result<u64, u32> {
     let super::Statstg {
         cb_size, size: len, ..
     } = super::statstg(ctx);
-    let p = alloc(ctx, len, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
+    let p = alloc(ctx, len as usize, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
     let hr = lb_call(ctx, lb, 9, &[Arg::Word(p), Arg::Word(STATFLAG_NONAME)]);
     let size = get64(ctx, p.wrapping_add(cb_size)).unwrap_or(0);
     free(ctx, p);
