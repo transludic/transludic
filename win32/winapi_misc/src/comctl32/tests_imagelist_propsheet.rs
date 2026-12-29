@@ -197,5 +197,5 @@ fn property_sheet_and_drag_list() {
         LBItemFromPt(&mut ctx, 0x100, winapi::point_arg(10, 20), 1),
         -1
     );
-    assert_eq!(ordinal14(&mut ctx, 0x100, 10, 20, 0), -1);
+    assert_eq!(ordinal14(&mut ctx, 0x100, winapi::point_arg(10, 20), 0), -1);
 }
