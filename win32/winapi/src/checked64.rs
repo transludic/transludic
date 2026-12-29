@@ -17,7 +17,7 @@ pub enum State64 {
 
 /// "dll::Function", sorted. The `Read` and `Wrong` ones: deusex-web's review of 12-27 (every
 /// function with a pointer-sized argument, result or field that three 64-bit programs import).
-/// The `Right` ones: deusex-web's x64/tests (crt64, paths64) and x64/tests/run64 (k32, callbacks,
+/// The `Right` ones: deusex-web's x64/tests (crt64, paths64) and x64/tests/run64 (k32, k32b, callbacks,
 /// structs, formats, exec, crypt), against Wine, and Wine's own kernel32 tests as a 64-bit program
 /// (3705).
 /// `Right` doesn't cover sizes above 4 GB yet: the allocators, the Virtual functions and
@@ -90,10 +90,13 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::EncodePointer", State64::Right),
     ("kernel32::EnterCriticalSection", State64::Read),
     ("kernel32::ExitProcess", State64::Right),
+    ("kernel32::FileTimeToDosDateTime", State64::Right),
     ("kernel32::FileTimeToSystemTime", State64::Right),
     ("kernel32::FindActCtxSectionStringW", State64::Read),
+    ("kernel32::FindClose", State64::Right),
     ("kernel32::FindFirstFileA", State64::Right),
     ("kernel32::FindFirstFileW", State64::Read),
+    ("kernel32::FindNextFileA", State64::Right),
     ("kernel32::FlsAlloc", State64::Right),
     ("kernel32::FlsFree", State64::Right),
     ("kernel32::FlsGetValue", State64::Right),
@@ -121,6 +124,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::GetFullPathNameA", State64::Right),
     ("kernel32::GetFullPathNameW", State64::Right),
     ("kernel32::GetLastError", State64::Right),
+    ("kernel32::GetLocaleInfoA", State64::Right),
     ("kernel32::GetLogicalProcessorInformation", State64::Right),
     ("kernel32::GetModuleFileNameA", State64::Right),
     ("kernel32::GetModuleFileNameW", State64::Right),
@@ -143,6 +147,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::GetThreadPriority", State64::Right),
     ("kernel32::GetTickCount", State64::Right),
     ("kernel32::GetTimeFormatA", State64::Right),
+    ("kernel32::GetWindowsDirectoryA", State64::Right),
     ("kernel32::GlobalAddAtomA", State64::Right),
     ("kernel32::GlobalAlloc", State64::Right),
     ("kernel32::GlobalFindAtomA", State64::Right),
@@ -189,6 +194,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::ReadFile", State64::Right),
     ("kernel32::ReadProcessMemory", State64::Right),
     ("kernel32::RegisterWaitForSingleObject", State64::Right),
+    ("kernel32::ReleaseMutex", State64::Right),
     ("kernel32::ReleaseSRWLockExclusive", State64::Read),
     ("kernel32::ReleaseSRWLockShared", State64::Read),
     ("kernel32::ReleaseSemaphore", State64::Right),
@@ -201,6 +207,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::SetEnvironmentVariableA", State64::Right),
     ("kernel32::SetEvent", State64::Right),
     ("kernel32::SetFileAttributesA", State64::Right),
+    ("kernel32::SetFileTime", State64::Right),
     ("kernel32::SetLastError", State64::Right),
     ("kernel32::SetProcessAffinityMask", State64::Read),
     ("kernel32::SetThreadAffinityMask", State64::Right),
@@ -212,6 +219,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::SleepConditionVariableSRW", State64::Read),
     ("kernel32::SleepEx", State64::Right),
     ("kernel32::SystemTimeToFileTime", State64::Right),
+    ("kernel32::SystemTimeToTzSpecificLocalTime", State64::Right),
     ("kernel32::TlsAlloc", State64::Right),
     ("kernel32::TlsFree", State64::Right),
     ("kernel32::TlsGetValue", State64::Right),
@@ -239,6 +247,10 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::_lopen", State64::Right),
     ("kernel32::_lread", State64::Right),
     ("kernel32::_lwrite", State64::Right),
+    ("kernel32::lstrcmpA", State64::Right),
+    ("kernel32::lstrcmpW", State64::Right),
+    ("kernel32::lstrcmpiA", State64::Right),
+    ("kernel32::lstrcmpiW", State64::Right),
     ("kernel32::lstrcpyA", State64::Right),
     ("kernel32::lstrlenA", State64::Right),
     ("kernel32::lstrlenW", State64::Right),
