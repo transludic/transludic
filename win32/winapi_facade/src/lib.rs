@@ -16,7 +16,15 @@ pub use misc::{
     shlwapi_stream, tapi32, urlmon, uxtheme, version, winhttp, wininet, winspool, wintrust,
     wmvcore, wnaspi32, wtsapi32, x3daudio1_1, xinput1_3, xinput1_4,
 };
+#[cfg(all(feature = "vulkan", not(target_family = "wasm")))]
+pub use vulkan_1;
 pub use winapi_core::*;
+
+/// Whether a builtin ("dll::func") is one that a 32-bit program must not find: functions only
+/// 64-bit Windows exports (WIN64_ONLY), and vulkan-1's, which have 64-bit entries only.
+pub fn win64_only(key: &str) -> bool {
+    WIN64_ONLY.contains(&key) || key.starts_with("vulkan-1::")
+}
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
@@ -541,7 +549,7 @@ mod build_scan_tests {
                 ("winapi_two", &[("mdll.rs", &c), ("adll2.rs", &d)]),
             ],
         );
-        let (kinds, table) = export_tables(&srcs);
+        let (kinds, table) = export_tables(&srcs, &[]);
         let (kinds, pops) = kinds.split_once("EXPORT_POPS").unwrap();
         let keys: Vec<&str> = kinds
             .lines()
@@ -567,6 +575,63 @@ mod build_scan_tests {
         assert_eq!(table.lines().filter(|l| l.contains("_stdcall")).count(), 4);
     }
 
+    /// A builtin given beside the sources (vulkan-1's) is in every table, at its place.
+    #[test]
+    fn a_row_beside_the_sources() {
+        let (a, b) = (export("One"), export("Two"));
+        let srcs = fixture("rows", &[("winapi", &[("a.rs", &a), ("z.rs", &b)])]);
+        let row = Row {
+            key: "m-1::lookup::F".into(),
+            entry32: "made::none".into(),
+            entry64: "made::F".into(),
+        };
+        let (kinds, table) = export_tables(&srcs, &[row]);
+        assert!(kinds.contains("(\"m-1::lookup::F\", 0)"), "{kinds}");
+        assert!(kinds.contains("(\"m-1::lookup::F\", u16::MAX)"), "{kinds}");
+        let at = |s: &str| {
+            table
+                .find(s)
+                .unwrap_or_else(|| panic!("{s} not in {table}"))
+        };
+        let row = at("(\"m-1::lookup::F\", crate::made::none as runtime::ContFn)");
+        assert!(at("\"a::One\"") < row && row < at("\"z::Two\""));
+        let (tables, cut) = table.split_once("BUILTIN_CUT64").unwrap();
+        let wide = |s: &str| tables.rfind(s).unwrap();
+        assert!(
+            wide("a::One") < at("Some(crate::made::F as")
+                && at("Some(crate::made::F as") < wide("z::Two")
+        );
+        // By the same index; it takes its arguments whole.
+        let cut: Vec<&str> = cut.lines().skip(1).map(str::trim).collect();
+        assert_eq!(
+            cut,
+            ["crate::a::One_CUT64,", "0,", "crate::z::Two_CUT64,", "];"]
+        );
+    }
+
+    /// A 64-bit entry written by hand has to say what it cuts.
+    #[test]
+    #[should_panic(expected = "pub const Hand_CUT64: u32")]
+    fn a_hand_written_entry_without_its_mask_is_refused() {
+        let hand = "pub fn Hand_stdcall(ctx: &mut Context) -> Cont {}\n\
+                    pub fn Hand_win64(ctx: &mut Context) -> Cont {}\n";
+        let srcs = fixture("hand", &[("winapi", &[("a.rs", hand)])]);
+        export_tables(&srcs, &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "beside them")]
+    fn a_row_with_a_builtins_name_is_refused() {
+        let a = export("One");
+        let srcs = fixture("rowdup", &[("winapi", &[("a.rs", &a)])]);
+        let row = Row {
+            key: "a::One".into(),
+            entry32: "x".into(),
+            entry64: "y".into(),
+        };
+        export_tables(&srcs, &[row]);
+    }
+
     #[test]
     #[should_panic(expected = "defined under both")]
     fn a_builtin_in_two_roots_is_refused() {
@@ -578,7 +643,7 @@ mod build_scan_tests {
                 ("winapi_one", &[("dll.rs", &a)]),
             ],
         );
-        export_tables(&srcs);
+        export_tables(&srcs, &[]);
     }
 
     /// A module under two roots is refused even with no builtin in it (a file left behind in the
@@ -593,7 +658,7 @@ mod build_scan_tests {
                 ("winapi_one", &[("util/mod.rs", ""), ("lib.rs", "")]),
             ],
         );
-        export_tables(&srcs);
+        export_tables(&srcs, &[]);
     }
 
     /// Unit-test files (#[path]-included by their module) and data directories aren't modules:
@@ -624,7 +689,7 @@ mod build_scan_tests {
                 ),
             ],
         );
-        let (kinds, _) = export_tables(&srcs);
+        let (kinds, _) = export_tables(&srcs, &[]);
         assert!(
             kinds.contains("adll::One") && kinds.contains("bdll::Two"),
             "{kinds}"

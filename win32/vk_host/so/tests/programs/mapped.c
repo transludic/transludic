@@ -99,9 +99,9 @@ static void test(void) {
         drop(&x);
     }
     say("ok   1000 times 16 MB mapped and freed\n");
-#ifdef _WIN32
+#if defined _WIN32 && !defined _WIN64
     /* Fill the address space: the call must fail with one of its documented errors, and the
-     * program must go on. Only on Windows: natively this would eat the machine's memory. */
+     * program must go on. Only in a 32-bit one: 8 GB fit in a 64-bit one, and success is right. */
     static Buf fill[128];
     uint32_t n = 0;
     VkResult r = VK_SUCCESS;

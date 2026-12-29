@@ -91,6 +91,18 @@ fn threads() {
     same("threads");
 }
 
+/// Memory of the program's as the driver's.
+#[test]
+fn hostmem() {
+    same("hostmem");
+}
+
+/// An allocator of the program's.
+#[test]
+fn callbacks() {
+    same("callbacks");
+}
+
 #[test]
 fn triangle() {
     same("triangle");
