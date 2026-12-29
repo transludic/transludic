@@ -121,19 +121,27 @@ impl Instruction {
     /// How the instruction reads or writes operand `index`: the table's entry (`Opcode::info`), narrowed by
     /// what this instruction has. None past the operands and for opcodes without a table entry.
     ///
-    /// A mov, movc or swapc with a sign modifier or _sat works on floats (the pages of mov and movc). resinfo
-    /// and sampleinfo write what their return type says.
+    /// The pages of mov and movc say of the values moved: "The modifiers, other than swizzle, assume the data
+    /// is floating point. The absence of modifiers just moves data without altering bits." So `_sat`, or a
+    /// sign modifier on any value that is moved, makes all of them floats and leaves movc's condition what it
+    /// is. The page of swapc has no modifiers, but explains it by movc, and so it is read here. resinfo and
+    /// sampleinfo write what their return type says.
     pub fn operand_type(&self, index: usize) -> Option<OperandType> {
-        let ty = self.opcode.info().operands?.get(index)?.ty;
+        let table = self.opcode.info().operands?;
+        let ty = table.get(index)?.ty;
+        let moves_floats = || {
+            let mut operands = self.operands.iter().zip(table);
+            self.saturate
+                || operands
+                    .any(|(o, info)| info.ty == OperandType::Bits && o.modifier != Modifier::None)
+        };
         Some(match (self.opcode, ty) {
             (Opcode::Resinfo | Opcode::SampleInfo, OperandType::Float)
                 if self.info == InfoReturnType::Uint =>
             {
                 OperandType::Uint
             }
-            (Opcode::Mov | Opcode::Movc | Opcode::Swapc, OperandType::Bits)
-                if self.saturate || self.operands.iter().any(|o| o.modifier != Modifier::None) =>
-            {
+            (Opcode::Mov | Opcode::Movc | Opcode::Swapc, OperandType::Bits) if moves_floats() => {
                 OperandType::Float
             }
             _ => ty,

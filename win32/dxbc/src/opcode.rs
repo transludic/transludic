@@ -6,10 +6,14 @@
 //! and 5 assembly), for example "add-sm4---asm-". Where that isn't so:
 //! - Arithmetic pages say "float" only through their tables of infinities and NaN; the integer and double
 //!   forms have opcodes of their own.
-//! - dtoi, dtou, itod, utod, msad, eval_* and abort have no page: the types follow from the name, from the
-//!   HLSL function that gives the instruction, or from a recorded shader that uses it.
+//! - eval_*, msad, f16tof32 and f32tof16 have the types of their HLSL functions (EvaluateAttributeSnapped,
+//!   EvaluateAttributeAtSample, EvaluateAttributeCentroid, msad4, f16tof32, f32tof16); the first four have no
+//!   page of their own, and the pages of the last two name a format, not a type.
+//! - dtoi, dtou, itod, utod and abort have no page either: the types follow from the name.
 //! - Opcodes 219 to 234 (tiled resources) have neither page nor recording. They decode, but the table has no
 //!   operands for them, so nothing checks their operand count.
+//!
+//! tests/operand_types.rs has the types a second time, written from the pages alone.
 
 /// How an instruction takes the 32 bits of each component of an operand (64 for Double).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,7 +323,7 @@ opcodes! {
     Dtof = 201 "dtof" Instruction Some(&[DF, D]);
     Ftod = 202 "ftod" Instruction Some(&[DD, F]);
     EvalSnapped = 203 "eval_snapped" Instruction Some(&[DF, F, I]);
-    EvalSampleIndex = 204 "eval_sample_index" Instruction Some(&[DF, F, I]);
+    EvalSampleIndex = 204 "eval_sample_index" Instruction Some(&[DF, F, U]);
     EvalCentroid = 205 "eval_centroid" Instruction Some(&[DF, F]);
     DclGsInstanceCount = 206 "dcl_gsinstances" Declaration Some(&[]);
     Abort = 207 "abort" Instruction Some(&[]);
