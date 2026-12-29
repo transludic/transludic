@@ -2,10 +2,7 @@
 //! testdata/user32_64_input{,.w64}.wine.txt; Microsoft's "LowLevelKeyboardProc callback function"
 //! and "KBDLLHOOKSTRUCT structure"; Wine's dlls/user32/tests/input.c (lines cited per test).
 //! Each test runs in its own process: a keyboard hook holds every key of the process.
-//!
-//! Waiting for a recording (probe doom_llkeys.c, SendInput keys): the state and messages after a
-//! swallowed key in swallowed_and_passed ("case swallowed"), and the message and flags of
-//! alt_tab_is_seen_with_alt_down ("case alt_tab_swallowed").
+//! Recorded too: testdata/doom_llkeys.wine.txt (probe doom_llkeys.c, SendInput keys).
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -23,6 +20,28 @@ use crate::{
 const FILE32: &str = include_str!("testdata/user32_64_input.wine.txt");
 #[cfg(feature = "x64")]
 const FILE64: &str = include_str!("testdata/user32_64_input.w64.wine.txt");
+
+const LLKEYS: &str = include_str!("testdata/doom_llkeys.wine.txt");
+
+/// The rows of `case` in doom_llkeys.c's recording that start with `kind`.
+fn recorded_rows(case: &str, kind: &str) -> Vec<&'static str> {
+    let head = format!("case {case}");
+    LLKEYS
+        .lines()
+        .skip_while(|l| *l != head)
+        .skip(1)
+        .take_while(|l| !l.starts_with("case "))
+        .filter(|l| l.starts_with(kind))
+        .collect()
+}
+
+/// The hexadecimal field `key` of a recorded row.
+fn field(row: &str, key: &str) -> u32 {
+    row.split(' ')
+        .find_map(|f| f.strip_prefix(key)?.strip_prefix("=0x"))
+        .and_then(|v| u32::from_str_radix(v, 16).ok())
+        .unwrap_or_else(|| panic!("no {key} in {row}"))
+}
 
 const WH_KEYBOARD_LL: i32 = 13;
 const INPUTS: u32 = 0x1_0200;
@@ -241,7 +260,7 @@ fn recorded_releases_64() {
 fn swallowed_and_passed(long: bool) {
     let (mut ctx, calls, _) = setup(long, &[VK_TAB]);
     let ctx = &mut ctx;
-    // Recording: doom_llkeys.c "case swallowed" (the messages and key state below).
+    // Recorded, "case swallowed": no message and GetAsyncKeyState up after each SendInput.
     // The host's keys.
     host_key(VK_TAB, 0x0f, true);
     host_key(0x41, 0x1e, true);
@@ -269,6 +288,12 @@ fn swallowed_and_passed(long: bool) {
     );
     assert!(seen[0].down_before);
     assert!(!seen[2].down_before, "the swallowed press set no state");
+    // The swallowed key's injected press and release have the recorded flags.
+    let flags: Vec<_> = recorded_rows("swallowed", "hook ")
+        .iter()
+        .map(|row| field(row, "flags"))
+        .collect();
+    assert_eq!(flags, [seen[1].flags, seen[2].flags]);
 }
 
 #[test]
@@ -299,7 +324,19 @@ fn alt_tab_is_seen_with_alt_down() {
             host_key(VK_LMENU, 0x38, true);
             host_key(VK_TAB, 0x0f, true);
             assert!(calls.borrow().is_empty(), "held until the thread looks");
-            // Recording: doom_llkeys.c "case alt_tab_swallowed" (this message and the flags).
+            let window = recorded_rows("alt_tab_swallowed", "msg ")[0];
+            // "msg 0x104 vk=0x12 ...": the window's message and wParam.
+            let message = window
+                .split(' ')
+                .nth(1)
+                .unwrap()
+                .strip_prefix("0x")
+                .unwrap();
+            let recorded = (
+                u32::from_str_radix(message, 16).unwrap(),
+                field(window, "vk"),
+            );
+            assert_eq!(recorded, (WM_SYSKEYDOWN, 0x12));
             assert_eq!(peek_key(ctx), Some((WM_SYSKEYDOWN, 0x12)));
             assert_eq!(peek_key(ctx), None);
             let seen: Vec<_> = calls
@@ -307,13 +344,19 @@ fn alt_tab_is_seen_with_alt_down() {
                 .iter()
                 .map(|s| (s.w as u32, s.vk, s.flags))
                 .collect();
-            assert_eq!(
-                seen,
-                [
-                    (WM_SYSKEYDOWN, VK_LMENU, 0x20),
-                    (WM_SYSKEYDOWN, VK_TAB, 0x20)
-                ]
-            );
+            // LLKHF_ALTDOWN (0x20) is set, by Microsoft's KBDLLHOOKSTRUCT page. That differs
+            // from the recording on purpose: its rows have it clear (flags 0x10, the injected
+            // bit alone; these are the host's keys, not injected ones).
+            let expected: Vec<_> = recorded_rows("alt_tab_swallowed", "hook ")
+                .iter()
+                .take(2)
+                .map(|row| {
+                    assert_eq!(field(row, "flags"), 0x10);
+                    (field(row, "msg"), field(row, "vk"), 0x20)
+                })
+                .collect();
+            assert_eq!(seen, expected);
+            assert_eq!(expected.len(), 2);
         },
     );
 }

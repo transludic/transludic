@@ -1,0 +1,34 @@
+# wine: wine-12.0-rc1
+# dinput8: build_module Loaded L"C:\\windows\\system32\\dinput8.dll" at 7B840000: builtin
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7AC30000: builtin
+DirectInput8Create hr=0 err=0x1234
+EnumDevices.cb whole=1 dwSize=580
+EnumDevices hr=0 err=0x1234
+CreateDevice hr=0 err=0x1234
+EnumObjects.cb whole=1 dwSize=316
+EnumObjects hr=0 err=0x1234
+appdata.before_format hr=0x80070002 err=0x1234
+SetDataFormat hr=0 err=0x1234
+SetProperty.buffersize hr=0 err=0x1234
+appdata.byoffset.a hr=0 err=0x1234
+appdata.byid.b hr=0 err=0x1234
+appdata.device hr=0x80004001 err=0x1234
+appdata.byusage hr=0x80004001 err=0x1234
+appdata.no_object hr=0x80070002 err=0x1234
+appdata.dword_size hr=0 err=0x1234
+appdata.header_size hr=0x80070057 err=0x1234
+GetProperty.appdata hr=0 err=0x1234 value=A
+SetEventNotification hr=0 err=0x1234
+SetCooperativeLevel hr=0 err=0x1234
+Acquire hr=0 err=0
+event.signaled 1
+GetDeviceData.short_size hr=0 err=0x1234
+GetDeviceData hr=0 err=0x1234 count=6
+data ofs=0 value=0x80 app=A
+data ofs=0 value=0 app=A
+data ofs=1 value=0x80 app=minus1
+data ofs=1 value=0 app=minus1
+data ofs=2 value=0x80 app=minus1
+data ofs=2 value=0 app=minus1
+Unacquire hr=0 err=0x1234
+Release 0

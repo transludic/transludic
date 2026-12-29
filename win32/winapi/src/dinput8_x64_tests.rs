@@ -1,10 +1,8 @@
 //! DirectInput 8 for a 64-bit program: out pointers, the structures with pointers in them and the
 //! callbacks' values. Structure layouts are include/dinput.h's compiled for x64. Behaviour:
 //! Wine's dlls/dinput/tests, named at each test.
-//!
-//! Waiting for a recording: the structures' sizes and offsets (probe doom_layouts.c), the whole
-//! pvRef of enum_devices_passes_the_whole_pvref and the 64-bit values of app_data_is_8_bytes
-//! (probe dinput64.c: "EnumDevices.cb", "appdata.*", "GetProperty.appdata", "data ofs=").
+//! Recorded runs of the 64-bit probes, in user32/testdata: doom_layouts.w64.wine.txt (sizes and
+//! offsets) and dinput64.w64.wine.txt (probe dinput64.c).
 
 use super::*;
 use crate::test_util::{CALLBACK_64, ON_CALLBACK, call_win64, context_with, in_own_process};
@@ -41,6 +39,60 @@ const INSTANCE: u64 = 0x1_4000_0000;
 
 /// DIK_SPACE, DIK_A, DIK_B and their virtual keys.
 const KEYS: [(u8, u8); 3] = [(0x39, b' '), (0x1e, b'A'), (0x30, b'B')];
+
+const LAYOUTS: &str = include_str!("user32/testdata/doom_layouts.w64.wine.txt");
+const RECORDED: &str = include_str!("user32/testdata/dinput64.w64.wine.txt");
+
+/// The number of the layouts' row "`name` <number>".
+fn layout(name: &str) -> u32 {
+    LAYOUTS
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no row {name}"))
+}
+
+/// The field `key` of the recording's row `label`.
+fn recorded(label: &str, key: &str) -> u32 {
+    let value = RECORDED
+        .lines()
+        .find(|l| l.split(' ').next() == Some(label))
+        .and_then(|l| {
+            l.split(' ')
+                .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+        })
+        .unwrap_or_else(|| panic!("no {key} in row {label}"));
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).unwrap(),
+        None => value.parse().unwrap(),
+    }
+}
+
+/// The layouts this file's tests write and read are the recorded ones.
+#[test]
+fn the_layouts_are_the_recorded_ones() {
+    for (row, value) in [
+        ("DIDATAFORMAT size", 32),
+        ("DIDATAFORMAT.rgodf at", 24),
+        ("DIOBJECTDATAFORMAT size", 24),
+        ("DIOBJECTDATAFORMAT.dwOfs at", 8),
+        ("DIOBJECTDATAFORMAT.dwType at", 12),
+        ("DIDEVICEOBJECTDATA size", 24),
+        ("DIDEVICEOBJECTDATA.uAppData at", 16),
+        ("DIPROPPOINTER size", 24),
+        ("DIPROPPOINTER.uData at", 16),
+        ("DIACTIONFORMATA size", 336),
+        ("DIACTIONFORMATA.rgoAction at", 16),
+        ("DIACTIONFORMATA.dwGenre at", 40),
+        ("DIACTIONA size", 48),
+        ("DIACTIONA.lptszActionName at", 16),
+        ("DIACTIONA.guidInstance at", 24),
+        ("DIACTIONA.dwObjID at", 40),
+        ("DIACTIONA.dwHow at", 44),
+        ("DIDEVICEIMAGEINFOHEADERA size", 40),
+    ] {
+        assert_eq!(layout(row), value, "{row}");
+    }
+}
 
 fn setup() -> Context {
     let ctx = context_with(0x10_0000);
@@ -209,7 +261,10 @@ fn enum_devices_passes_the_whole_pvref() {
                 ON_CALLBACK.with(|cb| {
                     *cb.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _, _| {
                         let (instance, pv) = (ctx.cpu64.regs.rcx, ctx.cpu64.regs.rdx);
-                        let devtype = ctx.memory.read::<u32>(instance as u32 + 36);
+                        let at = layout("DIDEVICEINSTANCEA.dwDevType at");
+                        let devtype = ctx.memory.read::<u32>(instance as u32 + at);
+                        let size = ctx.memory.read::<u32>(instance as u32);
+                        assert_eq!(size, recorded("EnumDevices.cb", "dwSize"));
                         c.borrow_mut().push((devtype & 0xff, pv));
                         ctx.cpu64.regs.rax = result;
                     }))
@@ -218,7 +273,8 @@ fn enum_devices_passes_the_whole_pvref() {
                 let hr = call_win64(ctx, IDirectInput8::EnumDevices_win64, &args);
                 assert_eq!(hr as u32, DI_OK);
                 // DI8DEVTYPE_KEYBOARD, then DI8DEVTYPE_MOUSE.
-                // Recording: dinput64.c "EnumDevices.cb".
+                // Recorded: "EnumDevices.cb whole=1", all of pvRef.
+                assert_eq!(recorded("EnumDevices.cb", "whole"), 1);
                 let all = [(0x13, PV_REF), (0x12, PV_REF)];
                 assert_eq!(*calls.borrow(), all[..count]);
             }
@@ -227,9 +283,9 @@ fn enum_devices_passes_the_whole_pvref() {
 }
 
 /// DIPROP_APPDATA and GetDeviceData's uAppData, as Wine's tests/device8.c test_appdata_property
-/// (all ones until set, chosen by offset or ID, reset by SetDataFormat; by usage unsupported,
-/// for the device unsupported: recorded, dinput64.w64.wine.txt "appdata.device") and tests/joystick8.c (DIERR_ACQUIRED while acquired,
-/// DIERR_NOTFOUND for an object not in the format).
+/// (all ones until set, chosen by offset or ID, reset by SetDataFormat; by usage and for the
+/// device unsupported) and tests/joystick8.c (DIERR_ACQUIRED while acquired, DIERR_NOTFOUND for an
+/// object not in the format). The "appdata." rows are recorded too.
 #[test]
 fn app_data_is_8_bytes() {
     in_own_process(concat!(module_path!(), "::app_data_is_8_bytes"), || {
@@ -237,6 +293,12 @@ fn app_data_is_8_bytes() {
         let ctx = &mut ctx;
         let di = create(ctx);
         let device = create_device(ctx, di, &GUID_SysKeyboard);
+        let set = IDirectInputDevice8::SetProperty_win64;
+        let by_offset = (0, DIPH_BYOFFSET);
+        assert_eq!(
+            property(ctx, set, device, by_offset, 1),
+            recorded("appdata.before_format", "hr")
+        );
         set_data_format(ctx, device);
 
         ctx.memory
@@ -245,18 +307,34 @@ fn app_data_is_8_bytes() {
         let hr = call_win64(ctx, IDirectInputDevice8::SetProperty_win64, &args);
         assert_eq!(hr as u32, DI_OK);
 
-        let set = IDirectInputDevice8::SetProperty_win64;
         let get = IDirectInputDevice8::GetProperty_win64;
         let space = DIDFT_PSHBUTTON | (0x39 << 8);
         let value = 0xfedc_ba98_7654_3210;
         assert_eq!(
             property(ctx, set, device, (0, DIPH_DEVICE), 1),
-            DIERR_UNSUPPORTED
+            recorded("appdata.device", "hr")
         );
         assert_eq!(
             property(ctx, set, device, (2, DIPH_BYUSAGE), 2),
-            DIERR_UNSUPPORTED
+            recorded("appdata.byusage", "hr")
         );
+        assert_eq!(
+            property(ctx, set, device, (100, DIPH_BYOFFSET), 2),
+            recorded("appdata.no_object", "hr")
+        );
+        // A DIPROPPOINTER with DIPROPDWORD's size, then with a header size 4 too big.
+        for (row, size, header) in [
+            ("appdata.dword_size", 20, 16),
+            ("appdata.header_size", 24, 20),
+        ] {
+            ctx.memory
+                .write::<[u32; 4]>(PROP, [size, header, 0, DIPH_BYOFFSET]);
+            let args = [device, DIPROP_APPDATA, PROP.into()];
+            let hr = call_win64(ctx, set, &args) as u32;
+            assert_eq!(hr, recorded(row, "hr"), "{row}");
+            assert_eq!(hr, DIERR_INVALIDPARAM, "{row}");
+        }
+        // (The recording's "appdata.byid.b" names B as DIDFT_BUTTON; this is DIDFT_PSHBUTTON.)
         assert_eq!(property(ctx, set, device, (space, DIPH_BYID), value), DI_OK);
         // A is at offset 1 of the format.
         assert_eq!(
@@ -281,7 +359,7 @@ fn app_data_is_8_bytes() {
         for (dik, vkey) in KEYS {
             key(dik, vkey, true);
         }
-        // Recording: dinput64.c "data ofs=".
+        // As the recorded "data ofs=" rows: an object's own value, all ones where none was set.
         assert_eq!(
             device_data(ctx, device),
             [(0, 0x80, value), (1, 0x80, PV_REF), (2, 0x80, u64::MAX)]

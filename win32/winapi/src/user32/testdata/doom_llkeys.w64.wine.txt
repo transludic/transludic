@@ -1,0 +1,66 @@
+# wine: wine-12.0-rc1
+# dinput8: build_module Loaded L"C:\\windows\\system32\\dinput8.dll" at 00006F4D59C40000: builtin
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 00006F4D59F60000: builtin
+RegisterRawInputDevices 1
+Acquire 0
+SetWindowsHookExA 1 err=0
+case passed
+send vk=0x41 up=0
+hook code=0 msg=0x100 vk=0x41 flags=0x10 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=1
+msg 0x100 vk=0x41 async=1 keystate=1
+dinput hr=0 a=1 b=0 tab=0
+send vk=0x41 up=1
+hook code=0 msg=0x101 vk=0x41 flags=0x90 extra_whole=1 async=1 keystate=1
+sent 1 err=0x1234 async=0
+msg 0x101 vk=0x41 async=0 keystate=0
+dinput hr=0 a=0 b=0 tab=0
+case swallowed
+send vk=0x42 up=0
+hook code=0 msg=0x100 vk=0x42 flags=0x10 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=0
+dinput hr=0 a=0 b=1 tab=0
+send vk=0x42 up=1
+hook code=0 msg=0x101 vk=0x42 flags=0x90 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=0
+dinput hr=0 a=0 b=0 tab=0
+case alt_tab_swallowed
+send vk=0x12 up=0
+hook code=0 msg=0x104 vk=0xa4 flags=0x10 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=1
+msg 0x104 vk=0x12 async=1 keystate=1
+dinput hr=0 a=0 b=0 tab=0
+send vk=0x9 up=0
+hook code=0 msg=0x104 vk=0x9 flags=0x10 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=0
+dinput hr=0 a=0 b=0 tab=1
+send vk=0x9 up=1
+hook code=0 msg=0x105 vk=0x9 flags=0x90 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=0
+dinput hr=0 a=0 b=0 tab=0
+send vk=0x12 up=1
+hook code=0 msg=0x101 vk=0xa4 flags=0x90 extra_whole=1 async=1 keystate=1
+sent 1 err=0x1234 async=0
+msg 0x101 vk=0x12 async=0 keystate=0
+dinput hr=0 a=0 b=0 tab=0
+case alt_then_a
+send vk=0x12 up=0
+hook code=0 msg=0x104 vk=0xa4 flags=0x10 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=1
+msg 0x104 vk=0x12 async=1 keystate=1
+dinput hr=0 a=0 b=0 tab=0
+send vk=0x41 up=0
+hook code=0 msg=0x104 vk=0x41 flags=0x10 extra_whole=1 async=0 keystate=0
+sent 1 err=0x1234 async=1
+msg 0x104 vk=0x41 async=1 keystate=1
+dinput hr=0 a=1 b=0 tab=0
+send vk=0x41 up=1
+hook code=0 msg=0x105 vk=0x41 flags=0x90 extra_whole=1 async=1 keystate=1
+sent 1 err=0x1234 async=0
+msg 0x105 vk=0x41 async=0 keystate=0
+dinput hr=0 a=0 b=0 tab=0
+send vk=0x12 up=1
+hook code=0 msg=0x101 vk=0xa4 flags=0x90 extra_whole=1 async=1 keystate=1
+sent 1 err=0x1234 async=0
+msg 0x101 vk=0x12 async=0 keystate=0
+dinput hr=0 a=0 b=0 tab=0

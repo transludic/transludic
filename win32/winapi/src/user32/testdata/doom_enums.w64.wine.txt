@@ -1,0 +1,6 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 00006FEDA55E0000: builtin
+EnumDisplayMonitors ret=1 called=1 whole=1 err=0x1234
+EnumThreadWindows ret=0 called=1 whole=1 err=0x1234
+EnumWindows ret=0 called=1 whole=1 err=0x1234
+EnumChildWindows ret=0 called=1 whole=1 err=0x1234

@@ -4,8 +4,8 @@
 //! are passed to the callback, an LPARAM, and a callback returning FALSE stops the enumeration.
 //! Wine: dlls/user32/tests/monitor.c test_EnumDisplayMonitors (the FALSE result, the last error
 //! unchanged).
-//!
-//! Waiting for a recording: the whole LPARAM of the four functions (probe doom_enums.c).
+//! Recorded: testdata/doom_enums.w64.wine.txt (probe doom_enums.c), the whole LPARAM of the four
+//! functions.
 
 use runtime::Context;
 
@@ -23,6 +23,22 @@ const DATA: u64 = 0x1234_5678_9abc_def0;
 /// TRUE and FALSE as BOOLs, with the other half of rax not zero.
 const TRUE64: u64 = 0xcccc_cccc_0000_0001;
 const FALSE64: u64 = 0xffff_ffff_0000_0000;
+
+const RECORDED: &str = include_str!("testdata/doom_enums.w64.wine.txt");
+
+/// `ret` and `whole` of the recording's row for `function`.
+fn recorded(function: &str) -> (u32, u32) {
+    let row = RECORDED
+        .lines()
+        .find(|l| l.split(' ').next() == Some(function))
+        .unwrap_or_else(|| panic!("no row {function}"));
+    let field = |key: &str| -> u32 {
+        row.split(' ')
+            .find_map(|f| f.strip_prefix(key)?.parse().ok())
+            .unwrap_or_else(|| panic!("no {key} in {row}"))
+    };
+    (field("ret="), field("whole="))
+}
 
 fn context() -> Context {
     let ctx = context_of(0x20_0000);
@@ -65,8 +81,11 @@ fn monitor_enum_gets_whole_data() {
             let [monitor, hdc, rect, data] = seen[0];
             assert_ne!(monitor, 0);
             assert_eq!(hdc, 0, "a NULL hdc is passed on");
-            // Recording: doom_enums.c "whole=".
+            // The callback answered TRUE, as the probe's did.
+            let (ret, whole) = recorded("EnumDisplayMonitors");
+            assert_eq!(whole, 1);
             assert_eq!(data, DATA);
+            assert_eq!(ret, 1);
             assert_eq!(ctx.memory.read::<[i32; 4]>(rect as u32), [0, 0, 640, 480]);
 
             record(FALSE64);
@@ -143,7 +162,8 @@ fn window_enums_get_whole_lparam() {
                         .any(|a| a[0] == u64::from(window) && a[1] == DATA),
                     "{name}: {seen:x?}"
                 );
-                // Recording: doom_enums.c "whole=".
+                let (ret, whole) = recorded(name);
+                assert_eq!(whole, 1, "{name}");
                 assert!(seen.iter().all(|a| a[1] == DATA), "{name}: {seen:x?}");
                 // EnumChildWindows's result isn't used (Microsoft's page).
                 if name != "EnumChildWindows" {
@@ -154,7 +174,8 @@ fn window_enums_get_whole_lparam() {
                 let result = call_win64(ctx, f, &args) as u32;
                 assert_eq!(calls.borrow().len(), 1, "{name}: FALSE stops");
                 if name != "EnumChildWindows" {
-                    assert_eq!(result, 0, "{name}");
+                    // The probe's callback answered FALSE.
+                    assert_eq!(result, ret, "{name}");
                 }
             }
         },

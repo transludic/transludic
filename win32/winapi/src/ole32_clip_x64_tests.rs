@@ -1,5 +1,6 @@
 //! A 64-bit program's FORMATETC (32 bytes), STGMEDIUM (24) and STATSTG (80, cbSize at 16, clsid
-//! at 56): the layouts of objidl.h with 8-byte pointers. The program's object writes the whole
+//! at 56): the layouts of objidl.h with 8-byte pointers (STATSTG's also recorded,
+//! user32/testdata/doom_layouts.w64.wine.txt). The program's object writes the whole
 //! structure into the block it is given, which has to have room for it.
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
