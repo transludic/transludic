@@ -162,7 +162,7 @@ fn points_in_windows_and_menus() {
 }
 
 /// The position is the file's 10 bytes plus what each call moves it by. (_lseeki64's part is in
-/// winapi_msvcrt's tests_byval_x64.rs.)
+/// winapi_msvcrt's tests_msvcrt_byval_x64.rs.)
 #[test]
 fn file_positions_above_4_gb() {
     in_own_process(

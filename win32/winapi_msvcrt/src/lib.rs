@@ -39,9 +39,9 @@ pub fn register_hooks() {
 mod kernel32_msvcrt_tests;
 #[cfg(test)]
 mod refused_call_tests;
-#[cfg(all(test, feature = "x64"))]
-mod tests_byval_x64;
 #[cfg(test)]
 mod tests_format_eaten;
+#[cfg(all(test, feature = "x64"))]
+mod tests_msvcrt_byval_x64;
 #[cfg(test)]
-mod tests_format_wide;
+mod tests_msvcrt_format_wide;
