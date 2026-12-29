@@ -330,6 +330,8 @@ mod tests_heap_addresses32;
 #[cfg(test)]
 mod tests_heap_align;
 #[cfg(test)]
+mod tests_heap_fixed_widths;
+#[cfg(test)]
 mod tests_heap_fragmented;
 #[cfg(test)]
 mod tests_heap_grow;

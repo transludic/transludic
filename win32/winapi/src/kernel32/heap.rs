@@ -292,16 +292,10 @@ fn generates_exceptions(heap: u32) -> bool {
 // SUBHEAP whose block header is the first block's): 0x488, the first block header at 0x480.
 const HEAP_STRUCT_SIZE: u32 = 0x488;
 
-/// Whether a request of `bytes` is a large block (its own region) by Wine's rule: the block
-/// with its 8-byte header, 8-aligned, of at least HEAP_MIN_LARGE_BLOCK_SIZE (0xffff * 8 -
-/// 0x1000). A heap that can't grow can't allocate one (allocate_region refuses a new region of
-/// a heap that isn't HEAP_GROWABLE).
-// Wine: dlls/ntdll/heap.c heap_get_block_size, HEAP_MIN_LARGE_BLOCK_SIZE, RtlAllocateHeap,
-// allocate_region
-fn is_large_block(bytes: u32) -> bool {
-    const HEAP_MIN_LARGE_BLOCK_SIZE: u64 = 0xffff * 8 - 0x1000;
-    u64::from(bytes.max(8)).saturating_add(8 + 7) & !7 >= HEAP_MIN_LARGE_BLOCK_SIZE
-}
+/// The same for a 64-bit program. Wine's kernel32 tests bound it (heap.c 443-459: of a heap of
+/// 0x40000 bytes a block of all but 0xc00 fits and one of all but 0x600 doesn't); the value
+/// between is not yet recorded.
+const HEAP_STRUCT_SIZE_64: u32 = 0x900;
 
 /// HeapAlloc on `heap`, which is locked for the call: the block, or 0 (NULL) when the heap is
 /// full.
@@ -316,7 +310,7 @@ pub(super) fn heap_alloc(
 
 /// HeapAlloc on a locked heap: the block, or 0 (NULL) when the heap is full.
 fn core_alloc(heap: &Core, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
-    if !heap.growable() && is_large_block(bytes) {
+    if !heap.growable() && heap.is_large_request(bytes) {
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     }
@@ -474,16 +468,14 @@ pub fn HeapCreate(
         0x04
     };
     super::vprot::reserved_heap(addr, size, prot);
-    let heap = Heap::created(
-        "HeapCreate",
-        addr,
-        size,
-        HEAP_STRUCT_SIZE - 4,
-        growable,
-        prot,
-    )
-    .with_create_flags(flOptions & 0x1 != 0) // HEAP_NO_SERIALIZE
-    .for_program(ctx.cpu.long_mode());
+    let struct_size = if ctx.cpu.long_mode() {
+        HEAP_STRUCT_SIZE_64
+    } else {
+        HEAP_STRUCT_SIZE
+    };
+    let heap = Heap::created("HeapCreate", addr, size, struct_size - 4, growable, prot)
+        .with_create_flags(flOptions & 0x1 != 0) // HEAP_NO_SERIALIZE
+        .for_program(ctx.cpu.long_mode());
     kernel32::lock().heaps.insert(heap);
     let mut gen_exc = GENERATE_EXCEPTIONS
         .lock()
@@ -698,7 +690,7 @@ fn core_realloc(
             // A small block doesn't grow in place into a large one (Wine's block size of at
             // least HEAP_MIN_LARGE_BLOCK_SIZE), on any heap: NULL, ERROR_NOT_ENOUGH_MEMORY.
             // Wine: dlls/ntdll/heap.c heap_resize_block ("growing small block to large block")
-            if (is_large_block(bytes) && !heap.is_large(addr))
+            if (heap.is_large_request(bytes) && !heap.is_large(addr))
                 || !heap.grow_in_place(mem, addr, bytes)
             {
                 kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -741,7 +733,7 @@ fn core_realloc(
     // it moves, as below.
     const BIN_SIZE_MAX: u32 = 0x8000;
     if old_size > BIN_SIZE_MAX
-        && !(is_large_block(bytes) && !heap.is_large(addr))
+        && !(heap.is_large_request(bytes) && !heap.is_large(addr))
         && heap.grow_in_place(mem, addr, bytes)
     {
         if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
@@ -760,7 +752,7 @@ fn core_realloc(
     // A moving growth allocates anew, so a large block on a fixed heap is refused as HeapAlloc's
     // (Wine: RtlReAllocateHeap falls back to heap_allocate_large, whose allocate_region refuses a
     // heap that isn't growable; ntdll/heap.c 2206, 2251).
-    if !heap.growable() && is_large_block(bytes) {
+    if !heap.growable() && heap.is_large_request(bytes) {
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;
     }

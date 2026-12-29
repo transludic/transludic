@@ -273,6 +273,19 @@ impl Core {
         self
     }
 
+    /// Whether `bytes` is more than a heap of fixed size gives in one block: a request for a
+    /// large block, which only a growable heap can make (and which no block grows into where
+    /// it is). The limits are Wine's largest fixed-heap blocks, recorded in both widths
+    /// (deusex-web tools/wineprobe/kernel32_heap_large_zero.c).
+    pub fn is_large_request(&self, bytes: u32) -> bool {
+        let largest = if self.rounding.align() > ALIGN {
+            0xf_efd8
+        } else {
+            0x7_efe8
+        };
+        bytes > largest
+    }
+
     /// What takes the place of the heap `desc` at `addr` after a panic under its lock
     /// (owner.rs, `Shell::refuse`): a heap with no memory that never grows, so it gives no block
     /// and no address is one of its blocks.
@@ -1264,6 +1277,14 @@ impl Rounding {
         }
     }
 
+    /// Blocks from this size on (with their header) are large blocks: LARGE_BLOCK, and twice
+    /// that and 0x1000 more in a 64-bit program (Microsoft's HeapCreate: a fixed heap's blocks
+    /// end below 512 KB "for a 32-bit process", 1,024 KB "for a 64-bit process").
+    #[inline(always)]
+    fn large_block(self) -> u32 {
+        (self.align() << 16).wrapping_sub(0x1000)
+    }
+
     /// The alignment of a large block's data: 8 pointers (kernel32 tests heap.c 356).
     #[inline(always)]
     fn large_align(self) -> u32 {
@@ -1287,6 +1308,8 @@ fn bin_index(size: u32) -> usize {
 /// HEAP_MIN_LARGE_BLOCK_SIZE on 32-bit (dlls/ntdll/heap.c: 0x10000 * BLOCK_ALIGN - 0x1000),
 /// which Windows and Wine allocate on their own with a header of 8 pointers, so their data is
 /// aligned to 8 pointers and not to 16 (kernel32 tests heap.c 349-357).
+/// A 64-bit program's large blocks start higher (`Rounding::large_block`); this size is also
+/// where old bytes are cleared, in both widths (`comes_zeroed`).
 const LARGE_BLOCK: u32 = 0x7_f000;
 
 /// Whether a block of `requested` bytes comes zeroed: a large block, whatever HEAP_ZERO_MEMORY says.
@@ -1422,7 +1445,7 @@ impl FreeList {
     #[inline]
     fn finish_alloc(&mut self, mem: &mut Memory, requested: u32, size: u32, addr: u32) -> u32 {
         mem.write::<u32>(addr, size | size.wrapping_sub(4).wrapping_sub(requested));
-        if size >= LARGE_BLOCK {
+        if size >= LARGE_BLOCK && size >= self.rounding.large_block() {
             self.large.insert(addr);
         }
         if let Some(busy) = &mut self.busy {
@@ -1503,10 +1526,11 @@ impl FreeList {
     fn take_node(&mut self, mem: &mut Memory, size: u32) -> (Option<u32>, bool) {
         // A large block's data is aligned to 8 pointers, and not to 16 (pad: the free bytes left
         // before its header); others take the first fit as it is.
+        let large = self.rounding.large_block();
         let header_at = self.rounding.large_header_at();
         let period = (self.rounding.large_align() << 1).wrapping_sub(1);
         let pad = |a: u32| {
-            if size >= LARGE_BLOCK {
+            if size >= large {
                 header_at.wrapping_sub(a) & period
             } else {
                 0
@@ -1633,7 +1657,7 @@ impl FreeList {
     // block doesn't grow: Windows decommits a shrunk large block's pages and fails to grow it
     // back (dlls/kernel32/tests/heap.c 418-426, todo_wine: Wine's large blocks keep their size).
     fn grow_in_place(&mut self, mem: &mut Memory, at: u32, old_block: u32, new_block: u32) -> bool {
-        if new_block >= LARGE_BLOCK || self.large.contains(&at) {
+        if new_block >= self.rounding.large_block() || self.large.contains(&at) {
             return false;
         }
         let (Some(end), Some(need)) = (at.checked_add(old_block), new_block.checked_sub(old_block))
