@@ -2,11 +2,13 @@
 //! when that thread looks at its messages (Microsoft: "LowLevelKeyboardProc callback function"),
 //! so while one is installed a key is held here before it changes the key state or posts a
 //! message, and the input behind it waits its turn. A nonzero result of the hook swallows the
-//! key. A thread that doesn't look for `TIMEOUT_MS` lets its keys go on unseen.
+//! key. A key waits for `TIMEOUT_MS` at most, counted from when it is the next one for the hook:
+//! past that it goes on, unseen if its thread has not looked, and also while the hook still has
+//! it, whose result then counts for nothing.
 //!
-//! What is in a hook stays in the queue, marked, until the hook is done with it: nothing behind
-//! it goes on. It is taken out when the hook returns, when the hook leaves by unwinding, or when
-//! its thread ends.
+//! What is in a hook stays in the queue, marked, until then: nothing behind it goes on. It is
+//! taken out when the hook returns, when the hook leaves by unwinding, when its thread ends, or
+//! when its time runs out. A hook that runs a message loop is entered again for the keys behind.
 //!
 //! The held input is in user32's state (MessageQueue::held); what is read with that lock taken,
 //! or while waiting, is in the atomics here, written by `publish` from the queue itself.
@@ -51,7 +53,8 @@ pub(super) struct Held {
     extra: u64,
     /// KBDLLHOOKSTRUCT time.
     time: u32,
-    /// The host's time when it was held, or when the key before it left its hook.
+    /// The host's time when its time limit started: when it was held, or when it became the
+    /// next one for the hook.
     since: u32,
     serial: u32,
     in_hook: Option<InHook>,
@@ -211,8 +214,41 @@ pub(super) fn hold(queue: &mut VecDeque<Held>, held: Held) {
     publish(queue);
 }
 
-/// Pass on, unseen by the hook, what its thread has not taken in time, or everything when no
-/// hook is left; nothing while the oldest is in a hook.
+/// Take the held input at `at` out of the queue and pass it on. A key whose time ran out is not
+/// swallowed, whatever its hook says (LowLevelKeyboardProc: the system passes the message on).
+/// With the oldest gone, the time of the next one starts: now, or when the oldest's ran out,
+/// however late that is seen here.
+fn pass_on(st: &mut super::State, at: usize, swallowed: bool, now: u32, notify: &mut DinputNotify) {
+    let Some(done) = st.message_queue.held.remove(at) else {
+        return;
+    };
+    let late = done.late(now);
+    if at == 0
+        && let Some(next) = st.message_queue.held.front_mut()
+        && next.in_hook.is_none()
+    {
+        let start = if late {
+            done.since.wrapping_add(TIMEOUT_MS)
+        } else {
+            now
+        };
+        // (The later of the two: neither is after `now`.)
+        if now.wrapping_sub(next.since) > now.wrapping_sub(start) {
+            next.since = start;
+        }
+    }
+    st.enqueue_held(done.item, swallowed && !late, notify);
+    // The hook's thread may be waiting for messages, in its hook or not: the rest is its now.
+    if !st.message_queue.held.is_empty() {
+        notify.wake_hook();
+    }
+}
+
+/// Pass on what has waited past the time limit, and, when no hook is left, what is in none.
+///
+/// The limit is also the way out where nothing else takes a key out of the queue: a hook that
+/// waits for something or shows a message box, one left by a longjmp that `reclaim` doesn't see,
+/// and a thread terminated between taking the key and its hook's return.
 pub(super) fn expire() {
     if !holding() {
         return;
@@ -222,12 +258,11 @@ pub(super) fn expire() {
     {
         let mut st = super::lock();
         while let Some(front) = st.message_queue.held.front() {
-            if front.in_hook.is_some() || !(owner() == 0 || front.late(now)) {
+            let late = front.late(now);
+            let unhooked = owner() == 0 && front.in_hook.is_none();
+            if !(late || unhooked) {
                 break;
             }
-            let Some(held) = st.message_queue.held.pop_front() else {
-                break;
-            };
             if owner() != 0 {
                 crate::faked::faked!(
                     kind: "differs",
@@ -235,7 +270,7 @@ pub(super) fn expire() {
                     "a low-level keyboard hook that times out stays installed (Windows 7 on may remove it)"
                 );
             }
-            st.enqueue_held(held.item, false, &mut notify);
+            pass_on(&mut st, 0, false, now, &mut notify);
         }
         publish(&st.message_queue.held);
     }
@@ -246,46 +281,35 @@ pub(super) fn expire() {
 /// the hook leaves by unwinding (a longjmp or an exception: runtime's CallbackJump).
 struct Taken {
     serial: u32,
-    called: bool,
     swallowed: bool,
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        finish(self.serial, self.swallowed, self.called);
+        finish(self.serial, self.swallowed);
     }
 }
 
-/// Take `serial` out of the queue and pass it on; nothing if that was done already. `called`:
-/// a hook had it, so the time limit of what is next starts now.
-fn finish(serial: u32, swallowed: bool, called: bool) {
+/// Take `serial` out of the queue and pass it on; nothing if that was done already, as when its
+/// time ran out while the hook had it.
+fn finish(serial: u32, swallowed: bool) {
+    let now = host::host().time();
     let mut notify = DinputNotify::default();
     {
         let mut st = super::lock();
-        let queue = &mut st.message_queue.held;
+        let queue = &st.message_queue.held;
         let Some(at) = queue.iter().position(|h| h.serial == serial) else {
             return;
         };
-        let Some(done) = queue.remove(at) else {
-            return;
-        };
-        if called
-            && at == 0
-            && let Some(next) = queue.front_mut()
-            && next.in_hook.is_none()
-        {
-            next.since = host::host().time();
-        }
-        st.enqueue_held(done.item, swallowed, &mut notify);
+        pass_on(&mut st, at, swallowed, now, &mut notify);
         publish(&st.message_queue.held);
     }
     notify.fire();
 }
 
 /// Mark the oldest held input as in thread `tid`'s hook, unless it is in one already: what the
-/// hook is told (None for what isn't a key), and whether it has waited past the time limit.
-fn take(tid: u32) -> Option<(Taken, Option<Told>, bool)> {
-    let now = host::host().time();
+/// hook is told (None for what isn't a key).
+fn take(tid: u32) -> Option<(Taken, Option<Told>)> {
     let mut st = super::lock();
     let front = st.message_queue.held.front_mut()?;
     if front.in_hook.is_some() {
@@ -294,12 +318,11 @@ fn take(tid: u32) -> Option<(Taken, Option<Told>, bool)> {
     front.in_hook = Some(InHook { tid, sp: u32::MAX });
     let taken = Taken {
         serial: front.serial,
-        called: false,
         swallowed: false,
     };
-    let (told, late) = (front.told(), front.late(now));
+    let told = front.told();
     publish(&st.message_queue.held);
-    Some((taken, told, late))
+    Some((taken, told))
 }
 
 /// The oldest held input in a hook of thread `tid` that `which` picks.
@@ -325,7 +348,7 @@ fn stack_pointer(ctx: &Context) -> u32 {
 fn reclaim(ctx: &Context) {
     let sp = stack_pointer(ctx);
     while let Some(serial) = in_hook_of(ctx.thread_id, |hook| sp > hook.sp) {
-        finish(serial, false, true);
+        finish(serial, false);
     }
 }
 
@@ -336,7 +359,7 @@ pub(super) fn thread_gone(tid: u32) {
         return;
     }
     while let Some(serial) = in_hook_of(tid, |_| true) {
-        finish(serial, false, false);
+        finish(serial, false);
     }
     expire();
 }
@@ -350,13 +373,12 @@ pub(crate) fn deliver(ctx: &mut Context) -> bool {
     reclaim(ctx);
     let mut any = false;
     while owner() == ctx.thread_id {
-        let Some((mut taken, told, late)) = take(ctx.thread_id) else {
+        // (What this thread looks at too late goes on unseen.)
+        expire();
+        let Some((mut taken, told)) = take(ctx.thread_id) else {
             break;
         };
-        if let Some(told) = told
-            && !late
-        {
-            taken.called = true;
+        if let Some(told) = told {
             taken.swallowed = call(ctx, told, taken.serial);
         }
         any = true;
@@ -380,9 +402,10 @@ pub(super) fn send(ctx: &mut Context, mut held: Held) {
             .is_none_or(|h| h.in_hook.is_some_and(|hook| hook.tid == tid));
         let taken = next.then(|| {
             held.in_hook = Some(InHook { tid, sp: u32::MAX });
+            // (Next for the hook as of now.)
+            held.since = host::host().time();
             let taken = Taken {
                 serial: held.serial,
-                called: true,
                 swallowed: false,
             };
             (taken, held.told())

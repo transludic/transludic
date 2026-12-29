@@ -161,6 +161,11 @@ pub(super) struct DinputNotify {
 }
 
 impl DinputNotify {
+    /// Input is held for a low-level hook: fire() ends its thread's wait for messages.
+    pub(super) fn wake_hook(&mut self) {
+        self.hook = true;
+    }
+
     pub(super) fn fire(self) {
         if self.kbd {
             crate::dinput::notify(crate::dinput::DeviceKind::Keyboard);
@@ -2494,10 +2499,13 @@ fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Opt
         if super::sent::waiting(thread_id) {
             continue;
         }
+        // While input is held for a hook the wait ends by itself: the next look (process) is
+        // what sees the hook's time limit run out, also from inside the hook.
+        let held = super::llkeys::holding();
         // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
         if crate::gil::deterministic() {
             let _ = crate::gil::wait_until(
-                None,
+                held.then(|| host::host().time().wrapping_add(nap_ms())),
                 || {
                     (THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq
                         || super::sent::waiting(thread_id))
@@ -2515,6 +2523,11 @@ fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Opt
                 while THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire) == seq
                     && !super::sent::waiting(thread_id)
                 {
+                    if held {
+                        let nap = std::time::Duration::from_millis(nap_ms().into());
+                        drop(THREAD_MESSAGE_POSTED.wait_timeout(queue, nap));
+                        break;
+                    }
                     queue = THREAD_MESSAGE_POSTED
                         .wait(queue)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
