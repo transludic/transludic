@@ -743,12 +743,18 @@ pub mod test_util {
     pub const CALLBACK_64: u32 = 0x1700;
     #[cfg(feature = "x64")]
     pub const SEEN_64: u32 = 0x3800;
+    /// While set, a thread in the routine at CALLBACK_64 stays there (asleep, so others run).
+    #[cfg(feature = "x64")]
+    pub static HOLD_64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(feature = "x64")]
     fn callback_64(ctx: &mut Context) -> Cont {
         let r = &ctx.cpu64.regs;
         let args = [r.rcx, r.rdx, r.r8, r.r9];
         for (k, v) in (0u32..).zip(args) {
             ctx.memory.write::<u64>(SEEN_64 + 8 * k, v);
+        }
+        while HOLD_64.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::kernel32::SleepEx(ctx, 1, false);
         }
         ctx.cpu64.regs.rax = 1;
         let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());

@@ -515,6 +515,12 @@ mod tests_mouse_params_c35;
 #[cfg(test)]
 mod tests_post_dead_thread_c36;
 #[cfg(test)]
+mod tests_post_wake;
+#[cfg(test)]
+mod tests_post_wake_more;
+#[cfg(test)]
+mod tests_post_wake_steps;
+#[cfg(test)]
 mod tests_stdctrl;
 #[cfg(test)]
 mod tests_stdctrl_class_c13;

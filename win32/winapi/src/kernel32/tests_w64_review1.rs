@@ -215,7 +215,7 @@ fn unregister_wait_ex_success_keeps_the_last_error() {
 #[cfg(feature = "x64")]
 mod x64 {
     use super::*;
-    use crate::test_util::{CALLBACK_64, SEEN_64, call_win64};
+    use crate::test_util::{CALLBACK_64, HOLD_64, SEEN_64, call_win64};
 
     const BIG: u64 = 0x1122_3344_5566_7788;
 
@@ -238,16 +238,19 @@ mod x64 {
     /// The routine (it returns 1) has no exit code to give.
     #[test]
     fn beginthread_exit_code_is_zero() {
+        use std::sync::atomic::Ordering::SeqCst;
         in_own_process(
             concat!(module_path!(), "::beginthread_exit_code_is_zero"),
             || {
                 let mut ctx = process();
                 let args = [u64::from(CALLBACK_64), 0, 0];
+                // The thread's end closes its handle, so it is held until there is a second one.
+                HOLD_64.store(true, SeqCst);
                 let h = call_win64(&mut ctx, crate::msvcrt::_beginthread_win64, &args) as u32;
                 assert_ne!(h, u32::MAX);
-                // Kept open past the thread's end, which closes its own handle.
                 let to = 0x3050;
                 assert!(DuplicateHandle(&mut ctx, SELF, h, SELF, to, 0, false, 2));
+                HOLD_64.store(false, SeqCst);
                 let h = HANDLE::from_raw(ctx.memory.read::<u32>(to));
                 assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), 0);
                 assert!(GetExitCodeThread(&mut ctx, h, Ptr::new(0x3060)));

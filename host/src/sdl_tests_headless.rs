@@ -15,5 +15,5 @@ fn headless_wait_on_another_thread_returns_a_message_that_does_nothing() {
     };
     let msg = std::thread::scope(|s| s.spawn(|| host.wait()).join())
         .expect("wait panicked (SingleThreader::get on another thread)");
-    assert!(matches!(msg, Message::ViewScroll(0, 0)));
+    assert!(matches!(msg, Some(Message::ViewScroll(0, 0))));
 }

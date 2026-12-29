@@ -98,7 +98,7 @@ fn in_the_child() {
             assert!(sdl::events::SDL_PushEvent(&mut event));
         }
     });
-    while !matches!(host.wait(), crate::Message::Quit) {}
+    while !matches!(host.wait(), Some(crate::Message::Quit)) {}
     assert_eq!(window_now(), toned, "by wait");
     key.join().unwrap();
 
