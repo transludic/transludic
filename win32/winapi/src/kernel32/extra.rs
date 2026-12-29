@@ -267,7 +267,7 @@ pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
 /// resolve_path opens. "\\?\" and "\\.\" device names and UNC names keep their prefix ("\\?\",
 /// "\\.\", "\\server\share"), ".." stopping there (Wine: dlls/ntdll/path.c get_full_path_helper,
 /// RtlPathTypeLocalDevice / RtlPathTypeUncAbsolute, and collapse_path).
-pub(crate) fn full_path(name: &str) -> String {
+pub fn full_path(name: &str) -> String {
     let s = name.replace('/', "\\");
     if let Some(rest) = s.strip_prefix("\\\\") {
         // The prefix kept: "\\?\" / "\\.\" (4 characters), or "\\server\share".

@@ -696,7 +696,7 @@ pub(super) fn proc_address(ctx: &mut Context, hModule: HMODULE, name: String) ->
         && lookup_export("msvcrt", "malloc") == Some(crt_malloc)
         && crate::is_data_export("msvcrt", &name)
     {
-        addr = crate::msvcrt::data_export(ctx, &name).unwrap_or(0);
+        addr = crate::hooks::msvcrt_data_export(ctx, &name).unwrap_or(0);
     }
     log_lookup(lookup_line(
         "GetProcAddress",

@@ -9,8 +9,17 @@ envvar = { workspace = true }
 exe = { workspace = true }
 host = { workspace = true }
 log = { workspace = true }
-runtime = { workspace = true, features = ["seg-bases"] }
+runtime = { workspace = true }
 zerocopy = { workspace = true }
+
+[features]
+# Protected-mode selector base table (runtime/seg-bases), needed when executing flat DOS
+# programs (default on for DOS program builds and `cargo test -p dos`). `tc` disables default
+# features because it only reads static DOS metadata (`DOSBOX_SEG`, `dos::services`) and runs
+# real-mode `.COM` tests, so `tc` and `winapi_facade` unify on the same `runtime` feature set
+# and share one `winapi` compilation.
+default = ["seg-bases"]
+seg-bases = ["runtime/seg-bases"]
 
 [dev-dependencies]
 # The planar (mode X) VGA tests (svc_tests/planar.rs) need the runtime's memory hook.

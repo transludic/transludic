@@ -7,7 +7,13 @@
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 
+// win32/winapi_compat: wing32/storm/starcraft.
+pub use compat_leaf::{starcraft, storm, wing32};
 pub use d3dx9::d3dx9_27;
+// win32/winapi_dsound: dsound/dsound8/dsound_propset/dsdmo (crate split X3).
+pub use dsound_leaf::{dsdmo, dsound, dsound_propset, dsound8};
+// win32/winapi_dx_legacy: dinput/dinput7/dinput8/dplayx/shelllink (crate split X2).
+pub use dx_legacy::{dinput, dinput7, dinput8, dplayx, shelllink};
 // win32/winapi_misc: the small leaf DLLs (crate split X1).
 pub use misc::{
     avifil32, avrt, bcrypt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep,
@@ -16,9 +22,52 @@ pub use misc::{
     shlwapi_stream, tapi32, urlmon, uxtheme, version, winhttp, wininet, winspool, wintrust,
     wmvcore, wnaspi32, wtsapi32, x3daudio1_1, xinput1_3, xinput1_4,
 };
+// win32/winapi_msvcrt: msvcrt (crate split X5).
+pub use msvcrt_leaf::msvcrt;
 #[cfg(all(feature = "vulkan", not(target_family = "wasm")))]
 pub use vulkan_1;
+// win32/winapi_winmm: winmm (crate split X5).
 pub use winapi_core::*;
+pub use winmm_leaf::winmm;
+
+/// Register hooks and COM class factories owned by split-out leaf crates.
+/// Called once before any guest code runs (`program::run`, `load`, `load_x64`) and by facade tests.
+pub fn install_leaf_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        compat_leaf::register_hooks();
+        dsound_leaf::register_hooks();
+        dx_legacy::register_hooks();
+        msvcrt_leaf::register_hooks();
+        winmm_leaf::register_hooks();
+    });
+}
+
+/// Program loader/runner: installs leaf-crate hooks before delegating to the core.
+pub mod program {
+    pub use winapi_core::program::*;
+
+    pub fn run(
+        exe: &'static runtime::ModuleData,
+        dlls: &[&'static runtime::ModuleData],
+        builtins: runtime::CodeMap<runtime::ContFn>,
+        register: fn(),
+    ) {
+        crate::install_leaf_hooks();
+        winapi_core::program::run(exe, dlls, builtins, register);
+    }
+}
+
+pub fn load(exe: &runtime::EXEData) -> runtime::Context {
+    install_leaf_hooks();
+    winapi_core::load(exe)
+}
+
+#[cfg(feature = "x64")]
+pub fn load_x64(exe: &runtime::EXEData) -> runtime::Context {
+    install_leaf_hooks();
+    winapi_core::load_x64(exe)
+}
 
 /// Whether a builtin ("dll::func") is one that a 32-bit program must not find: functions only
 /// 64-bit Windows exports (WIN64_ONLY), and vulkan-1's, which have 64-bit entries only.
@@ -725,13 +774,106 @@ mod wtrace_replay {
             include_str!("../../winapi/tests/wtrace/comctl32.json"),
         );
     }
+
+    /// The winmm fixture: winmm is winapi_winmm's, not in the core's table.
+    #[test]
+    fn winmm() {
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::winmm"),
+            "winmm",
+            include_str!("../../winapi/tests/wtrace/winmm.json"),
+        );
+    }
+
+    /// The msvcrt fixture: msvcrt is winapi_msvcrt's, not in the core's table.
+    #[test]
+    fn msvcrt() {
+        crate::install_leaf_hooks();
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::msvcrt"),
+            "msvcrt",
+            include_str!("../../winapi/tests/wtrace/msvcrt.json"),
+        );
+    }
 }
 
 #[cfg(test)]
-#[allow(hidden_glob_reexports)]
-mod dsound {
-    pub use winapi_core::dsound::*;
+mod no_guest_write_tests;
 
+#[cfg(test)]
+mod do_nothing_logged_facade_tests {
+    /// Logged by the wrapper as the program calls them (spanning core + leaf crates).
+    #[test]
+    fn the_wrapper_logs_them() {
+        use crate::stub_kind::{IGNORES, IGNORES_FAILS, name};
+        let silent: Vec<_> = [
+            "d3d6::IDirect3DDevice3::BeginIndexed",
+            "d3d6::IDirect3DDevice3::End",
+            "d3d6::IDirect3DDevice3::Index",
+            "d3d6::IDirect3DDevice3::Vertex",
+            "d3d6::IDirect3DViewport3::NextLight",
+            "d3d6::IDirect3DViewport3::TransformVertices",
+            "d3d6::IDirectDrawClipper::GetClipList",
+            "d3d6::IDirectDrawClipper::SetClipList",
+            "d3d9::IDirect3DVolumeTexture9::GenerateMipSubLevels",
+            "imm32::ImmGetCandidateListA",
+            "imm32::ImmGetCandidateListW",
+            "imm32::ImmGetCompositionStringA",
+            "imm32::ImmGetCompositionStringW",
+            "imm32::ImmGetIMEFileNameA",
+            "user32::DrawEdge",
+            "user32::DrawIcon",
+            "winmm::midiInAddBuffer",
+            "winmm::midiInClose",
+            "winmm::midiInMessage",
+            "winmm::midiInPrepareHeader",
+            "winmm::midiInReset",
+            "winmm::midiInStart",
+            "winmm::midiInStop",
+            "winmm::midiInUnprepareHeader",
+            "winmm::midiOutClose",
+            "winmm::midiOutLongMsg",
+            "winmm::midiOutPrepareHeader",
+            "winmm::midiOutReset",
+            "winmm::midiOutShortMsg",
+            "winmm::midiOutUnprepareHeader",
+            "winmm::mixerClose",
+        ]
+        .into_iter()
+        .map(|f| (f, crate::export_kind(f).map(name)))
+        .filter(|(_, k)| ![Some(name(IGNORES)), Some(name(IGNORES_FAILS))].contains(k))
+        .collect();
+        assert!(silent.is_empty(), "not logged by the wrapper: {silent:?}");
+    }
+
+    /// Direct3D 8's SetCursorPosition logs itself via faked! (moved from winmm's test).
+    #[test]
+    fn d3d8_set_cursor_position_logs_itself() {
+        winapi_core::test_util::in_own_process(
+            concat!(module_path!(), "::d3d8_set_cursor_position_logs_itself"),
+            || {
+                let mut ctx = winapi_core::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                let r = crate::d3d8::IDirect3DDevice8::SetCursorPosition(&mut ctx, 0, 1, 1, 0);
+                assert_eq!(r, 0);
+                let hits: u64 = crate::faked::snapshot()
+                    .iter()
+                    .filter(|(_, _, what, _)| what.starts_with("SetCursorPosition:"))
+                    .map(|(.., n)| *n)
+                    .sum();
+                assert_eq!(hits, 1);
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod nolock_audio_tests;
+
+#[cfg(test)]
+mod dsound_facade_tests {
     mod dsound_fix_tests {
         /// The import sweep's gpa:DirectSoundCreate (Bink asks dsound for it with GetProcAddress): it is
         /// one of dsound's dynamic exports, and that name is an implemented builtin.
@@ -768,6 +910,408 @@ mod dsound {
                     "missing builtin {key}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod leaf_integration_tests {
+    /// Every class in `ole32::CLASS_DLLS` (core and leaf crates alike) refuses cleanly with
+    /// REGDB_E_CLASSNOTREG when its layout did not opt in, and succeeds once its methods are
+    /// registered.
+    #[test]
+    fn ole32_classes_without_layout_opt_in() {
+        winapi_core::test_util::in_own_process(
+            concat!(module_path!(), "::ole32_classes_without_layout_opt_in"),
+            || {
+                crate::install_leaf_hooks();
+                let mut ctx = winapi_core::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                let ifaces = |dll: &str| -> &[&[&str]] {
+                    match dll {
+                        "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
+                        "dxdiagn" => &[
+                            crate::dxdiagn::IDxDiagProvider::EXPORTS,
+                            crate::dxdiagn::IDxDiagContainer::EXPORTS,
+                        ],
+                        "dplayx" => &[
+                            crate::dplayx::IDirectPlay::EXPORTS,
+                            crate::dplayx::IDirectPlay2A::EXPORTS,
+                            crate::dplayx::IDirectPlay2::EXPORTS,
+                            crate::dplayx::IDirectPlay3A::EXPORTS,
+                            crate::dplayx::IDirectPlay3::EXPORTS,
+                            crate::dplayx::IDirectPlay4A::EXPORTS,
+                            crate::dplayx::IDirectPlay4::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
+                        ],
+                        "ddraw" => &[
+                            crate::ddraw::IDirectDraw::EXPORTS,
+                            crate::ddraw::IDirectDraw2::EXPORTS,
+                            crate::ddraw::IDirectDraw4::EXPORTS,
+                            crate::ddraw::IDirectDraw7::EXPORTS,
+                            crate::ddraw::IDirectDrawClipper::EXPORTS,
+                        ],
+                        "shelllink" => &[
+                            crate::shelllink::IShellLinkA::EXPORTS,
+                            crate::shelllink::IShellLinkW::EXPORTS,
+                            crate::shelllink::IPersistFile::EXPORTS,
+                        ],
+                        "wbemprox" => &[
+                            crate::wbemprox::IWbemLocator::EXPORTS,
+                            crate::wbemprox::IWbemServices::EXPORTS,
+                            crate::wbemprox::IEnumWbemClassObject::EXPORTS,
+                            crate::wbemprox::IWbemClassObject::EXPORTS,
+                        ],
+                        _ => panic!("{dll}: add its interfaces to this test"),
+                    }
+                };
+                let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
+                let write_guid = |ctx: &mut runtime::Context, at: u32, g: u128| {
+                    ctx.memory.write::<u32>(at, (g >> 96) as u32);
+                    ctx.memory.write::<u16>(at + 4, (g >> 80) as u16);
+                    ctx.memory.write::<u16>(at + 6, (g >> 64) as u16);
+                    ctx.memory
+                        .write::<[u8; 8]>(at + 8, (g as u64).to_be_bytes());
+                };
+                write_guid(&mut ctx, riid, 0x00000000_0000_0000_c000_000000000046);
+                for &(name, g, _) in crate::ole32::CLASS_DLLS {
+                    write_guid(&mut ctx, clsid, g);
+                    ctx.memory.write::<u32>(ppv, 0xdead);
+                    assert_eq!(
+                        crate::ole32::CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        crate::com::REGDB_E_CLASSNOTREG,
+                        "{name} without layout opt-in"
+                    );
+                    assert_eq!(ctx.memory.read::<u32>(ppv), 0, "{name} cleared *ppv");
+                }
+                let mut addr = 0x100u32;
+                for &(_, _, dll) in crate::ole32::CLASS_DLLS {
+                    for methods in ifaces(dll) {
+                        for m in *methods {
+                            crate::kernel32::register_export(dll, m, addr);
+                            addr += 1;
+                        }
+                    }
+                }
+                for &(name, g, _) in crate::ole32::CLASS_DLLS {
+                    write_guid(&mut ctx, clsid, g);
+                    ctx.memory.write::<u32>(ppv, 0);
+                    assert_eq!(
+                        crate::ole32::CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        0,
+                        "{name} with layout opt-in"
+                    );
+                    assert_ne!(ctx.memory.read::<u32>(ppv), 0, "{name} wrote object");
+                }
+            },
+        );
+    }
+
+    /// DirectInput do-nothing stubs moved to `winapi_dx_legacy` remain classified in the facade's
+    /// EXPORT_KINDS table.
+    #[test]
+    fn dinput_wrapper_logs_do_nothing() {
+        use crate::stub_kind::{IGNORES, IGNORES_FAILS, name};
+        for f in [
+            "dinput::IDirectInput::EnumDevices",
+            "dinput::IDirectInput::GetDeviceStatus",
+        ] {
+            let kind = crate::export_kind(f).map(name);
+            assert!(
+                [Some(name(IGNORES)), Some(name(IGNORES_FAILS))].contains(&kind),
+                "{f}: unexpected export_kind {kind:?}"
+            );
+        }
+    }
+
+    fn run_h101_flip_timer_ddraw_test(parallel: bool) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, Ordering},
+        };
+        use std::time::Duration;
+        use winapi_core::ddraw::ddraw::DirectDrawCreate_stdcall;
+        use winapi_core::ddraw::types::DD;
+        use winapi_core::ddraw::{IDirectDraw, IDirectDrawSurface};
+        use winapi_core::test_util::{CALLBACK_5, ON_CALLBACK, context, push_call};
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(15));
+            eprintln!("H101 test deadlocked (parallel={parallel})");
+            std::process::exit(3);
+        });
+
+        crate::install_leaf_hooks();
+
+        let call_stdcall = |ctx: &mut runtime::Context,
+                            stack: u32,
+                            f: fn(&mut runtime::Context) -> runtime::Cont,
+                            args: &[u32]|
+         -> u32 {
+            ctx.cpu.regs.esp = stack;
+            push_call(ctx, args);
+            f(ctx);
+            assert_eq!(ctx.cpu.regs.esp, stack);
+            ctx.cpu.regs.eax
+        };
+
+        let mut mem = runtime::Memory::leak_new(32 << 20);
+        mem.null_page = false;
+        crate::kernel32::init_state(0, 0..0);
+        {
+            let mut m = crate::kernel32::mappings();
+            m.set_limit(32 << 20);
+            m.reserve(runtime::Mapping {
+                desc: "test low".into(),
+                addr: 0,
+                size: 0x20_0000,
+                section: false,
+            });
+        }
+        let process_heap = crate::heap::Heap::create("process heap", 0x10_0000, 0x10_0000);
+        crate::kernel32::lock().process_heap = process_heap;
+        for i in 1u32..=6 {
+            let teb = i * 0x1000;
+            mem.write::<u32>(teb + 0x18, teb);
+            mem.write::<u32>(teb + 0x24, i);
+        }
+        unsafe {
+            crate::ddraw::IDirectDraw::VTABLE = 0x8100;
+            crate::ddraw::IDirectDrawSurface::VTABLE = 0x8110;
+            crate::dsound::IDirectSound::VTABLE = 0x8300;
+            crate::dsound::IDirectSoundBuffer::VTABLE = 0x8304;
+        }
+        crate::gil::install();
+        assert_eq!(crate::gil::parallel(), parallel);
+
+        let mut ctx = context();
+        ctx.memory = mem.unsafe_clone();
+        ctx.thread_id = 1;
+        ctx.cpu.regs.fs_base = 0x1000;
+
+        let hwnd = crate::user32::create_host_window("h101", 640, 480).to_raw();
+        assert_eq!(
+            call_stdcall(
+                &mut ctx,
+                0x18000,
+                DirectDrawCreate_stdcall,
+                &[0, 0x19000, 0]
+            ),
+            DD::OK as u32
+        );
+        let dd = ctx.memory.read::<u32>(0x19000);
+        assert_ne!(dd, 0);
+        assert_eq!(
+            call_stdcall(
+                &mut ctx,
+                0x18000,
+                IDirectDraw::SetCooperativeLevel_stdcall,
+                &[dd, hwnd, 0x10 | 0x1]
+            ),
+            DD::OK as u32
+        );
+        let desc = 0x30100u32;
+        let out = 0x30200u32;
+        ctx.memory[desc..][..108].fill(0);
+        ctx.memory.write::<u32>(desc, 108);
+        ctx.memory.write::<u32>(desc + 4, 0x1 | 0x20);
+        ctx.memory.write::<u32>(desc + 20, 1);
+        ctx.memory.write::<u32>(desc + 104, 0x200 | 0x8 | 0x10);
+        assert_eq!(
+            call_stdcall(
+                &mut ctx,
+                0x18000,
+                IDirectDraw::CreateSurface_stdcall,
+                &[dd, desc, out, 0]
+            ),
+            DD::OK as u32
+        );
+        let primary = ctx.memory.read::<u32>(out);
+        assert_ne!(primary, 0);
+
+        let ds_out = 0x30300u32;
+        assert_eq!(crate::dsound::DirectSoundCreate(&mut ctx, 0, ds_out, 0), 0);
+        let ds = ctx.memory.read::<u32>(ds_out);
+        assert_ne!(ds, 0);
+        let wf = 0x30400u32;
+        let fmt: [u16; 9] = [1, 1, 0x5622, 0, 0xac44, 0, 2, 16, 0];
+        for (i, v) in fmt.iter().enumerate() {
+            ctx.memory.write::<u16>(wf + 2 * i as u32, *v);
+        }
+        let dsdesc = 0x30440u32;
+        ctx.memory
+            .write::<[u32; 9]>(dsdesc, [36, 0, 4800, 0, wf, 0, 0, 0, 0]);
+        let buf_out = 0x30480u32;
+        assert_eq!(
+            crate::dsound::IDirectSound::CreateSoundBuffer(&mut ctx, ds, dsdesc, buf_out, 0),
+            0
+        );
+        let buf = ctx.memory.read::<u32>(buf_out);
+        assert_eq!(
+            crate::dsound::IDirectSoundBuffer::Play(&mut ctx, buf, 0, 0, 1),
+            0
+        );
+
+        let ev_in_cb = crate::kernel32::CreateEventA(
+            &mut ctx,
+            crate::Ptr::new(0),
+            true,
+            false,
+            crate::Ptr::new(0),
+        );
+        let ev_ddraw_done = crate::kernel32::CreateEventA(
+            &mut ctx,
+            crate::Ptr::new(0),
+            true,
+            false,
+            crate::Ptr::new(0),
+        );
+        assert_ne!(ev_in_cb.to_raw(), 0);
+        assert_ne!(ev_ddraw_done.to_raw(), 0);
+
+        let timer_id = crate::winmm::timeSetEvent(&mut ctx, 1, 0, CALLBACK_5, 0, 1);
+        assert_ne!(timer_id, 0);
+
+        let tick_count = Arc::new(AtomicU32::new(0));
+        let flip_cb_ran = Arc::new(AtomicBool::new(false));
+        let tc = tick_count.clone();
+        let fcr = flip_cb_ran.clone();
+        ON_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |cb_ctx, _addr, _args| {
+                let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    crate::winmm::mark_audio_timer();
+                } else if n == 2 {
+                    assert!(crate::kernel32::SetEvent(cb_ctx, ev_in_cb));
+                    let w = crate::kernel32::WaitForSingleObject(cb_ctx, ev_ddraw_done, 5000);
+                    assert_eq!(w, 0, "timer callback timed out waiting for Thread 2 ddraw");
+                    fcr.store(true, Ordering::SeqCst);
+                }
+            }));
+        });
+
+        while tick_count.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+            crate::winmm::run_timers(&mut ctx);
+        }
+
+        let ticket = crate::gil::thread_created();
+        let wmem = mem.unsafe_clone();
+        let worker_ok = Arc::new(AtomicBool::new(false));
+        let wok = worker_ok.clone();
+        let worker = std::thread::spawn(move || {
+            crate::gil::thread_body(ticket, || {
+                crate::gil::as_guest(|| {
+                    let mut wctx = context();
+                    wctx.memory = wmem;
+                    wctx.thread_id = 2;
+                    wctx.cpu.regs.fs_base = 0x2000;
+                    let sp = 0x24000u32;
+                    let caps = 0x38000u32;
+                    wctx.memory[caps..][..380].fill(0);
+                    wctx.memory.write::<u32>(caps, 380);
+
+                    let w = crate::kernel32::WaitForSingleObject(&mut wctx, ev_in_cb, 5000);
+                    assert_eq!(w, 0, "Thread 2 timed out waiting for Flip timer callback");
+
+                    let hr =
+                        call_stdcall(&mut wctx, sp, IDirectDraw::GetCaps_stdcall, &[dd, caps, 0]);
+                    assert_eq!(hr, DD::OK as u32);
+                    wok.store(true, Ordering::SeqCst);
+                    assert!(crate::kernel32::SetEvent(&mut wctx, ev_ddraw_done));
+                });
+            });
+        });
+
+        crate::gil::as_guest(|| {
+            let hr = call_stdcall(
+                &mut ctx,
+                0x18000,
+                IDirectDrawSurface::Flip_stdcall,
+                &[primary, 0, 1],
+            );
+            assert_eq!(hr, DD::OK as u32);
+            assert!(
+                flip_cb_ran.load(Ordering::SeqCst),
+                "Flip must have pumped dsound and run the audio timer callback"
+            );
+
+            if parallel {
+                worker.join().unwrap();
+            } else {
+                crate::gil::blocking(|| worker.join().unwrap());
+            }
+        });
+        assert!(worker_ok.load(Ordering::SeqCst));
+
+        ON_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+        let _ = crate::winmm::timeKillEvent(&mut ctx, timer_id);
+        let _ = call_stdcall(
+            &mut ctx,
+            0x18000,
+            IDirectDrawSurface::Release_stdcall,
+            &[primary],
+        );
+        let _ = call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]);
+    }
+
+    #[test]
+    fn h101_flip_dsound_pump_timer_callback_releases_api_lock_parallel() {
+        winapi_core::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h101_flip_dsound_pump_timer_callback_releases_api_lock_parallel"
+            ),
+            &[
+                ("THESEUS_THREADS", "parallel"),
+                ("THESEUS_STRICT_LOCKS", "1"),
+            ],
+            || run_h101_flip_timer_ddraw_test(true),
+        );
+    }
+
+    #[test]
+    fn h101_flip_dsound_pump_timer_callback_releases_api_lock_turns() {
+        winapi_core::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h101_flip_dsound_pump_timer_callback_releases_api_lock_turns"
+            ),
+            &[("THESEUS_THREADS", "turn"), ("THESEUS_STRICT_LOCKS", "1")],
+            || run_h101_flip_timer_ddraw_test(false),
+        );
+    }
+}
+
+#[cfg(test)]
+mod msvcrt_facade_tests {
+    /// Each mangled msvcrt export is listed in EXPORT_KINDS (moved from batch5_tests).
+    #[test]
+    fn mangled_exports_are_listed() {
+        for (_, rust) in crate::msvcrt::MANGLED_EXPORTS {
+            assert!(
+                crate::export_kind(&format!("msvcrt::{rust}")).is_some(),
+                "no builtin msvcrt::{rust}"
+            );
+        }
+        assert!(crate::export_kind("msvcrt::_CxxThrowException").is_some());
+    }
+
+    /// Locale version exports are listed in EXPORT_KINDS (moved from batch8_tests).
+    #[test]
+    fn locale_exports_are_listed() {
+        for n in [
+            "_get_current_locale",
+            "_free_locale",
+            "__get_current_locale",
+            "__free_locale",
+            "___lc_handle_func",
+            "__lconv_init",
+            "localeconv",
+        ] {
+            assert!(crate::export_kind(&format!("msvcrt::{n}")).is_some(), "{n}");
         }
     }
 }

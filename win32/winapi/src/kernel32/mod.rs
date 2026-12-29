@@ -64,7 +64,7 @@ mod nls;
 pub mod osversion;
 #[cfg(feature = "x64")]
 mod peb64;
-pub(crate) mod pipe;
+pub mod pipe;
 mod process;
 mod profile_wine;
 mod query_imports;
@@ -306,11 +306,7 @@ mod tests_find_file_times;
 #[cfg(test)]
 mod tests_flush_view;
 #[cfg(test)]
-mod tests_format_eaten;
-#[cfg(test)]
 mod tests_format_sysmsg;
-#[cfg(test)]
-mod tests_format_wide;
 #[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]

@@ -2122,7 +2122,7 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     if !texture {
         #[cfg(test)]
         FLIP_PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::ddraw::without_api_lock(|| crate::dsound::pump(ctx));
+        crate::ddraw::without_api_lock(|| crate::hooks::dsound_pump(ctx));
     }
     DD::OK
 }

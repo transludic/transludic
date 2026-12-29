@@ -301,7 +301,7 @@ fn build_tree(ctx: &mut Context) -> Vec<Node> {
 /// DxDiag_DirectSound: DxDiag_SoundDevices with the one playback device DirectSoundEnumerate
 /// reports, and an empty DxDiag_SoundCaptureDevices.
 fn sound_tree(tree: &mut Vec<Node>, node: usize) {
-    let module = crate::dsound::DEVICE_MODULE;
+    let module = crate::hooks::AUDIO_DEVICE_MODULE;
     // dsound_enum: szDriverName is the module after its last '\' or '/'.
     let driver_name = module.rsplit(['\\', '/']).next().unwrap_or(module);
     let devices = add(tree, node, "DxDiag_SoundDevices", vec![]);
@@ -313,9 +313,9 @@ fn sound_tree(tree: &mut Vec<Node>, node: usize) {
         vec![
             (
                 "szGuidDeviceID",
-                Value::Bstr(guid_text(&crate::dsound::PLAYBACK_DEVICE)),
+                Value::Bstr(guid_text(&crate::hooks::AUDIO_PLAYBACK_DEVICE)),
             ),
-            ("szDescription", b(crate::dsound::DEVICE_NAME)),
+            ("szDescription", b(crate::hooks::AUDIO_DEVICE_NAME)),
             ("szDriverPath", b(module)),
             ("szDriverName", b(driver_name)),
             // Wine: dlls/winepulse.drv/pulse.c get_device_path (no bus: ROOT\MEDIA\%04u)
@@ -825,7 +825,7 @@ mod tests {
             assert_eq!(IDxDiagContainer::GetProp(&mut ctx, dev, prop, var), S_OK);
             assert_eq!(ctx.memory.read::<u16>(var), VT_BSTR);
             let guid = read_wide(&ctx, ctx.memory.read::<u32>(var + 8));
-            assert_eq!(guid, guid_text(&crate::dsound::PLAYBACK_DEVICE));
+            assert_eq!(guid, guid_text(&crate::hooks::AUDIO_PLAYBACK_DEVICE));
             assert_eq!(guid.len(), 36);
             let prop = wide(&mut ctx, 0x3300, "szDescription");
             assert_eq!(IDxDiagContainer::GetProp(&mut ctx, dev, prop, var), S_OK);

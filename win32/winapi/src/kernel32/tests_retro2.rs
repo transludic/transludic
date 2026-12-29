@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::Ptr;
-use crate::test_util::{CALLBACK_A, context, in_own_process};
+use crate::test_util::{context, in_own_process};
 
 /// `s` (with its NUL) at `addr`.
 fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
@@ -18,42 +18,7 @@ fn own_dir(tag: &str) -> std::path::PathBuf {
     super::test_tmpdir::fresh_dir(&format!("winapi-k32retro2-{tag}"))
 }
 
-/// This process's CPU time (user + system) in clock ticks, from /proc/self/stat.
-fn cpu_ticks() -> u64 {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-    // Fields after the command's closing parenthesis: state is field 3, utime 14, stime 15.
-    let rest = &stat[stat.rfind(')').unwrap() + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
-}
-
-// provenance: clean (expected behaviour: Microsoft's Sleep docs, INFINITE "the thread never
-// wakes"; a waiting thread uses no processor time (Wine: NtDelayExecution blocks))
-/// Sleep(INFINITE) while a winmm timer is due that this thread can't run (another thread's pass
-/// holds the timers) waits instead of spinning with the turn held.
-#[test]
-fn sleep_infinite_beside_a_held_timer_pass_does_not_spin() {
-    in_own_process(
-        concat!(
-            module_path!(),
-            "::sleep_infinite_beside_a_held_timer_pass_does_not_spin"
-        ),
-        || {
-            let _ctx = context();
-            crate::winmm::hold_pass_with_a_due_timer(99, CALLBACK_A);
-            std::thread::spawn(|| {
-                let mut ctx = context();
-                Sleep(&mut ctx, 0xffff_ffff);
-            });
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let before = cpu_ticks();
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            let used = cpu_ticks() - before;
-            // A spinning loop takes ~60 ticks (100 Hz) of these 600 ms; a waiting one ~0.
-            assert!(used < 20, "Sleep(INFINITE) used {used} ticks in 600 ms");
-        },
-    );
-}
+// sleep_infinite_beside_a_held_timer_pass_does_not_spin moved to win32/winapi_winmm/src/lib.rs.
 
 // provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c GetPrivateProfileStringA
 // converts into len - 1 bytes with WideCharToMultiByte and stores the NUL at buffer[ret])
@@ -128,48 +93,7 @@ fn search_handles_are_not_duplicated() {
     );
 }
 
-// provenance: clean (expected behaviour: Microsoft's DuplicateHandle docs, "the object is not
-// destroyed until each handle is closed"; the CRT's _close closes the descriptor's handle only)
-/// A file whose OS handle was duplicated survives the CRT's _close of its descriptor; the
-/// duplicate then closes once, and a close past it fails.
-#[test]
-fn crt_close_counts_duplicates() {
-    in_own_process(
-        concat!(module_path!(), "::crt_close_counts_duplicates"),
-        || {
-            let mut ctx = context();
-            let _dir = own_dir("dupcrt");
-            init_state(0x40_0000, 0..0);
-            // The CRT's descriptor table lives on the process heap.
-            lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
-            let me = GetCurrentProcess(&mut ctx);
-            put_a(&mut ctx, 0x2400, b"c.txt\0");
-            let fd = crate::msvcrt::_open(&mut ctx, 0x2400, 0x0102, 0x180); // O_RDWR|O_CREAT
-            assert!(fd >= 0);
-            let os = crate::msvcrt::_get_osfhandle(&mut ctx, fd);
-            assert!(DuplicateHandle(&mut ctx, me, os, me, 0x2500, 0, false, 2));
-            let dup = ctx.memory.read::<u32>(0x2500);
-            assert_ne!(dup, os);
-            assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
-            put_a(&mut ctx, 0x2600, b"z");
-            assert_ne!(
-                WriteFile(
-                    &mut ctx,
-                    dup,
-                    Ptr::new(0x2600),
-                    1,
-                    Ptr::new(0x2700),
-                    Ptr::new(0)
-                ),
-                0
-            );
-            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
-            set_last_error(0xdeadbeef);
-            assert!(!CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
-            assert_eq!(last_error(), 6);
-        },
-    );
-}
+// (crt_close_counts_duplicates moved to win32/winapi_msvcrt/src/kernel32_msvcrt_tests.rs)
 
 /// A C: root with `sub\a\` and `top.txt`, and a CD-ROM D: (`CD1\` with `disc.txt` and `DATA\`),
 /// made the current directory before kernel32 looks at it.
@@ -315,62 +239,7 @@ fn cd_at_the_c_root_keeps_c_listings() {
     );
 }
 
-// provenance: clean (expected behaviour: Windows runs winmm timer callbacks on one timer
-// thread, one at a time, so a second thread can't run them while one does)
-/// run_timers says whether this thread ran the due timers: not while another thread's pass
-/// holds them (Sleep(INFINITE) then sleeps a millisecond instead of spinning), yes otherwise.
-#[test]
-fn run_timers_reports_a_held_pass() {
-    in_own_process(
-        concat!(module_path!(), "::run_timers_reports_a_held_pass"),
-        || {
-            let mut ctx = context();
-            crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
-            assert!(!crate::winmm::run_timers(&mut ctx));
-            crate::winmm::thread_exiting(99);
-            // The pass free: this thread runs the due timer (CALLBACK_A).
-            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
-            let seen = ran.clone();
-            crate::test_util::ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(move |_, addr, _| {
-                    seen.set(seen.get() || addr == CALLBACK_A)
-                }))
-            });
-            assert!(crate::winmm::run_timers(&mut ctx));
-            assert!(ran.get(), "the due timer's callback ran");
-        },
-    );
-}
-
-// provenance: clean (expected behaviour: Windows runs a due timeSetEvent callback while the
-// program's thread sleeps forever)
-/// Sleep(INFINITE) runs a timer that is due when this thread can take the pass. Sleep never
-/// returns, so the callback ends the child test with the panic it expects; the parent, seeing
-/// the child pass, panics the same way (a child whose Sleep returned fails: "did not panic").
-#[test]
-#[should_panic(expected = "the due timer ran during Sleep(INFINITE)")]
-fn sleep_infinite_runs_a_due_timer() {
-    let out = crate::test_util::in_own_process_output(
-        concat!(module_path!(), "::sleep_infinite_runs_a_due_timer"),
-        || {
-            let mut ctx = context();
-            crate::winmm::hold_pass_with_a_due_timer(99, CALLBACK_A);
-            crate::winmm::thread_exiting(99);
-            crate::test_util::ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(|_, addr, _| {
-                    if addr == CALLBACK_A {
-                        panic!("the due timer ran during Sleep(INFINITE)");
-                    }
-                }))
-            });
-            Sleep(&mut ctx, 0xffff_ffff);
-        },
-    );
-    // The parent (the child's output is empty): its child panicked as expected.
-    if !out.is_empty() {
-        panic!("the due timer ran during Sleep(INFINITE)");
-    }
-}
+// run_timers_reports_a_held_pass and sleep_infinite_runs_a_due_timer moved to win32/winapi_winmm/src/lib.rs.
 
 // provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c GetPrivateProfileIntA
 // converts the names with the ANSI code page (Windows-1252) as it reads the file)

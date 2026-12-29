@@ -458,7 +458,8 @@ pub use wnd::*;
 // The exports with pointer-sized values are wide.rs's. The plain functions of the same names,
 // which take u32 and are what code inside winapi calls, stay where they were.
 mod wide;
-pub(crate) use wide::call_whole;
+// Also for the split-out crates (dinput8).
+pub use wide::call_whole;
 #[cfg(feature = "x64")]
 pub use wide::{
     AppendMenuA_CUT64, AppendMenuA_win64, AppendMenuW_CUT64, AppendMenuW_win64, BeginPaint_CUT64,

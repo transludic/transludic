@@ -716,10 +716,8 @@ pub fn run(
         .filter(|m| !runtime::split_image_pending(m.base))
         .collect();
     crate::interp::register_modules(&ctx.memory, &placed);
-    // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
-    crate::storm::install(&ctx);
-    // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
-    crate::starcraft::install(&ctx);
+    // Game-specific shims (storm.rs, starcraft.rs), registered by winapi_compat.
+    crate::hooks::run_game_shims(&ctx);
     ctx.cpu.regs = regs;
     #[cfg(feature = "x64")]
     {

@@ -10,8 +10,8 @@ log = { workspace = true }
 num-traits = { version = "0.2.19", default-features = false }
 widestring = { workspace = true }
 zerocopy = { workspace = true }
-# The interpreter fallback: decoder only.
-iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
+# The interpreter fallback (workspace feature set shared with tc to avoid rebuilding runtime/winapi).
+iced-x86 = { workspace = true }
 
 # These optional dependencies are used by an external project that
 # reuses some of this code in a web context.

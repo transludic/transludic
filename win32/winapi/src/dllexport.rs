@@ -305,6 +305,7 @@ impl<T: TryFrom<u32>> FromABIParam for Result<T, u32> {
     }
 }
 
+#[macro_export]
 macro_rules! win32flags {
     (pub struct $name:ident $body:tt) => {
         #[derive(
@@ -330,7 +331,7 @@ macro_rules! win32flags {
         // type's first such call logged with its bits, every one counted as a "flag" fake), never
         // a panic (issue 1600: HeapAlloc's dwFlags 0xd08 from Wine's kernel32 heap.c test).
         // Wine: dlls/ntdll/heap.c heap_get_flags masks HeapAlloc's flags to the ones it handles.
-        impl crate::FromABIParam for $name {
+        impl $crate::FromABIParam for $name {
             fn from_abi(val: u32) -> Self {
                 let flags = $name::from_bits_truncate(val);
                 if flags.bits() != val {
@@ -345,7 +346,7 @@ macro_rules! win32flags {
                             val
                         );
                     }
-                    crate::faked::faked!(
+                    $crate::faked::faked!(
                         kind: "flag",
                         "flags",
                         concat!(stringify!($name), ": unknown bits ignored")
@@ -363,7 +364,7 @@ macro_rules! win32flags {
         }
     };
 }
-pub(crate) use win32flags;
+pub use crate::win32flags;
 
 #[cfg(test)]
 #[path = "dllexport_ptr_tests.rs"]

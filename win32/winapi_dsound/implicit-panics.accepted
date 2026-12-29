@@ -1,0 +1,73 @@
+# Implicit-panic gate: accepted findings for win32/winapi_dsound (audit-implicit-panics.sh).
+# Moved with dsound.rs, dsound8.rs, and resample.rs from win32/winapi/implicit-panics.accepted.
+dsound.rs::Buffer::frame_at::arith::(mem[base+1]asi32-128) 1
+dsound.rs::Buffer::frame_at::arith::(mem[base]asi32-128) 1
+dsound.rs::Buffer::frame_at::arith::base+2 1
+dsound.rs::Buffer::frame_at::arith::self.addr+index*self.format.frame_bytes() 1
+dsound.rs::Buffer::frame_count::div::(self.size/self.format.frame_bytes()) 1
+dsound.rs::Buffer::mix::arith::self.trace.mixed+=own.len()asu64 1
+dsound.rs::Buffer::mix::arith::self.trace.mixed_nonzero+=1 1
+dsound.rs::Buffer::mix_frames::arith::((out.len()-1)asf64*step+self.cursor.fract())asusize+filter.taps+1 1
+dsound.rs::Buffer::mix_frames::div::self.cursor%=frames 2
+dsound.rs::Buffer::mix_frames::slice::scratch[0][k..] 1
+dsound.rs::Buffer::mix_frames::slice::scratch[1][k..] 1
+dsound.rs::Buffer::positions::arith::framesasu32-1 1
+dsound.rs::Buffer::positions::arith::play*frame_bytes 1
+dsound.rs::Buffer::positions::arith::readasu32*frame_bytes 1
+dsound.rs::IDirectSoundBuffer::AddRef::arith::buffer.refs+=1 1
+dsound.rs::IDirectSoundBuffer::Lock::arith::b.trace.locks+=1 1
+dsound.rs::IDirectSoundBuffer::Play::arith::buffer.trace.plays+=1 1
+dsound.rs::IDirectSoundBuffer::Play::unwrap::state.buffers.get_mut(&this).unwrap() 1
+dsound.rs::IDirectSoundBuffer::SetCurrentPosition::arith::buffer.trace.set_pos+=1 1
+dsound.rs::IDirectSoundBuffer::SetCurrentPosition::div::(dwNewPosition/buffer.format.frame_bytes()) 1
+dsound.rs::IDirectSoundBuffer::SetCurrentPosition::div::cursor%frames 1
+dsound.rs::IDirectSoundBuffer::Stop::arith::buffer.trace.stops+=1 1
+dsound.rs::IDirectSoundBuffer::Unlock::arith::b.trace.unlocked_nonzero+=data.chunks_exact(2).filter(|c|c[0]!=0||c[1]!=0).count()asu64 1
+dsound.rs::IDirectSoundBuffer::Unlock::div::(bytes/buffer.format.frame_bytes()) 1
+dsound.rs::IDirectSoundBuffer::Unlock::index::c[0] 1
+dsound.rs::IDirectSoundBuffer::Unlock::index::c[1] 1
+dsound.rs::State::mix_chunk::arith::(frames-n) 1
+dsound.rs::State::mix_chunk::slice::mixed[..frames] 1
+dsound.rs::State::mix_chunk::slice::mixed[..n] 1
+dsound.rs::WavWrite::new::unwrap::std::fs::File::create(path).unwrap() 1
+dsound.rs::WavWrite::new::unwrap::w.write_header().unwrap() 1
+dsound.rs::WavWrite::write::unwrap::self.f.write_all(data).unwrap() 1
+dsound.rs::WavWrite::write_header::arith::fmt.channels*fmt.bits_per_sample/8 1
+dsound.rs::WavWrite::write_header::arith::fmt.sample_rate*fmt.byte_per_blockasu32 1
+dsound.rs::WaveFormat::frame_bytes::arith::(self.bits/8) 1
+dsound.rs::WaveFormat::frame_bytes::arith::self.channels*(self.bits/8).max(1) 1
+dsound.rs::Written::add::arith::self.bytes+=data.len()asu64 1
+dsound.rs::Written::add::slice::data[..data.len().min(room)] 1
+dsound.rs::bot_report::arith::host::vclock::elapsed_ns()/1_000_000 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::bot_report::index::state.buffers[&id] 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::bot_report::unwrap::RELEASED.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::bot_report::unwrap::STATE.lock().unwrap() 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::gains_3d::arith::(p.inside_cone/2) 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::gains_3d::arith::(p.outside_cone/2) 1 # dsound (bot report, play counters, DS3D; landed 2026-12-06): counters and guest buffer spans
+dsound.rs::host_queued_frames::arith::state.stream().queued_bytes()/HOST_FRAME_BYTES 1
+dsound.rs::init::unwrap::STATE.lock().unwrap() 1
+dsound.rs::note_thread::arith::stalledasu64*1000/HOST_RATEasu64 1
+dsound.rs::note_thread::index::e.1[what] 1
+dsound.rs::note_thread::index::n[what] 1
+dsound.rs::note_thread::unwrap::COUNTS.lock().unwrap() 1
+dsound.rs::ordinal9::unwrap::guid[..4].try_into().unwrap() 1
+dsound.rs::pump_with::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
+dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAME_BYTES 1
+dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
+dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
+dsound8.rs::FullDuplexUnknown::Release::index::all[pos] 1 # pos is position()'s in the same list, under the same lock
+dsound8.rs::IDirectSoundFullDuplex::Release::index::all[pos] 1 # pos is position()'s in the same list, under the same lock
+resample.rs::Filter::apply::arith::(r+1)*self.taps 1
+resample.rs::Filter::apply::arith::r*self.taps 1
+resample.rs::Filter::apply::slice::self.table[(r+1)*self.taps..][..self.taps] 1
+resample.rs::Filter::apply::slice::self.table[r*self.taps..][..self.taps] 1
+resample.rs::Filter::apply::slice::src[..self.taps] 1
+resample.rs::Filter::before::arith::self.taps/2-1 1
+resample.rs::Filter::design::arith::(ROWS+1)*taps 1
+resample.rs::Filter::design::arith::(taps/2) 1
+resample.rs::dot::index::acc[i] 1
+resample.rs::dot::index::x[i] 1
+resample.rs::dot::index::y[i] 1
+resample.rs::history::div::stretched(32,(fromasf64/toasf64).max(1.0))/2-1 1
+resample.rs::lookahead::div::stretched(32,(fromasf64/toasf64).max(1.0))/2+1 1
+resample.rs::stretched::arith::2*((tapsasf64*stretch)/2.0).ceil()asusize 1

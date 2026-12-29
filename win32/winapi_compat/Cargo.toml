@@ -1,0 +1,29 @@
+# Game & legacy compatibility leaf crate (`wing32`, `storm`, `starcraft`), split out of
+# win32/winapi so edits here rebuild this crate instead of the core (deusex-web
+# traces/crate-split-map.md; traces/winsplit/DESIGN.md). Users depend on win32/winapi_facade,
+# which re-exports these modules as `winapi::<mod>`.
+[package]
+name = "winapi_compat"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name, as winapi_d3dx9, winapi_dsound, winapi_dx_legacy, winapi_misc,
+# winapi_msvcrt, and winapi_winmm: module_path!() stays "winapi::<mod>::...".
+name = "winapi"
+# No doctests: rustdoc would get two crates named `winapi` (E0464).
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi" }
+host = { workspace = true }
+log = { workspace = true }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+
+[dev-dependencies]
+winapi = { path = "../winapi", features = ["test-util"] }
+
+[features]
+x64 = ["winapi/x64"]
+test-util = ["winapi/test-util"]

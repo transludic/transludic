@@ -1327,36 +1327,6 @@ fn set_file_pointer_negative_seek_follows_wine() {
 
 // provenance: clean (expected behaviour: Wine dlls/msvcrt/dir.c _chdir calls SetCurrentDirectoryA,
 // so kernel32's current directory is the one _chdir set)
-/// msvcrt's _chdir changes kernel32's current directory too: after a SetCurrentDirectoryA, a
-/// _chdir is what GetCurrentDirectoryA reports and what relative names resolve against.
-#[test]
-fn push_msvcrt_chdir_moves_kernel32s_directory() {
-    in_own_process(
-        concat!(
-            module_path!(),
-            "::push_msvcrt_chdir_moves_kernel32s_directory"
-        ),
-        || {
-            let mut ctx = context();
-            init_state(0x40_0000, 0..0);
-            let dir = own_dir("pushchdir");
-            std::fs::create_dir_all(dir.join("a")).unwrap();
-            std::fs::create_dir_all(dir.join("b")).unwrap();
-            std::fs::write(dir.join("b").join("only_in_b.txt"), b"x").unwrap();
-            put_a(&mut ctx, 0x2000, b"a\0");
-            assert!(SetCurrentDirectoryA(&mut ctx, Ptr::new(0x2000)));
-            put_a(&mut ctx, 0x2100, b"..\\b\0");
-            assert_eq!(crate::msvcrt::_chdir(&mut ctx, 0x2100), 0);
-            let n = GetCurrentDirectoryA(&mut ctx, 260, Ptr::new(0x3000));
-            assert!(n > 0);
-            let cur = ctx.memory.read_str(0x3000).to_string();
-            assert!(cur.ends_with("\\b"), "{cur}");
-            put_a(&mut ctx, 0x2200, b"only_in_b.txt\0");
-            assert_ne!(GetFileAttributesA(&mut ctx, Ptr::new(0x2200)), u32::MAX);
-        },
-    );
-}
-
 // provenance: clean (expected behaviour: Wine dlls/ntdll/unix/file.c NtWriteFile/NtReadFile:
 // FILE_WRITE_TO_END_OF_FILE, FILE_USE_FILE_POINTER_POSITION, other negative offsets
 // STATUS_INVALID_PARAMETER; Microsoft's WriteFile docs: Offset and OffsetHigh 0xFFFFFFFF append)

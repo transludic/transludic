@@ -39,7 +39,7 @@ pub(crate) fn call_window(ctx: &mut Context, f: Cont, hwnd: u32, msg: u32, w: u6
 
 /// Call a callback of the program with whole arguments: a 64-bit program gets them as they are,
 /// a 32-bit one their low halves. The result is rax, or eax; a BOOL is its low 32 bits.
-pub(crate) fn call_whole<const N: usize>(ctx: &mut Context, f: Cont, args: [u64; N]) -> u64 {
+pub fn call_whole<const N: usize>(ctx: &mut Context, f: Cont, args: [u64; N]) -> u64 {
     #[cfg(feature = "x64")]
     if ctx.cpu.long_mode() {
         ctx.call_x64(f, &args);

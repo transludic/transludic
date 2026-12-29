@@ -21,7 +21,7 @@ pub fn UnDecorateSymbolName(
     flags: u32,
 ) -> u32 {
     let text = crate::guest::cstr(&ctx.memory, name)
-        .and_then(|mangled| crate::msvcrt::undname(mangled, flags));
+        .and_then(|mangled| msvcrt_leaf::msvcrt::undname(mangled, flags));
     let Some(text) = text else {
         crate::guest::bad_pointer("UnDecorateSymbolName", name);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);

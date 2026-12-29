@@ -1,0 +1,7 @@
+# Generated table of Windows COM interface and class GUIDs (`KNOWN`), split out of win32/winapi
+# so edits to winapi don't re-parse and re-check 10.6k lines of static GUID data on every rebuild
+# (deusex-web traces/crate-split-map.md §7). Re-exported by winapi as `winapi::iids`.
+[package]
+name = "win32-iids"
+version = "0.1.0"
+edition = "2024"

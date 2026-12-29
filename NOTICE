@@ -31,10 +31,6 @@ in their comments.
   win32/winapi/src/:
     advapi32.rs
     bitmap_format.rs
-    dplayx.rs
-    dsound.rs
-    dsound8.rs
-    dsound_wine.rs
     shell32.rs
     wing32.rs
   win32/winapi/src/ole32_stg/:
@@ -116,7 +112,7 @@ in their comments.
     sync.rs
     verify_version_wine.rs
     vista.rs
-  win32/winapi/src/msvcrt/:
+  win32/winapi_msvcrt/src/msvcrt/:
     cxx_eh.rs
     locale_wine.rs
     msvcr71.rs
@@ -148,10 +144,16 @@ in their comments.
     window.rs
     window_rgn.rs
     wnd.rs
-  win32/winapi/src/winmm/:
+  win32/winapi_winmm/src/winmm/:
     errtext_wine.rs (when present)
     mmio_wine.rs (when present)
     play_sound.rs
+  win32/winapi_dsound/src/:
+    dsound.rs
+    dsound8.rs
+    dsound_wine.rs
+  win32/winapi_dx_legacy/src/:
+    dplayx.rs
   win32/winapi_misc/src/:
     comdlg32.rs
     dbghelp.rs
@@ -197,14 +199,14 @@ ymfm (Aaron Giles): BSD-3-Clause, the notice in the file.
     Copyright (c) 2021, Aaron Giles
 
 FreeBSD libc: BSD-3-Clause, the notices in the files.
-  win32/winapi/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (parse_int)
+  win32/winapi_msvcrt/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (parse_int)
     Copyright (c) 1990, 1993 The Regents of the University of California
     Copyright (c) 1992, 1993 The Regents of the University of California
     Copyright (c) 2011 The FreeBSD Foundation
     Copyright (c) 2023 Dag-Erling Smørgrav
 
 Arm optimized-routines, as musl ships them: MIT, the notice in musl.rs.
-  win32/winapi/src/msvcrt/musl.rs, musl_data.rs
+  win32/winapi_msvcrt/src/msvcrt/musl.rs, musl_data.rs
     Copyright (c) 2018, Arm Limited.
 
 FAudio's F3DAudio: zlib (LICENSES/Zlib.txt, the notice in the file). This is
@@ -244,7 +246,7 @@ from it when it is built.
   win32/vk_host/vk.xml
     Copyright 2015-2024 The Khronos Group Inc.
 
-  win32/winapi/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
+  win32/winapi_msvcrt/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
 (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp), part of the LLVM
 Project, under the Apache License v2.0 with LLVM Exceptions (LICENSE, LICENSES/LLVM-exception.txt;
 https://llvm.org/LICENSE.txt). It replaced a port of Wine's undname.c.
@@ -263,4 +265,4 @@ Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), from
 (https://howardhinnant.github.io/date_algorithms.html), which says of them
 "Consider these donated to the public domain." In part:
   dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs,
-  kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs
+  kernel32/wide.rs, win32/winapi_msvcrt/src/msvcrt/time.rs

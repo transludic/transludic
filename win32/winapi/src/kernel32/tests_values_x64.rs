@@ -225,18 +225,6 @@ mod x64 {
             let h = HANDLE::from_raw(h as u32);
             assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), 0);
             assert_eq!(ctx.memory.read::<u64>(SEEN_64), BIG, "CreateThread");
-
-            let args = [0, 0, start, BIG + 1, 0, 0];
-            let h = call_win64(&mut ctx, crate::msvcrt::_beginthreadex_win64, &args);
-            assert_ne!(h, 0);
-            let h = HANDLE::from_raw(h as u32);
-            assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), 0);
-            assert_eq!(ctx.memory.read::<u64>(SEEN_64), BIG + 1, "_beginthreadex");
-
-            let args = [start, 0, BIG + 2];
-            let h = call_win64(&mut ctx, crate::msvcrt::_beginthread_win64, &args);
-            assert_ne!(h as u32, u32::MAX);
-            wait_for_argument(&mut ctx, 0, BIG + 2);
         });
     }
 
