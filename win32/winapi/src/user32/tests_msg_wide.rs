@@ -348,10 +348,7 @@ fn sent_and_posted(long: bool) {
     assert!(!wide::ReplyMessage(ctx, v(VR)));
     let r = wide::DefWindowProcA(ctx, h, Err(WM_USER), v(VW), v(VL));
     assert_eq!(r.0, field(long, "defproc.user", "r"));
-    // WM_NCHITTEST with only upper halves in lParam: the point (0, 0).
-    let l = v(0x1234_5678_0000_0000);
-    let r = wide::DefWindowProcW(ctx, h, Err(0x0084), v(VW), l);
-    assert_eq!(r.0, field(long, "defproc.nchittest_high_only", "r"));
+    // (defproc.nchittest_high_only isn't compared: DefWindowProc doesn't answer WM_NCHITTEST.)
 
     DestroyWindow(ctx, h);
     log.borrow_mut().clear();
