@@ -853,26 +853,38 @@ impl Input {
     }
 
     /// Key `vkey` went down or up (before the key state has it): whether Alt, once pressed,
-    /// was used with another key.
+    /// was used meanwhile. Ctrl going down doesn't use it, its release does.
     pub(super) fn note_alt(&mut self, vkey: u8, down: bool) {
-        if !matches!(vkey, 0x12 | 0xa4 | 0xa5) {
+        if matches!(vkey, 0x12 | 0xa4 | 0xa5) {
+            if down && !self.key_down(0x12) {
+                self.alt_used = false;
+            }
+        } else if !(down && matches!(vkey, 0x11 | 0xa2 | 0xa3)) {
             self.alt_used = true;
-        } else if down && !self.key_down(0x12) {
-            self.alt_used = false;
         }
     }
 
     /// message.rs key_message with this state's use of Alt.
-    pub(super) fn key_message(&self, vkey: u8, down: bool, alt: bool) -> WM {
-        super::message::key_message(vkey, down, alt, self.alt_used)
+    pub(super) fn key_message(&self, vkey: u8, down: bool, alt: bool, ctrl: bool) -> WM {
+        super::message::key_message(vkey, down, alt, ctrl, self.alt_used)
     }
 
     /// Whether Alt is down once key `vkey` has gone down or up.
     pub(super) fn alt_after(&self, vkey: u8, down: bool) -> bool {
+        self.down_after(0x12, vkey, down)
+    }
+
+    /// Whether Ctrl is down once key `vkey` has gone down or up.
+    pub(super) fn ctrl_after(&self, vkey: u8, down: bool) -> bool {
+        self.down_after(0x11, vkey, down)
+    }
+
+    /// Whether modifier `generic` (VK_CONTROL, VK_MENU) is down once `vkey` has gone down or up.
+    fn down_after(&self, generic: u8, vkey: u8, down: bool) -> bool {
         match key_sides(vkey) {
-            Some((0x12, other)) => down || self.key_down(other),
-            _ if vkey == 0x12 => down,
-            _ => self.key_down(0x12),
+            Some((g, other)) if g == generic => down || self.key_down(other),
+            _ if vkey == generic => down,
+            _ => self.key_down(generic),
         }
     }
 

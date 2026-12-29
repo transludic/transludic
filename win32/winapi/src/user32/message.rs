@@ -342,17 +342,20 @@ fn mouse_coords_in(st: &State, hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
     )
 }
 
-/// The message of key `vkey` going down or up; `alt`: Alt is down once it has; `alt_used`:
-/// another key went down or up since Alt went down.
-pub(super) fn key_message(vkey: u8, down: bool, alt: bool, alt_used: bool) -> WM {
+/// The message of key `vkey` going down or up; `alt`, `ctrl`: Alt and Ctrl are down once it
+/// has; `alt_used`: since Alt went down a key other than Ctrl went down, or a key went up
+/// (input.rs note_alt).
+pub(super) fn key_message(vkey: u8, down: bool, alt: bool, ctrl: bool, alt_used: bool) -> WM {
     // "System" keys: F10, keys with Alt held, and Alt itself (Microsoft's WM_SYSKEYDOWN
-    // page). Letting Alt go is one only if no other key was used meanwhile (recorded:
-    // testdata/doom_llkeys.wine.txt, cases "alt_tab_swallowed" and "alt_then_a").
+    // page), but none that leaves Ctrl down (AltGr is Ctrl with Alt; Windows: Wine's
+    // tests/msg.c WmCtrlAltVkN, tests/input.c lmenu_lcontrol_vkey). Letting Alt go is one
+    // only if it was not used meanwhile, Ctrl held or not (recorded: testdata/
+    // doom_llkeys.wine.txt, cases "alt_tab_swallowed" and "alt_then_a").
     let is_alt = matches!(vkey, 0x12 | 0xa4 | 0xa5);
     let system = if is_alt && !down {
         !alt_used
     } else {
-        alt || is_alt || vkey == 0x79
+        vkey == 0x79 || ((alt || is_alt) && !ctrl)
     };
     match (down, system) {
         (true, false) => WM::KEYDOWN,
@@ -382,7 +385,8 @@ fn key_msg_in(st: &State, hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG
         lParam |= 1 << 31;
     }
 
-    let message = st.input.key_message(key.vkey, down, alt);
+    let ctrl = st.input.key_down(0x11); // VK_CONTROL
+    let message = st.input.key_message(key.vkey, down, alt, ctrl);
 
     MSG {
         hwnd,

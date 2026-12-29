@@ -447,7 +447,9 @@ fn call(ctx: &mut Context, told: Told, serial: u32) -> bool {
     let (alt, message) = {
         let st = super::lock();
         let alt = st.input.alt_after(told.vkey, told.down);
-        (alt, st.input.key_message(told.vkey, told.down, alt) as u32)
+        let ctrl = st.input.ctrl_after(told.vkey, told.down);
+        let message = st.input.key_message(told.vkey, told.down, alt, ctrl);
+        (alt, message as u32)
     };
     let mut flags = 0;
     for (set, flag) in [
