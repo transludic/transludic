@@ -1,0 +1,64 @@
+creator Microsoft (R) HLSL Shader Compiler 9.29.952.3111
+desc Version 80
+desc Flags 256
+desc ConstantBuffers 2
+desc BoundResources 7
+desc InputParameters 1
+desc OutputParameters 1
+desc PatchConstantParameters 0
+desc InstructionCount 21
+desc TempRegisterCount 4
+desc TempArrayCount 0
+desc DefCount 0
+desc DclCount 2
+desc TextureNormalInstructions 8
+desc TextureLoadInstructions 0
+desc TextureCompInstructions 0
+desc TextureBiasInstructions 0
+desc TextureGradientInstructions 0
+desc FloatInstructionCount 4
+desc IntInstructionCount 0
+desc UintInstructionCount 0
+desc StaticFlowControlCount 3
+desc DynamicFlowControlCount 0
+desc MacroInstructionCount 0
+desc ArrayInstructionCount 0
+desc CutInstructionCount 0
+desc EmitInstructionCount 0
+desc GSOutputTopology 0
+desc GSMaxOutputVertexCount 0
+desc InputPrimitive 0
+desc cGSInstanceCount 0
+desc cControlPoints 0
+desc HSOutputPrimitive 0
+desc HSPartitioning 0
+desc TessellatorDomain 0
+desc cBarrierInstructions 0
+desc cInterlockedInstructions 0
+desc cTextureStoreInstructions 0
+desc Mov 5
+desc Movc 0
+desc Conversion 0
+desc Bitwise 0
+desc GSInputPrimitive 0
+desc SampleFrequency 0
+desc InterfaceSlots 1
+desc ThreadGroup 0,0,0
+in P|0|0|0|3|3|3|0
+out SV_Target|0|0|64|3|15|0|0
+bind a.s|3|0|1|0|0|0|0
+bind a.s2|3|1|1|0|0|0|0
+bind z|3|2|1|0|0|0|0
+bind c.q|2|0|1|12|5|4|4294967295
+bind c.q2|2|1|1|12|5|4|4294967295
+bind a.t|2|2|1|12|5|4|4294967295
+bind $Globals|0|0|1|0|0|0|0
+cb $Globals|0|1|16|0
+var a|0|16|2|2|1|0|2|
+type 0||5|0|1|7|0|1|0|A
+interface 0|I
+type 1|k|1|3|1|4|0|0|0|float4
+cb $ThisPointer|2|1|16|0
+var i|0|1|6|4294967295|0|4294967295|0|
+type 0||7|37|1|4|0|0|0|I
+sub 0|I

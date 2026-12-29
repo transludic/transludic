@@ -1,0 +1,2 @@
+// ps_5_0 main 0
+interface I { float4 g(float2 x); }; SamplerState z; class C : I { Texture2D q; Texture2D q2; float4 g(float2 x) { return q.Sample(z, x) + q2.Sample(z, x); } }; class A : I { Texture2D t; SamplerState s; SamplerState s2; float4 k; float4 g(float2 x) { return t.Sample(s, x) * k + t.Sample(s2, x); } }; C c; A a; I i; float4 main(float2 p : P) : SV_Target { return i.g(p) + c.g(p) + a.g(p); }

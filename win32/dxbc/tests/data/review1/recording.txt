@@ -1,0 +1,16 @@
+Shaders written for the review of ticket 3511, recorded as ../recording.txt says, with the same
+D3DCompiler_43.dll (9.29.952.3111, sha256 44c3a7e330b54a35a9efa015831392593aa02e7da1460be429d17c3644850e8a)
+and the same probe. NAME.hlsl has target, entry point and flags in its first line; NAME.dxbc is what
+D3DCompile made of it, NAME.asm D3DDisassemble's text and NAME.refl what D3DReflect says.
+
+  probe/run.py WORK --dll D3DCompiler_43.dll     (WORK/jobs.txt with a line "C NAME TARGET ENTRY FLAGS FILE")
+
+ps_classes_125, ps_classes_251   an interface with that many classes
+ps_methods_130                   an interface with that many functions and two classes
+ps_unnamed_types                 matrix and vector without arguments, snorm
+vs_nested_33                     a structure in a structure, 33 times; the probe stops at a depth of 16
+ps_member_slots                  classes with textures and samplers
+
+  module ...\ms\D3DCompiler_43.dll
+  company Microsoft Corporation
+  headers 1024 bytes, 0 differ from the file, timestamp 4bf70beb, wine marker no
