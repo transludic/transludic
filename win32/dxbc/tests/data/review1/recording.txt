@@ -11,6 +11,9 @@ ps_unnamed_types                 matrix and vector without arguments, snorm
 vs_nested_33                     a structure in a structure, 33 times; the probe stops at a depth of 16
 ps_member_slots                  classes with textures and samplers
 
+The rows of ../../review1_indices.rs were programs of their own, made into containers by probe/record.py's
+container() and printed by D3DDisassemble (a line "D NAME FILE" in WORK/jobs.txt).
+
   module ...\ms\D3DCompiler_43.dll
   company Microsoft Corporation
   headers 1024 bytes, 0 differ from the file, timestamp 4bf70beb, wine marker no

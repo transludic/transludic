@@ -27,8 +27,8 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// 1000 constant buffers that all name the same table of 1000 variables. An error is as good as a shader
-/// here; only the memory counts. The limit is generous: a chunk where nothing is shared needs less than ten
-/// times its size.
+/// here; only the memory counts. The limit of 100 times the chunk's size is the review's own: such a chunk
+/// under 1 MB still asks for less than 100 MB.
 #[test]
 fn constant_buffers_sharing_their_variables() {
     const N: u32 = 1000;
