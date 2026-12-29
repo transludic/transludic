@@ -1164,7 +1164,8 @@ fn image_info(ctx: &Context, base: u32) -> Option<(u32, u32)> {
     ))
 }
 
-/// GetModuleInformation: a module's MODULEINFO {lpBaseOfDll, SizeOfImage, EntryPoint}.
+/// GetModuleInformation: a module's MODULEINFO {lpBaseOfDll, SizeOfImage, EntryPoint}
+/// (psapi.h: two pointers around a DWORD, so 12 bytes, or 24 in a 64-bit program).
 // Wine: dlls/kernelbase/debug.c GetModuleInformation (K32GetModuleInformation): a count under
 // sizeof(MODULEINFO) is ERROR_INSUFFICIENT_BUFFER; a NULL module is the process image; a handle
 // that is no loaded module's ERROR_INVALID_HANDLE. Here there is one process, whatever handle
@@ -1180,7 +1181,8 @@ pub fn K32GetModuleInformation(
 ) -> bool {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_INVALID_HANDLE: u32 = 6;
-    if cb < 12 {
+    let long_mode = ctx.cpu.long_mode();
+    if cb < if long_mode { 24 } else { 12 } {
         super::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return false;
     }
@@ -1203,11 +1205,11 @@ pub fn K32GetModuleInformation(
         super::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
-    let mut out = [0u8; 12];
-    for (dst, v) in out.chunks_exact_mut(4).zip([base, size, entry]) {
-        for (d, s) in dst.iter_mut().zip(v.to_le_bytes()) {
-            *d = s;
-        }
+    // Each member fills a pointer's width: the DWORD's 4 bytes of padding are written as zero.
+    let step = crate::guest::ptr_size(ctx) as usize;
+    let mut out = Vec::with_capacity(24);
+    for v in [base, size, entry] {
+        out.extend(u64::from(v).to_le_bytes().iter().take(step));
     }
     crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
 }

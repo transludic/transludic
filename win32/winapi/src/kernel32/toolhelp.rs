@@ -1,6 +1,6 @@
 //! Toolhelp snapshots: CreateToolhelp32Snapshot with TH32CS_SNAPPROCESS / TH32CS_SNAPTHREAD /
 //! TH32CS_SNAPMODULE, walked by Process32First/Next, Thread32First/Next and Module32First/Next
-//! (A and W). The snapshot holds this process, its threads and its modules only: other
+//! (process and module entries A and W). The snapshot holds this process, its threads and its modules only: other
 //! processes (a parent, children, the rest of the host) aren't seen from here, reported
 //! through faked!.
 // provenance-default: wine-informed (dlls/kernel32/toolhelp.c; the structures are winnt.h/tlhelp32.h ABI)
@@ -19,9 +19,14 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
-/// sizeof(PROCESSENTRY32) (tlhelp32.h: nine DWORD/LONG/ULONG_PTR fields, then
-/// CHAR szExeFile[MAX_PATH]) and sizeof(THREADENTRY32) (seven DWORD/LONG fields), 32-bit.
+/// sizeof(PROCESSENTRY32) and sizeof(PROCESSENTRY32W) (tlhelp32.h: nine DWORD/LONG/ULONG_PTR
+/// fields, then CHAR or WCHAR szExeFile[MAX_PATH]). In a 64-bit program th32DefaultHeapID is 8
+/// bytes at offset 16, after 4 bytes of padding, and the whole is a multiple of 8.
 const PROCESSENTRY32_SIZE: u32 = 9 * 4 + 260;
+const PROCESSENTRY32W_SIZE: u32 = 9 * 4 + 2 * 260;
+const PROCESSENTRY32_SIZE_64: u32 = 304;
+const PROCESSENTRY32W_SIZE_64: u32 = 568;
+/// sizeof(THREADENTRY32) (seven DWORD/LONG fields), in either width.
 const THREADENTRY32_SIZE: u32 = 7 * 4;
 /// sizeof(MODULEENTRY32) and sizeof(MODULEENTRY32W) (tlhelp32.h: eight DWORD/pointer fields,
 /// then szModule[MAX_MODULE_NAME32 + 1 = 256] and szExePath[MAX_PATH], CHAR or WCHAR), 32-bit.
@@ -152,15 +157,23 @@ fn with_snapshot<R>(h: u32, f: impl FnOnce(&mut Snapshot) -> R) -> Option<R> {
     }
 }
 
-/// Process32First/Next: the next PROCESSENTRY32, or FALSE with ERROR_NO_MORE_FILES.
+/// Process32First/Next (A and W): the next PROCESSENTRY32(W) in the caller's layout, or FALSE
+/// with ERROR_NO_MORE_FILES. dwSize, which must cover that layout, is kept.
 // Wine: dlls/kernel32/toolhelp.c process_next (dwSize checked first: ERROR_INSUFFICIENT_BUFFER;
 // a handle that isn't a snapshot fails in MapViewOfFile: ERROR_INVALID_HANDLE)
-fn process_next(ctx: &mut Context, h: u32, lppe: u32, first: bool) -> bool {
+fn process_next(ctx: &mut Context, h: u32, lppe: u32, first: bool, wide: bool) -> bool {
     let Some(size) = read_size(&ctx.memory, lppe) else {
         crate::guest::bad_pointer("Process32First/Next", lppe);
         return false;
     };
-    if size < PROCESSENTRY32_SIZE {
+    let long_mode = ctx.cpu.long_mode();
+    let need = match (long_mode, wide) {
+        (false, false) => PROCESSENTRY32_SIZE,
+        (false, true) => PROCESSENTRY32W_SIZE,
+        (true, false) => PROCESSENTRY32_SIZE_64,
+        (true, true) => PROCESSENTRY32W_SIZE_64,
+    };
+    if size < need {
         kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return false;
     }
@@ -169,17 +182,19 @@ fn process_next(ctx: &mut Context, h: u32, lppe: u32, first: bool) -> bool {
             s.process_pos = 0;
         }
         let e = s.processes.get(s.process_pos).map(|p| {
-            let mut out = Vec::with_capacity(PROCESSENTRY32_SIZE as usize);
-            // cntUsage, th32ProcessID, th32DefaultHeapID, th32ModuleID, cntThreads,
-            // th32ParentProcessID, pcPriClassBase, dwFlags
-            for v in [0, p.id, 0, 0, p.threads, p.parent, NORMAL_BASE_PRIORITY, 0] {
+            // From offset 4: cntUsage, th32ProcessID
+            let mut out = Vec::with_capacity(need as usize);
+            for v in [0, p.id] {
                 out.extend_from_slice(&u32::to_le_bytes(v));
             }
-            let mut name = [0u8; 260];
-            for (d, c) in name.iter_mut().take(259).zip(p.exe.chars()) {
-                *d = if c.is_ascii() { c as u8 } else { b'?' };
+            // th32DefaultHeapID (ULONG_PTR, with the padding before it in a 64-bit program)
+            let heap_id: &[u8] = if long_mode { &[0; 12] } else { &[0; 4] };
+            out.extend_from_slice(heap_id);
+            // th32ModuleID, cntThreads, th32ParentProcessID, pcPriClassBase, dwFlags
+            for v in [0, p.threads, p.parent, NORMAL_BASE_PRIORITY, 0] {
+                out.extend_from_slice(&u32::to_le_bytes(v));
             }
-            out.extend_from_slice(&name);
+            out.extend_from_slice(&fixed_text(&p.exe, 260, wide));
             out
         });
         if e.is_some() {
@@ -256,13 +271,23 @@ fn thread_next(ctx: &mut Context, h: u32, lpte: u32, first: bool) -> bool {
 // Wine: dlls/kernel32/toolhelp.c Process32First
 #[win32_derive::dllexport]
 pub fn Process32First(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
-    process_next(ctx, hSnapshot, lppe, true)
+    process_next(ctx, hSnapshot, lppe, true, false)
+}
+
+#[win32_derive::dllexport]
+pub fn Process32FirstW(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
+    process_next(ctx, hSnapshot, lppe, true, true)
 }
 
 // Wine: dlls/kernel32/toolhelp.c Process32Next
 #[win32_derive::dllexport]
 pub fn Process32Next(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
-    process_next(ctx, hSnapshot, lppe, false)
+    process_next(ctx, hSnapshot, lppe, false, false)
+}
+
+#[win32_derive::dllexport]
+pub fn Process32NextW(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
+    process_next(ctx, hSnapshot, lppe, false, true)
 }
 
 // Wine: dlls/kernel32/toolhelp.c Thread32First
@@ -278,7 +303,7 @@ pub fn Thread32Next(ctx: &mut Context, hSnapshot: u32, lpte: u32) -> bool {
 }
 
 /// The bytes of `text` in `units` units of `T`, truncated to leave a NUL, then NUL-padded (an
-/// ANSI unit for a non-ASCII char is '?', as process_next's).
+/// ANSI unit for a non-ASCII char is '?').
 fn fixed_text(text: &str, units: usize, wide: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(units.saturating_mul(if wide { 2 } else { 1 }));
     if wide {

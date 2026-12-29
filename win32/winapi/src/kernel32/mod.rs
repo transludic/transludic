@@ -568,6 +568,8 @@ mod tests_w64_sizes_r5;
 #[cfg(all(test, feature = "x64"))]
 mod tests_w64_structs2;
 #[cfg(test)]
+mod tests_w64_toolhelp_layouts;
+#[cfg(test)]
 mod tests_waits_tagged;
 #[cfg(all(test, feature = "x64"))]
 mod tests_waits_tagged_x64;
