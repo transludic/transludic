@@ -166,11 +166,13 @@ fn window(ctx: &mut Context, long: bool, unicode: bool) -> HWND {
     assert!(!h.is_null());
     while PeekMessageA(ctx, Ptr::new(MSG_AT), HWND::null(), 0, 0, 1) {}
     const GWL_WNDPROC: i32 = -4;
-    if unicode {
-        SetWindowLongW(ctx, h, GWL_WNDPROC, procedure(long));
+    // (SetWindowLong refuses GWL_WNDPROC to a 64-bit caller, which a second window's maker is.)
+    let set = if unicode {
+        SetWindowLongPtrW
     } else {
-        SetWindowLongA(ctx, h, GWL_WNDPROC, procedure(long));
-    }
+        SetWindowLongPtrA
+    };
+    set(ctx, h, GWL_WNDPROC, procedure(long).into());
     set_width(ctx, long);
     h
 }
