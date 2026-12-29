@@ -1421,17 +1421,10 @@ pub fn TranslateMDISysAccel(
     const VK_F4: u32 = 0x73;
     const VK_F6: u32 = 0x75;
 
-    let Some(raw) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28) else {
+    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
         return false;
     };
-    let dword = |at: usize| {
-        raw.get(at..at.saturating_add(4))
-            .and_then(|d| <[u8; 4]>::try_from(d).ok())
-            .map(u32::from_le_bytes)
-    };
-    let (Some(message), Some(wparam)) = (dword(4), dword(8)) else {
-        return false;
-    };
+    let (message, wparam) = (msg.message, msg.wParam as u32);
     if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
         return false;
     }

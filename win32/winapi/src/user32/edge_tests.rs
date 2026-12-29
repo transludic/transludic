@@ -344,9 +344,19 @@ fn get_message_gets_wm_timer() {
             let mut ctx = context();
             let msg_at = 0x2000;
             let null = HWND::from_raw(0);
-            let id = SetTimer(&mut ctx, null, 0, 20, crate::Ptr::new(0));
+            let id = SetTimer(&mut ctx, null, crate::Uptr(0), 20, crate::Ptr::new(0)).low();
             assert_ne!(id, 0);
-            assert_eq!(SetTimer(&mut ctx, null, id, 30, crate::Ptr::new(0)), id);
+            assert_eq!(
+                SetTimer(
+                    &mut ctx,
+                    null,
+                    crate::Uptr::from(id),
+                    30,
+                    crate::Ptr::new(0)
+                )
+                .low(),
+                id
+            );
             // (No window: its WM_PAINT would come first, until validated.)
             let start = std::time::Instant::now();
             let mut msg = [0u32; 3];
@@ -365,9 +375,9 @@ fn get_message_gets_wm_timer() {
             // A hang guard only (issue 2569): without the WM_TIMER, GetMessage waits for input
             // that never comes, so the bug this catches never returns at all.
             assert!(start.elapsed().as_secs() < 60);
-            assert!(KillTimer(&mut ctx, null, id));
+            assert!(KillTimer(&mut ctx, null, crate::Uptr::from(id)));
             assert!(
-                !KillTimer(&mut ctx, null, id),
+                !KillTimer(&mut ctx, null, crate::Uptr::from(id)),
                 "one timer, replaced, not two"
             );
         },

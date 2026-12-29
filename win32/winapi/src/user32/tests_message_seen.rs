@@ -70,7 +70,7 @@ fn post(ctx: &mut Context, h: HWND, message: u32) {
 
 /// A new timer, waited for and left in the queue.
 fn see_timer(ctx: &mut Context, h: HWND, only: u32) {
-    SetTimer(ctx, h, 1, 100, Ptr::new(0));
+    SetTimer(ctx, h, crate::Uptr(1), 100, Ptr::new(0));
     let seen = (0..5000).find_map(|_| {
         let found = peek(ctx, h, only, PM_NOREMOVE);
         if found.is_none() {
@@ -82,7 +82,7 @@ fn see_timer(ctx: &mut Context, h: HWND, only: u32) {
 }
 
 fn empty(ctx: &mut Context, h: HWND) {
-    KillTimer(ctx, h, 1);
+    KillTimer(ctx, h, crate::Uptr(1));
     assert_eq!(peek(ctx, h, 0, PM_NOREMOVE), None);
 }
 

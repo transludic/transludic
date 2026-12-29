@@ -1647,7 +1647,7 @@ fn filtered_get_message_timer() {
             let hwnd = create(ctx, "WineTimerFilter", WS_POPUP, [0, 0, 10, 10], 0, 0);
             let h = HWND::from_raw(hwnd);
             drain(ctx);
-            let id = SetTimer(ctx, HWND::null(), 0, 1, Ptr::new(0));
+            let id = SetTimer(ctx, HWND::null(), crate::Uptr(0), 1, Ptr::new(0)).low();
             assert_ne!(id, 0);
             std::thread::sleep(std::time::Duration::from_millis(20));
             assert!(PostMessageA(ctx, h, WM_USER + 5, 0, 0));
@@ -1659,7 +1659,7 @@ fn filtered_get_message_timer() {
             assert!(!peek(ctx, hwnd, 0, 0, PM_NOREMOVE));
             assert!(GetMessageA(ctx, Ptr::new(MSGP), HWND::from_raw(u32::MAX), 0, 0) > 0);
             assert_eq!(read_msg(ctx)[..3], [0, WM_TIMER, id]);
-            assert!(KillTimer(ctx, HWND::null(), id));
+            assert!(KillTimer(ctx, HWND::null(), crate::Uptr::from(id)));
         },
     );
 }

@@ -209,6 +209,12 @@ pub fn GetRegisteredRawInputDevices(
         Some(ctx.memory.read::<u32>(puiNumDevices))
     };
     // (The 32-bit layout only; a 64-bit program's size of 16 is refused.)
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "user32",
+            "GetRegisteredRawInputDevices: a 64-bit program's list isn't given (error 87)"
+        );
+    }
     let Some(capacity) =
         asked.filter(|&n| cbSize == device_size(false) && !(pRawInputDevices != 0 && n == 0))
     else {
@@ -380,8 +386,7 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
     count
 }
 
-// Wine: dlls/user32/tests/input.c test_GetRawInputDeviceList (its checks), dlls/win32u/rawinput.c
-// NtUserGetRawInputDeviceList. The list is the host's mouse and keyboard.
+// Wine: dlls/user32/tests/input.c test_GetRawInputDeviceList (its checks). The list is the host's mouse and keyboard.
 #[win32_derive::dllexport(nolock)]
 pub fn GetRawInputDeviceList(
     ctx: &mut Context,

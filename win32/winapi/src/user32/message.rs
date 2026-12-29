@@ -1770,19 +1770,19 @@ fn queue_due_timers(queue: &mut MessageQueue) {
 
 fn queue_due_timers_matching(queue: &mut MessageQueue, want_hwnd: impl Fn(u32) -> bool) -> bool {
     let timers = super::misc::due_timers_for(want_hwnd, |hwnd, id| {
-        queue.messages.iter().map(|q| q.msg).any(|m| {
-            m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam as u32 == id
-        })
+        queue
+            .messages
+            .iter()
+            .map(|q| q.msg)
+            .any(|m| m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam == id)
     });
     let any = !timers.is_empty();
     for (hwnd, id, proc_, time) in timers {
-        // A timer's id is the program's own UINT_PTR, -1 included (recorded: "settimer.minus1"
-        // in testdata/user32_64_values.w64.wine.txt). The timer table keeps 32 bits of it.
         queue.push(
             WideMsg {
                 hwnd: HWND::from_raw(hwnd),
                 message: WM::TIMER as u32,
-                wParam: id as i32 as i64 as u64,
+                wParam: id,
                 lParam: proc_.into(),
                 time,
                 pt: POINT::default(),

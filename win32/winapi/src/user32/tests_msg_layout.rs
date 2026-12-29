@@ -145,7 +145,7 @@ fn a_timer_id_is_sign_extended() {
         || {
             let (mut ctx, h) = setup();
             let hwnd = crate::guest::handle64(h.to_raw());
-            SetTimer(&mut ctx, h, u32::MAX, 10, Ptr::new(0));
+            SetTimer(&mut ctx, h, crate::Uptr(u64::MAX), 10, Ptr::new(0));
             let at = u64::from(MSG_AT);
             assert_eq!(
                 call_win64(&mut ctx, GetMessageA_win64, &[at, hwnd, 0, 0]),

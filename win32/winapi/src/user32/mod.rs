@@ -81,6 +81,8 @@ mod tests_input_wide;
 #[cfg(test)]
 mod tests_message_seen;
 #[cfg(test)]
+mod tests_msg64_review;
+#[cfg(test)]
 mod tests_msg_layout;
 #[cfg(test)]
 mod tests_msg_wide;

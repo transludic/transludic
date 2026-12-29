@@ -136,7 +136,7 @@ fn scenario(name: &str) {
 
     // The queue runs dry and the window's timer arrives.
     InvalidateRect(ctx, h, Ptr::new(0), true);
-    SetTimer(ctx, h, 9, 30, Ptr::new(0));
+    SetTimer(ctx, h, crate::Uptr(9), 30, Ptr::new(0));
     let timer = (0..500).any(|_| match next(ctx) {
         Some((to, WM_TIMER)) => to == h.to_raw(),
         Some((to, WM_PAINT)) => {
@@ -150,7 +150,7 @@ fn scenario(name: &str) {
         }
     });
     assert!(timer, "{name}: no WM_TIMER");
-    KillTimer(ctx, h, 9);
+    KillTimer(ctx, h, crate::Uptr(9));
     assert!(DestroyWindow(ctx, top));
 }
 

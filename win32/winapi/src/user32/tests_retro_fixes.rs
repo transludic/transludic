@@ -91,22 +91,38 @@ fn timers_ids_elapse_and_destroy() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let hwnd = window(ctx);
-            assert_eq!(SetTimer(ctx, hwnd, 5, 0xffff_ffff, Ptr::new(0)), 5);
-            assert_eq!(SetTimer(ctx, hwnd, 0, 100, Ptr::new(0)), 1);
+            assert_eq!(
+                SetTimer(ctx, hwnd, crate::Uptr(5), 0xffff_ffff, Ptr::new(0)).low(),
+                5
+            );
+            assert_eq!(
+                SetTimer(ctx, hwnd, crate::Uptr(0), 100, Ptr::new(0)).low(),
+                1
+            );
             // INFINITE isn't due now (it wrapped into the past and fired at every look).
             assert!(
                 !super::misc::due_timers(true, |_, _| false)
                     .iter()
                     .any(|&(_, id, _, _)| id == 5)
             );
-            assert!(KillTimer(ctx, hwnd, 5));
+            assert!(KillTimer(ctx, hwnd, crate::Uptr(5)));
             // A handle that isn't a window: 0, ERROR_INVALID_WINDOW_HANDLE (Wine's set_win_timer).
             assert_eq!(
-                SetTimer(ctx, HWND::from_raw(0x7777), 1, 100, Ptr::new(0)),
+                SetTimer(
+                    ctx,
+                    HWND::from_raw(0x7777),
+                    crate::Uptr(1),
+                    100,
+                    Ptr::new(0)
+                )
+                .low(),
                 0
             );
             assert_eq!(crate::kernel32::last_error(), 1400);
-            assert_eq!(SetTimer(ctx, hwnd, 7, 100, Ptr::new(0)), 7);
+            assert_eq!(
+                SetTimer(ctx, hwnd, crate::Uptr(7), 100, Ptr::new(0)).low(),
+                7
+            );
             assert!(PostMessageA(ctx, hwnd, 0x0400, 1, 2));
             assert!(DestroyWindow(ctx, hwnd));
             // Its posted messages go with it (Wine: queue_cleanup_window).
@@ -122,11 +138,11 @@ fn timers_ids_elapse_and_destroy() {
                 );
             }
             assert!(
-                !KillTimer(ctx, hwnd, 7),
+                !KillTimer(ctx, hwnd, crate::Uptr(7)),
                 "the destroyed window's timer is gone"
             );
             assert!(
-                !KillTimer(ctx, hwnd, 0),
+                !KillTimer(ctx, hwnd, crate::Uptr(0)),
                 "the destroyed window's timer is gone"
             );
             assert_eq!(super::misc::next_timer_in(), None);

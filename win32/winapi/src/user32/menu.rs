@@ -385,6 +385,12 @@ fn read_mii(ctx: &Context, p: u32, call: &str) -> Option<(Mii, u32)> {
             .and_then(|b| b.first_chunk::<4>())
             .map(|&c| u32::from_le_bytes(c))
     };
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "user32",
+            "menu items: a 64-bit program's MENUITEMINFO isn't read (error 87)"
+        );
+    }
     let Some(size) = size.filter(|&s| s == MII_SIZE || s == MII_SIZE_OLD) else {
         if p != 0 && crate::guest::user_bytes(&ctx.memory, p, 4).is_none() {
             crate::guest::bad_pointer(call, p);
@@ -968,6 +974,16 @@ const MIM_APPLYTOSUBMENUS: u32 = 0x8000_0000;
 /// sizeof(MENUINFO): cbSize, fMask, dwStyle, cyMax, hbrBack, dwContextHelpID, dwMenuData.
 const MENUINFO_SIZE: u32 = 28;
 
+/// Log that a 64-bit program's MENUINFO is refused (its size isn't MENUINFO_SIZE).
+fn note_wide_menu_info(ctx: &Context) {
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "user32",
+            "Get/SetMenuInfo: a 64-bit program's MENUINFO isn't read (error 87)"
+        );
+    }
+}
+
 /// win32u/menu.c set_menu_info: the fields fMask names; MIM_APPLYTOSUBMENUS sets them on every
 /// popup below too. FALSE: no such menu.
 fn set_menu_info(m: &mut Menus, h: u32, f: &[u32; 6], depth: u32) -> bool {
@@ -1010,6 +1026,7 @@ fn set_menu_info(m: &mut Menus, h: u32, f: &[u32; 6], depth: u32) -> bool {
 /// Menus aren't drawn here, so the style, background and height are only kept.
 #[win32_derive::dllexport(nolock)]
 pub fn SetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
+    note_wide_menu_info(ctx);
     let Some(words) = (lpcmi != 0)
         .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, MENUINFO_SIZE as usize))
         .flatten()
@@ -1038,6 +1055,7 @@ pub fn SetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
 /// menu is ERROR_INVALID_PARAMETER; else the fields fMask names are filled in.
 #[win32_derive::dllexport(nolock)]
 pub fn GetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
+    note_wide_menu_info(ctx);
     let head = (lpcmi != 0)
         .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, 8))
         .flatten()

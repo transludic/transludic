@@ -614,6 +614,15 @@ pub fn DoDragDrop(
         crate::guest::bad_pointer("DoDragDrop", pdwEffect);
         return E_INVALIDARG;
     }
+    // The interfaces' tables and the MSG below are read in their 32-bit layout.
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "ole32",
+            "DoDragDrop: no drag and drop for a 64-bit program (E_FAIL)"
+        );
+        ctx.memory.write::<u32>(pdwEffect, 0);
+        return E_FAIL;
+    }
 
     // Scratch guest memory: [0..16] class "STATIC\0", [16..48] empty title,
     // [48..76] MSG (28B), [76..84] POINT (8B), [84..340] keyboardState (256B),
@@ -662,7 +671,13 @@ pub fn DoDragDrop(
 
     probe_data_object_formats(ctx, pDataObject, scratch);
 
-    user32::SetTimer(ctx, capture_hwnd, DRAG_TIMER_ID, DRAG_TIMER_MS, Ptr::new(0));
+    user32::SetTimer(
+        ctx,
+        capture_hwnd,
+        crate::Uptr::from(DRAG_TIMER_ID),
+        DRAG_TIMER_MS,
+        Ptr::new(0),
+    );
     user32::SetCapture(ctx, capture_hwnd);
     let saved_cursor = user32::GetCursor(ctx);
 
@@ -732,7 +747,7 @@ pub fn DoDragDrop(
     let final_hr =
         result.unwrap_or_else(|| session.finish(ctx, DRAGDROP_S_CANCEL, last_pos, last_keys));
 
-    user32::KillTimer(ctx, capture_hwnd, DRAG_TIMER_ID);
+    user32::KillTimer(ctx, capture_hwnd, crate::Uptr::from(DRAG_TIMER_ID));
     user32::DestroyWindow(ctx, capture_hwnd);
     if user32::GetCursor(ctx) != saved_cursor {
         user32::SetCursor(ctx, saved_cursor);

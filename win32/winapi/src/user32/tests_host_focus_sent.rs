@@ -64,7 +64,10 @@ fn host_focus_marker_holds_no_timer_back() {
             wndproc(&calls);
             let w = table_window(ctx);
             pump(ctx);
-            assert_ne!(SetTimer(ctx, HWND::from_raw(w), 7, 1, Ptr::new(0)), 0);
+            assert_ne!(
+                SetTimer(ctx, HWND::from_raw(w), crate::Uptr(7), 1, Ptr::new(0)).low(),
+                0
+            );
             super::input::inject_host(host::Message::Deactivate);
             std::thread::sleep(std::time::Duration::from_millis(30));
             let status = GetQueueStatus(ctx, QS_TIMER | QS_SENDMESSAGE);

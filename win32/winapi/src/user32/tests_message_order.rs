@@ -179,7 +179,7 @@ fn input_then_paint_then_timers() {
             let w = visible_window(ctx);
             let h = HWND::from_raw(w);
 
-            assert_ne!(SetTimer(ctx, h, 1, 10, Ptr::new(0)), 0);
+            assert_ne!(SetTimer(ctx, h, crate::Uptr(1), 10, Ptr::new(0)).low(), 0);
             std::thread::sleep(std::time::Duration::from_millis(30));
             // (A look at it would give it its place in the queue: tests_message_seen.rs.)
             assert_ne!(GetQueueStatus(ctx, 0x10) & 0x10, 0); // QS_TIMER
@@ -192,7 +192,7 @@ fn input_then_paint_then_timers() {
             assert_eq!(message(peek(ctx, 0, 0, 0, PM_REMOVE)), Some(WM_PAINT));
             ValidateRect(ctx, h, Ptr::new(0));
             assert_eq!(message(peek(ctx, 0, 0, 0, PM_REMOVE)), Some(WM_TIMER));
-            assert!(KillTimer(ctx, h, 1));
+            assert!(KillTimer(ctx, h, crate::Uptr(1)));
         },
     );
 }
@@ -292,11 +292,11 @@ fn a_mask_takes_only_its_kinds() {
             assert_eq!(peek(ctx, 0, 0, 0, posted), None);
 
             // Timers are among the posted kinds ("including timers and hotkeys").
-            assert_ne!(SetTimer(ctx, h, 1, 10, Ptr::new(0)), 0);
+            assert_ne!(SetTimer(ctx, h, crate::Uptr(1), 10, Ptr::new(0)).low(), 0);
             std::thread::sleep(std::time::Duration::from_millis(30));
             assert_eq!(peek(ctx, 0, 0, 0, paint), None);
             assert_eq!(message(peek(ctx, 0, 0, 0, posted)), Some(WM_TIMER));
-            assert!(KillTimer(ctx, h, 1));
+            assert!(KillTimer(ctx, h, crate::Uptr(1)));
             assert_eq!(message(peek(ctx, 0, 0, 0, PM_REMOVE)), Some(WM_KEYDOWN));
         },
     );

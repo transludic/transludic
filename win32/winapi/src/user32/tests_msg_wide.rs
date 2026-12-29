@@ -560,7 +560,7 @@ fn a_seen_timer_keeps_its_place_for_a_64_bit_caller() {
             let mut ctx = setup();
             let ctx = &mut ctx;
             let h = window(ctx, true, false);
-            SetTimer(ctx, h, 7, 10, Ptr::new(0));
+            SetTimer(ctx, h, crate::Uptr(7), 10, Ptr::new(0));
             let mut seen = false;
             for _ in 0..400 {
                 if peek(ctx, true, false, false) {
@@ -573,7 +573,7 @@ fn a_seen_timer_keeps_its_place_for_a_64_bit_caller() {
             assert!(wide::PostMessageA(ctx, h, WM_USER, Uptr(VW), Uptr(VL)));
             assert!(peek(ctx, true, false, true));
             assert_eq!(stored(ctx, true), (WM_TIMER, 7, 0));
-            KillTimer(ctx, h, 7);
+            KillTimer(ctx, h, crate::Uptr(7));
             assert!(peek(ctx, true, false, true));
             assert_eq!(stored(ctx, true), (WM_USER, VW, VL));
         },
