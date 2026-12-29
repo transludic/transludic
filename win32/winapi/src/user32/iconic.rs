@@ -30,7 +30,7 @@ pub(crate) struct Iconic {
 /// the rows above.
 fn child_slot(ws: &super::Windows, hwnd: u32, parent: u32) -> (i32, i32) {
     let (width, height) = super::wnd::client_size_in(ws, parent).unwrap_or((WIDTH, HEIGHT));
-    let columns = (width / WIDTH).max(1);
+    let columns = width.checked_div(WIDTH).unwrap_or(0).max(1);
     let place = |i: i32| {
         let column = i.checked_rem(columns).unwrap_or(0);
         let row = i.checked_div(columns).unwrap_or(0);

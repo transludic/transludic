@@ -2083,7 +2083,7 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
         let at = pInputs.wrapping_add(i.wrapping_mul(size));
         let read = |off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
         // A member of the union, by its offset from the union's start.
-        let member = |off: u32| read(union_at + off);
+        let member = |off: u32| read(union_at.saturating_add(off));
         match read(0) {
             0 => {
                 let inputs = mouse_input(

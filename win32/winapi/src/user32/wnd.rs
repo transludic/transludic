@@ -795,7 +795,7 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
 
 /// RegisterClassEx's work, with the WNDCLASSEX as a 32-bit program's fields.
 fn register_fields(ctx: &mut Context, f: &[u32; 12], wide: bool) -> u16 {
-    let r = |o: u32| f.get(o as usize / 4).copied().unwrap_or(0);
+    let r = |o: u32| f.get((o >> 2) as usize).copied().unwrap_or(0);
     let name_ptr = r(40);
     let name = match class_key(ctx, name_ptr, wide) {
         Err(name) => name,
