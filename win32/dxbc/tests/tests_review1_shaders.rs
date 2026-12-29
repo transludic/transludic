@@ -10,12 +10,12 @@ use dxbc::Shader;
 fn wrong(names: &[&str]) -> Vec<String> {
     let mut wrong = Vec::new();
     for name in names {
-        let file = data().join("review1").join(format!("{name}.dxbc"));
+        let file = data().join("review1").join(format!("{name}.dxbc.bin"));
         let bytes = std::fs::read(&file).unwrap();
         match Shader::decode(&bytes) {
             Ok(shader) => {
-                let text = read_text(&file.with_extension("asm"));
-                let reflected = read_text(&file.with_extension("refl"));
+                let text = read_text(&file.with_extension("").with_extension("asm.txt"));
+                let reflected = read_text(&file.with_extension("").with_extension("refl.txt"));
                 let differences = differences(&shader, &text, &reflected);
                 wrong.extend(differences.iter().map(|d| format!("{name}: {d}")));
             }
@@ -48,7 +48,7 @@ fn types_without_a_name() {
 /// ours are cut there too.
 #[test]
 fn structures_nested_33_deep() {
-    let file = data().join("review1/vs_nested_33.dxbc");
+    let file = data().join("review1/vs_nested_33.dxbc.bin");
     let bytes = std::fs::read(&file).unwrap();
     let shader = match Shader::decode(&bytes) {
         Ok(shader) => shader,
@@ -64,7 +64,7 @@ fn structures_nested_33_deep() {
     };
     let ours = reflection(&shader);
     let ours: Vec<&str> = ours.lines().filter(|line| depth(line) <= 16).collect();
-    let recorded = read_text(&file.with_extension("refl"));
+    let recorded = read_text(&file.with_extension("").with_extension("refl.txt"));
     let recorded: Vec<&str> = recorded
         .lines()
         .filter(|line| !NOT_COMPARED.contains(line))
