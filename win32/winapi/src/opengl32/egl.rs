@@ -262,5 +262,10 @@ pub fn create_core() -> Result<(glow::Context, impl Fn(&str) -> *const std::ffi:
         unsafe { gl.get_parameter_string(glow::VERSION) }
     );
     log_env("core");
+    // GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, in KiB (the extension's text, Khronos registry). GLES
+    // contexts (create_gles) don't have it, so only this one tells.
+    if gl.supported_extensions().contains("GL_NVX_gpu_memory_info") {
+        crate::cpu_info::note_card_memory(unsafe { gl.get_parameter_i32(0x9047) });
+    }
     Ok((gl, load))
 }

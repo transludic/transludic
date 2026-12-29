@@ -1620,10 +1620,7 @@ fn detach_held_locked(st: &mut State, this: u32) -> bool {
     true
 }
 
-/// The video memory the adapter reports (D3D9's GetAvailableTextureMem before anything is made).
-pub(crate) const VIDMEM_BYTES: u32 = 256 << 20;
-
-/// GetAvailableTextureMem: the adapter's memory less what D3DPOOL_DEFAULT surfaces, volumes and
+/// GetAvailableTextureMem: the adapter's memory (cpu_info::video_memory) less what D3DPOOL_DEFAULT surfaces, volumes and
 /// buffers take (Wine: dlls/wined3d/device.c wined3d_device_get_available_texture_mem;
 /// resource.c wined3d_resource_init/resource_cleanup count resources with no CPU access, which
 /// d3d9 gives its default pool: d3d9_private.h wined3daccess_from_d3dpool; tests/device.c
@@ -1635,6 +1632,7 @@ pub(crate) const VIDMEM_BYTES: u32 = 256 << 20;
 /// refused with D3DERR_OUTOFVIDEOMEMORY (the browser's GPU memory isn't this number); it
 /// reports 0.
 fn available_texture_mem(st: &State) -> u32 {
+    let total = u64::from(crate::cpu_info::video_memory());
     let mut standalone_target = false;
     let used = st
         .objects
@@ -1673,13 +1671,13 @@ fn available_texture_mem(st: &State) -> u32 {
             "GetAvailableTextureMem: CreateRenderTarget/CreateDepthStencilSurface surfaces are counted (Wine doesn't count them; Windows unverified)"
         );
     }
-    if used > u64::from(VIDMEM_BYTES) {
+    if used > total {
         crate::faked::faked!(
             "d3d9",
             "GetAvailableTextureMem: default-pool resources past the reported video memory aren't refused (Wine: D3DERR_OUTOFVIDEOMEMORY); 0 reported"
         );
     }
-    u32::try_from(u64::from(VIDMEM_BYTES).saturating_sub(used)).unwrap_or(0)
+    u32::try_from(total.saturating_sub(used)).unwrap_or(0)
 }
 
 /// Whether a vertex or index buffer may be made with this usage and pool.

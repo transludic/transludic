@@ -64,7 +64,7 @@ fn a_64_bit_program() {
         );
         let key = ctx.memory.read::<u32>(OUT);
         assert_eq!(query(&mut ctx, key, "~MHz"), (0, 4, 4));
-        assert_eq!(ctx.memory.read::<u32>(DATA), 1000);
+        assert_eq!(ctx.memory.read::<u32>(DATA), crate::cpu_info::mhz());
         let identifier = "Intel64 Family 6 Model 106 Stepping 0"; // the spelling: tools/wineprobe/advapi32_processor.c
         assert_eq!(
             query(&mut ctx, key, "Identifier"),

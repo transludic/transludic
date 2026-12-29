@@ -1,0 +1,223 @@
+# wine: wine-12.0-rc1
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 00006F2E07600000: builtin
+# wsock32: build_module Loaded L"C:\\windows\\system32\\wsock32.dll" at 00006F2E06FE0000: builtin
+bind loopback port 0: getsockname: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+bind the same socket again: ret -1 err 10022
+bind the same socket to its port: ret -1 err 10022
+bind a port another socket holds: ret -1 err 10048
+getsockname after that failure: ret -1 err 10022 len 16 family ffffcccc port other addr cccccccc zero cc
+bind that socket to port 0 then: ret 0 err 0
+bind 192.0.2.1: ret -1 err 10049
+bind 127.0.0.2: ret 0 err 0 len 16 family 0002 addr 7f000002 port set
+bind 127.255.255.255: ret 0 err 0 len 16 family 0002 addr 7fffffff port set
+bind 0.0.0.0: ret 0 err 0 len 16 family 0002 addr 00000000 port set
+bind NULL name: ret -1 err 10014
+bind namelen 0: ret -1 err 10014
+bind namelen 1: ret -1 err 10014
+bind namelen 2: ret -1 err 10014
+bind namelen 8: ret -1 err 10014
+bind namelen 15: ret -1 err 10014
+bind namelen 17: ret 0 err 0 len 16 family 0002 addr 7f000001 port set
+bind namelen 128: ret 0 err 0 len 16 family 0002 addr 7f000001 port set
+bind family 0: ret -1 err 10047
+bind family 1: ret -1 err 10047
+bind family 23: ret -1 err 10014
+getsockname len -1: ret -1 err 10022 len -1 family cccc addr cccccccc byte16 cc
+getsockname len 0: ret -1 err 10014 len 0 family cccc addr cccccccc byte16 cc
+getsockname len 8: ret -1 err 10014 len 8 family cccc addr cccccccc byte16 cc
+getsockname len 15: ret -1 err 10014 len 15 family cccc addr cccccccc byte16 cc
+getsockname len 16: ret 0 err 0 len 16 family 0200 addr 7f000001 byte16 cc
+getsockname len 32: ret 0 err 0 len 16 family 0200 addr 7f000001 byte16 cc
+getsockname NULL name: ret -1 err 10014
+listen unbound: ret -1 err 10022
+listen backlog 0: ret 0 err 0
+listen again, same backlog: ret 0 err 0
+listen again, backlog 5: ret 0 err 0
+connect to a backlog 0 listener: ret 0 err 4660
+listen backlog -1: ret 0 err 0
+listen backlog SOMAXCONN: ret 0 err 0
+listen on udp: ret -1 err 10045
+listen on a connected socket: ret -1 err 10022
+listen on an accepted socket: ret -1 err 10022
+connect: ret 0 err 4660
+connected getpeername: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+connected getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+connect again: ret -1 err 10056
+connect again to port 0: ret -1 err 10056
+SO_ERROR connected: ret 0 err 0 value 0 len 4
+select connected: ret 1 err 0 read 0 write 1 except 0
+connect refused: ret -1 err 10061 within 0..10000 ms
+SO_ERROR after blocking refused: ret 0 err 0 value 10061 len 4
+getsockname after refused: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+getpeername after refused: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+select after blocking refused: ret 1 err 0 read 0 write 0 except 1
+send after refused: ret -1 err 10054
+connect the same socket after refused: ret 0 err 4660
+connect port 0: ret -1 err 10061
+connect 0.0.0.0 port: ret 0 err 4660
+connect 0.0.0.0 port 0: ret -1 err 10061
+connect namelen 0: ret 0 err 4660
+connect namelen 8: ret -1 err 10056
+connect family 23: ret -1 err 10056
+connect family 0: ret -1 err 10056
+connect on a listener: ret -1 err 10022
+non-blocking connect: ret -1 err 10035
+non-blocking connect: select: ret 1 err 0 read 0 write 1 except 0
+non-blocking connect: SO_ERROR: ret 0 err 0 value 0 len 4
+non-blocking connect: again when connected: ret -1 err 10056
+non-blocking connect: a third time: ret -1 err 10056
+non-blocking connect: getpeername: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+non-blocking refused connect: ret -1 err 10035
+refused: select: ret 1 err 0 read 0 write 0 except 1
+refused: SO_ERROR: ret 0 err 0 value 10061 len 4
+refused: SO_ERROR again: ret 0 err 0 value 10061 len 4
+refused: select after SO_ERROR: ret 1 err 0 read 0 write 0 except 1
+refused: send: ret -1 err 10054
+refused: recv: ret 0 err 0 buf cc
+refused: getpeername: ret -1 err 10057 len 16 family ffffcccc port other addr cccccccc zero cc
+refused: getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+refused: connect again: ret -1 err 10035
+refused twice: select: ret 1 err 0 read 0 write 0 except 1
+refused: connect to a listener: ret -1 err 10035
+refused then listener: select: ret 1 err 0 read 0 write 1 except 0
+refused then listener: SO_ERROR: ret 0 err 0 value 0 len 4
+refused, SO_ERROR unread: connect again: ret -1 err 10035
+pending: select: ret 0 err 0 read 0 write 0 except 0
+pending: connect again: ret -1 err 10037
+pending: connect elsewhere: ret -1 err 10037
+pending: send: ret -1 err 10035
+pending: recv: ret -1 err 10035 buf cc
+pending: getpeername: ret 0 err 0 len 16 family 0002 port same addr 7f000001 zero 0
+pending: getsockname: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+pending: SO_ERROR: ret 0 err 0 value 0 len 4
+pending: listen: ret -1 err 10022
+pending: bind: ret -1 err 10022
+pending: closesocket: ret 0 err 4660
+accept len 16: socket err 0 len 16 family 0002 port same addr 7f000001 zero 0 byte16 cc
+accept len 32: socket err 0 len 16 family 0002 port same addr 7f000001 zero 0 byte16 cc
+accept NULL NULL: socket err 4660 len 16 family ffffcccc port other addr cccccccc zero cc byte16 cc
+accept addr, NULL len: socket err 4660 len 16 family ffffcccc port other addr cccccccc zero cc byte16 cc
+accept NULL addr, len: socket err 4660 len 16 family ffffcccc port other addr cccccccc zero cc byte16 cc
+accept len 8: invalid err 10014 len 8 family ffffcccc port other addr cccccccc zero cc byte16 cc
+accept len 8: accept after it: invalid err 10035
+accept len 0: invalid err 10014 len 0 family ffffcccc port other addr cccccccc zero cc byte16 cc
+accept len 0: accept after it: invalid err 10035
+accept len -1: invalid err 10022 len -1 family ffffcccc port other addr cccccccc zero cc byte16 cc
+accept len -1: accept after it: invalid err 10035
+non-blocking accept, nobody: invalid err 10035 len 16 family ffffcccc port other addr cccccccc zero cc
+accepted from a non-blocking listener: recv: ret -1 err 10035 buf cc
+accepted inherits: ret 0 linger 1 3 ttl 7
+accept after the client closed: socket err 4660
+its recv: ret 0 err 0 buf cc
+accept after the client reset: socket err 4660
+its recv after reset: ret -1 err 10054 buf cc
+accept on a listener with SO_RCVTIMEO 200: returned within 1 s 0
+accept with SO_RCVTIMEO, then a client: ret 0 err 0
+recv MSG_PEEK 3: ret 3 err 0 buf 616263cccccccccc left 6
+recv MSG_PEEK 16: ret 6 err 0 buf 616263646566cccc left 6
+recv len 0: ret 0 err 0 buf cccccccccccccccc left 6
+recv len 0 MSG_PEEK: ret 0 err 0 buf cccccccccccccccc left 6
+recv len -1: ret -1 err 10014 buf cccccccccccccccc left 6
+recv MSG_WAITALL non-blocking: ret 6 err 0 buf 616263646566cccc left 0
+recv MSG_DONTROUTE: ret 6 err 0 buf 616263646566cccc left 0
+recv flag 0x10: ret 6 err 0 buf 616263646566cccc left 0
+recv flag 0x100: ret 6 err 0 buf 616263646566cccc left 0
+recv MSG_PARTIAL: ret 6 err 0 buf 616263646566cccc left 0
+recv flag 0x20000000: ret 6 err 0 buf 616263646566cccc left 0
+recv MSG_OOB, none sent: ret -1 err 10035 buf cccccccccccccccc left 6
+recv NULL buffer len 0: ret 0 err 0
+recv NULL buffer len 4: ret -1 err 10014
+recv NULL buffer: left 6
+recv len 0, nothing there, non-blocking: ret -1 err 10035 buf cc
+blocking recv len 0, nothing there: returned 0
+blocking recv len 0, after data: ret 0 err 0
+the byte after recv len 0: ret 1 err 0 buf 6bcc
+recv MSG_WAITALL 6, 3 sent: returned 1
+recv MSG_WAITALL 6, 6 sent: ret 3 err 0
+recv MSG_WAITALL buf 616263cccccccc
+recv MSG_WAITALL|MSG_PEEK, 3 of 6 there: ret 6 err 0
+recv MSG_WAITALL 6, peer sent 3 and closed: ret 3 err 0 buf 616263cccccc
+oob: send MSG_OOB: ret 1 err 0
+oob: select: ret 3 err 0 read 1 write 1 except 1
+oob: SIOCATMARK: ret 0 err 0 value 1
+oob: recv: ret 2 err 0 buf 6162cccc
+oob: SIOCATMARK at the mark: ret 0 err 0 value 0
+oob: recv again: ret -1 err 10035 buf cccc
+oob: recv MSG_OOB: ret -1 err 10035 buf cccc
+oob: recv MSG_OOB again: ret -1 err 10035 buf cc
+oob: select after: ret 1 err 0 read 0 write 1 except 0
+oobinline: send MSG_OOB: ret 1 err 0
+oobinline: select: ret 2 err 0 read 1 write 1 except 0
+oobinline: SIOCATMARK: ret 0 err 0 value 1
+oobinline: recv: ret 2 err 0 buf 6162cccc
+oobinline: SIOCATMARK at the mark: ret 0 err 0 value 1
+oobinline: recv again: ret 1 err 0 buf 63cc
+oobinline: recv MSG_OOB: ret -1 err 10022 buf cccc
+oobinline: recv MSG_OOB again: ret -1 err 10022 buf cc
+oobinline: select after: ret 1 err 0 read 0 write 1 except 0
+send flag 0x4: ret 2 err 0
+send flag 0x2: ret 2 err 0
+send flag 0x8: ret 2 err 0
+send flag 0x10: ret 2 err 0
+send flag 0x100: ret 2 err 0
+send flag 0x8000: ret 2 err 0
+send flag 0x20000000: ret 2 err 0
+send len 0: ret 0 err 0
+send NULL len 0: ret 0 err 0
+send NULL len 4: ret -1 err 10014
+after empty sends: peer readable 0
+SO_RCVTIMEO 300: recv: ret -1 err 10060 within 200..5000 ms
+after the timeout: SO_ERROR: ret 0 err 0 value 0 len 4
+after the timeout: getpeername: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+after the timeout: send: ret 1 err 0
+after the timeout: peer readable 1
+after the timeout: recv: ret 2 err 0 buf 7475cc
+SO_RCVTIMEO 1: recv: ret -1 err 10060 within 0..3000 ms
+SO_RCVTIMEO, non-blocking recv: ret -1 err 10035 buf cc
+WSASend 2+0+3: ret 0 err 0 n 00000005 flags 00000000
+WSASend count 0: ret 0 err 0 n 00000000 flags 00000000
+WSASend NULL buffers count 0: ret 0 err 0 n 00000000 flags 00000000
+WSASend NULL count: ret -1 err 10014
+WSARecv peek 3+5: ret 0 err 0 n 00000005 flags 00000002 buf 6465cccccc
+WSARecv 3+5: ret 0 err 0 n 00000005 flags 00000000 buf 616263
+WSARecv 3+5: second buf 6465cccccc
+WSARecv non-blocking, empty: ret -1 err 10035 n cccccccc flags 00000000
+WSARecv count 0: ret -1 err 10022 n cccccccc flags 00000000
+WSARecv MSG_PARTIAL: ret -1 err 10035 n cccccccc flags 00008000
+WSARecv NULL count: ret -1 err 10035 n 00000000 flags 00000000
+WSARecv peer closed: ret 0 err 0 n 00000000 flags 00000000
+WSAAccept CF_ACCEPT: socket err 0 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 32 len 16 family 0002 port same addr 7f000001 zero 0
+WSAAccept CF_ACCEPT: caller family 0002 port same addr 7f000001 zero 0 callee family 0002 port same addr 7f000001 zero 0
+WSAAccept CF_REJECT: invalid err 10061 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 32 len 16 family 0002 port same addr 7f000001 zero 0
+WSAAccept CF_REJECT: caller family 0002 port same addr 7f000001 zero 0 callee family 0002 port same addr 7f000001 zero 0
+WSAAccept CF_REJECT: client recv: ret 0 err 0 buf cc
+WSAAccept CF_REJECT: WSAAccept after it: invalid err 10035 calls 0
+WSAAccept CF_DEFER: invalid err 11002 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 32 len 16 family 0002 port same addr 7f000001 zero 0
+WSAAccept CF_DEFER: caller family 0002 port same addr 7f000001 zero 0 callee family 0002 port same addr 7f000001 zero 0
+WSAAccept CF_DEFER: client recv: ret -1 err 10035 buf cc
+WSAAccept CF_DEFER: WSAAccept after it: socket err 0 calls 1
+WSAAccept verdict 5: invalid err 10038 calls 1 cookie 77 id 16 callee 16 nodata 1 calleedata 32 len 16 family 0002 port same addr 7f000001 zero 0
+WSAAccept verdict 5: caller family 0002 port same addr 7f000001 zero 0 callee family 0002 port same addr 7f000001 zero 0
+WSAAccept verdict 5: client recv: ret -1 err 10035 buf cc
+WSAAccept verdict 5: WSAAccept after it: invalid err 10035 calls 0
+WSAAccept nobody: invalid err 10035 calls 0
+WSAAccept no condition: socket err 4660
+WSAConnect: ret 0 err 4660
+WSAConnect again: ret -1 err 10056
+WSAConnect with caller data: ret 0 err 4660
+WSAConnect with empty callee buffer: ret 0 err 4660
+WSAConnect non-blocking: ret -1 err 10035
+WSAConnect refused: ret -1 err 10061
+blocking send of 8 MB, peer reading: ret 8388608 err 0
+the reader got: ret 8388608 err 0
+non-blocking send of 8 MB, peer not reading: all err 0
+non-blocking sends until full: full 1 err 10035
+full: select: ret 0 err 0 read 0 write 0 except 0
+full, peer reads: writable 1
+full, then closed: reader ended 1
+SO_SNDTIMEO 200, 8 MB nobody reads: -1 err 10060 within 0..10000 ms
+SO_SNDTIMEO: a later send: -1 err 10060 within 0..10000 ms
+SO_SNDTIMEO: once more: -1 err 10060
+recv after a send timeout: ret 1 err 0 buf 72
+getpeername after a send timeout: ret 0 err 0 len 16 family 0002 port other addr 7f000001 zero 0
+bind namelen -1: ret -1 err 10055

@@ -4,7 +4,7 @@
 //! simulates the same time steps in every run, as fast as the machine allows, so two builds can
 //! be compared on identical work. The wall clock starts at a fixed date, so a random seed taken
 //! from the time repeats too. Clock queries move it on by QUERY_NS, so a program that waits for
-//! the clock to change by reading it still gets there. (rdtsc advances 1 ns per read between
+//! the clock to change by reading it still gets there. (rdtsc advances by 1 per read between
 //! clock reads, see runtime::rdtsc: deterministic as well.) Runtime interrupts' ticker
 //! (Host::start_ticker) reads this clock too, checked as it moves (see `add_ticker`).
 

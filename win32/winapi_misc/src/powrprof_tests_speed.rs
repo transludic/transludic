@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Every place that reports the processor's speed reports the rate rdtsc counts at
-//! (cpu_info::TSC_MHZ): programs turn rdtsc's ticks into time with it. The registry's ~MHz,
+//! (cpu_info::mhz): programs turn rdtsc's ticks into time with it. The registry's ~MHz,
 //! powrprof's MaxMhz, CurrentMhz and MhzLimit (PROCESSOR_POWER_INFORMATION,
 //! learn.microsoft.com/en-us/windows/win32/power/processor-power-information-str), and
 //! DxDiag_SystemInfo's szProcessorEnglish, "... (N CPUs), ~NMHz" (dlls/dxdiagn/tests/container.c
 //! test_DxDiag_SystemInfo names the property).
 
 use super::*;
-use crate::cpu_info::TSC_MHZ;
+use crate::cpu_info::mhz;
 use crate::dxdiagn::{IDxDiagContainer, IDxDiagProvider};
 use crate::test_util::{context, in_own_process};
 
@@ -79,21 +79,38 @@ fn dxdiag_processor(ctx: &mut Context) -> String {
     ctx.memory.read_wstr(bstr).to_string_lossy()
 }
 
+fn every_place_says(speed: u32) {
+    let mut ctx = context();
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+    assert_eq!(mhz(), speed);
+    assert_eq!(registry_mhz(&mut ctx), speed);
+    // ProcessorInformation: Number, MaxMhz, CurrentMhz, MhzLimit, two idle states.
+    assert_eq!(CallNtPowerInformation(&mut ctx, 11, 0, 0, 0x3000, 24), 0);
+    assert_eq!(
+        ctx.memory.read::<[u32; 6]>(0x3000),
+        [0, speed, speed, speed, 0, 0]
+    );
+    let cpu = dxdiag_processor(&mut ctx);
+    assert!(cpu.ends_with(&format!(", ~{speed}MHz")), "{cpu}");
+}
+
+/// No program given: 1000 MHz.
 #[test]
 fn one_speed_everywhere() {
     in_own_process(concat!(module_path!(), "::one_speed_everywhere"), || {
-        let mut ctx = context();
-        crate::kernel32::init_state(0, 0..0);
-        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
-        assert_eq!(TSC_MHZ, 1000);
-        assert_eq!(registry_mhz(&mut ctx), TSC_MHZ);
-        // ProcessorInformation: Number, MaxMhz, CurrentMhz, MhzLimit, two idle states.
-        assert_eq!(CallNtPowerInformation(&mut ctx, 11, 0, 0, 0x3000, 24), 0);
-        assert_eq!(
-            ctx.memory.read::<[u32; 6]>(0x3000),
-            [0, TSC_MHZ, TSC_MHZ, TSC_MHZ, 0, 0]
-        );
-        let cpu = dxdiag_processor(&mut ctx);
-        assert!(cpu.ends_with(&format!(", ~{TSC_MHZ}MHz")), "{cpu}");
+        every_place_says(1000);
     });
+}
+
+/// rdtsc's rate as a program of 2003 sets it: every place follows.
+#[test]
+fn every_place_follows_the_rate() {
+    in_own_process(
+        concat!(module_path!(), "::every_place_follows_the_rate"),
+        || {
+            runtime::set_tsc_mhz(3000);
+            every_place_says(3000);
+        },
+    );
 }

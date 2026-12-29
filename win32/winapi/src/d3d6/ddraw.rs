@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::com::{self, com_methods};
+use crate::cpu_info::DIRECTX6_VIDEO_MEMORY;
 use crate::user32::gamma;
 
 const DDCAPS2_PRIMARYGAMMA: u32 = 0x2_0000;
@@ -37,8 +38,12 @@ fn fill_ddcaps(ctx: &mut Context, caps: u32) {
     );
     put(ctx, 12, 0x200); // dwCKeyCaps: SRCBLT
     put(ctx, 56, 0x400 | 0x200 | 0x100); // dwZBufferBitDepths: 16, 24, 32
-    put(ctx, 60, 32 << 20); // dwVidMemTotal
-    put(ctx, 64, (32u32 << 20).saturating_sub(vid_mem_used())); // dwVidMemFree
+    put(ctx, 60, DIRECTX6_VIDEO_MEMORY); // dwVidMemTotal
+    put(
+        ctx,
+        64,
+        DIRECTX6_VIDEO_MEMORY.saturating_sub(vid_mem_used()),
+    ); // dwVidMemFree
     let scaps = DDSCAPS_3DDEVICE
         | DDSCAPS_TEXTURE
         | DDSCAPS_ZBUFFER
@@ -492,9 +497,12 @@ fn vid_mem_used() -> u32 {
 }
 
 fn available_vid_mem(ctx: &mut Context, total: u32, free: u32) -> u32 {
-    const TOTAL: u32 = 32 << 20;
-    out_ptr(ctx, total, TOTAL);
-    out_ptr(ctx, free, TOTAL.saturating_sub(vid_mem_used()));
+    out_ptr(ctx, total, DIRECTX6_VIDEO_MEMORY);
+    out_ptr(
+        ctx,
+        free,
+        DIRECTX6_VIDEO_MEMORY.saturating_sub(vid_mem_used()),
+    );
     DD_OK
 }
 

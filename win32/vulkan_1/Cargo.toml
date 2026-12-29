@@ -1,0 +1,17 @@
+# vulkan-1.dll for 64-bit Windows programs: a Win64 entry for each of vk_host's commands (deusex-web
+# plans/VULKAN.md section 1). Not named winapi_*: those crates' builtins are found in their source
+# text (win32/winapi_facade/leaves.rs), and here a macro makes them from vk.xml's list. Users get it
+# as `winapi::vulkan_1` and as rows of the facade's tables, with the facade's feature `vulkan`.
+[package]
+name = "vulkan_1"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+log = { workspace = true }
+runtime = { workspace = true, features = ["x64"] }
+vk_host = { path = "../vk_host" }
+winapi = { path = "../winapi", default-features = false, features = ["x64"] }

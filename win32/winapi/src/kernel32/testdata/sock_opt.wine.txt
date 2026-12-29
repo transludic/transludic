@@ -1,0 +1,341 @@
+# wine: wine-12.0-rc1
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 7AC10000: builtin
+# wsock32: build_module Loaded L"C:\\windows\\system32\\wsock32.dll" at 7A980000: builtin
+tcp SO_DEBUG: get 0 err 0 len 16 v 00000000cccccccc | set 0 err 4660 | get 0 err 0 len 16 v 00000000cccccccc
+tcp SO_ACCEPTCONN: get 0 err 0 len 4 v 00000000cccccccc | set -1 err 10042 | get 0 err 0 len 4 v 00000000cccccccc
+tcp SO_REUSEADDR: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+tcp SO_KEEPALIVE: get 0 err 0 len 1 v 00cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+tcp SO_DONTROUTE: get 0 err 0 len 1 v 01cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+tcp SO_BROADCAST: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+tcp SO_USELOOPBACK: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_LINGER: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000700cccccccc
+tcp SO_OOBINLINE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+tcp SO_DONTLINGER: get 0 err 0 len 4 v 01000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc | linger 01000000
+tcp SO_EXCLUSIVEADDRUSE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc | linger 00000000
+tcp SO_SNDBUF: get 0 err 0 len 4 value nonzero | set 0 err 0 | get 0 err 0 len 4 v 00800000cccccccc
+tcp SO_RCVBUF: get 0 err 0 len 4 value nonzero | set 0 err 0 | get 0 err 0 len 4 v 00800000cccccccc
+tcp SO_SNDLOWAT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_RCVLOWAT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_SNDTIMEO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v d2040000cccccccc
+tcp SO_RCVTIMEO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v d2040000cccccccc
+tcp SO_ERROR: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+tcp SO_TYPE: get 0 err 4660 len 16 v 01000000cccccccc | set -1 err 10042 | get 0 err 4660 len 16 v 01000000cccccccc
+tcp SO_MAX_MSG_SIZE: get 0 err 4660 len 4 v e3ff0000cccccccc | set -1 err 10042 | get 0 err 4660 len 4 v e3ff0000cccccccc
+tcp SO_CONDITIONAL_ACCEPT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_RANDOMIZE_PORT: get -1 err 10042 len 16 v cccccccccccccccc | set 0 err 4660 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_MAXDG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_MAXPATHDG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp SO_OPENTYPE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 20000000cccccccc
+tcp SO_CONNECT_TIME: get 0 err 0 len 4 v ffffffffcccccccc | set -1 err 10042 | get 0 err 0 len 4 v ffffffffcccccccc
+tcp TCP_NODELAY: get 0 err 0 len 1 v 00cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+tcp TCP_EXPEDITED_1122: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp TCP_KEEPALIVE: get 0 err 0 len 4 v 201c0000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 1e000000cccccccc
+tcp TCP_MAXSEG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp TCP_MAXRT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+tcp TCP_KEEPCNT: get 0 err 0 len 4 v 09000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 03000000cccccccc
+tcp TCP_KEEPINTVL: get 0 err 0 len 4 v 4b000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 03000000cccccccc
+tcp IP_OPTIONS: get 0 err 0 len 0 v cccccccccccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+tcp IP_HDRINCL: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+tcp IP_TOS: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 08000000cccccccc
+tcp IP_TTL: get 0 err 0 len 4 v 40000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 09000000cccccccc
+tcp IP_MULTICAST_TTL: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+tcp IP_MULTICAST_LOOP: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+tcp IP_DONTFRAGMENT: get 0 err 0 len 4 v 01000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+tcp IP_PKTINFO: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+udp SO_DEBUG: get 0 err 0 len 16 v 00000000cccccccc | set 0 err 4660 | get 0 err 0 len 16 v 00000000cccccccc
+udp SO_ACCEPTCONN: get 0 err 0 len 4 v 00000000cccccccc | set -1 err 10042 | get 0 err 0 len 4 v 00000000cccccccc
+udp SO_REUSEADDR: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+udp SO_KEEPALIVE: get 0 err 0 len 1 v 00cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+udp SO_DONTROUTE: get 0 err 0 len 1 v 01cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+udp SO_BROADCAST: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+udp SO_USELOOPBACK: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_LINGER: get -1 err 10042 len 16 v cccccccccccccccc | set 0 err 0 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_OOBINLINE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+udp SO_DONTLINGER: get -1 err 10042 len 16 v cccccccccccccccc | set 0 err 0 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_EXCLUSIVEADDRUSE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+udp SO_SNDBUF: get 0 err 0 len 4 value nonzero | set 0 err 0 | get 0 err 0 len 4 v 00800000cccccccc
+udp SO_RCVBUF: get 0 err 0 len 4 value nonzero | set 0 err 0 | get 0 err 0 len 4 v 00800000cccccccc
+udp SO_SNDLOWAT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_RCVLOWAT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_SNDTIMEO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v d2040000cccccccc
+udp SO_RCVTIMEO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v d2040000cccccccc
+udp SO_ERROR: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+udp SO_TYPE: get 0 err 4660 len 16 v 02000000cccccccc | set -1 err 10042 | get 0 err 4660 len 16 v 02000000cccccccc
+udp SO_MAX_MSG_SIZE: get 0 err 4660 len 4 v e3ff0000cccccccc | set -1 err 10042 | get 0 err 4660 len 4 v e3ff0000cccccccc
+udp SO_CONDITIONAL_ACCEPT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_RANDOMIZE_PORT: get -1 err 10042 len 16 v cccccccccccccccc | set 0 err 4660 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_MAXDG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_MAXPATHDG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp SO_OPENTYPE: get 0 err 0 len 4 v 20000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 20000000cccccccc
+udp SO_CONNECT_TIME: get 0 err 0 len 4 v ffffffffcccccccc | set -1 err 10042 | get 0 err 0 len 4 v ffffffffcccccccc
+udp TCP_NODELAY: get -1 err 10045 len 1 v cccccccccccccccc | set -1 err 10022 | get -1 err 10045 len 1 v cccccccccccccccc
+udp TCP_EXPEDITED_1122: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp TCP_KEEPALIVE: get -1 err 10045 len 4 v cccccccccccccccc | set -1 err 10022 | get -1 err 10045 len 4 v cccccccccccccccc
+udp TCP_MAXSEG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp TCP_MAXRT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+udp TCP_KEEPCNT: get -1 err 10045 len 4 v cccccccccccccccc | set -1 err 10022 | get -1 err 10045 len 4 v cccccccccccccccc
+udp TCP_KEEPINTVL: get -1 err 10045 len 4 v cccccccccccccccc | set -1 err 10022 | get -1 err 10045 len 4 v cccccccccccccccc
+udp IP_OPTIONS: get 0 err 0 len 0 v cccccccccccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+udp IP_HDRINCL: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+udp IP_TOS: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 08000000cccccccc
+udp IP_TTL: get 0 err 0 len 4 v 40000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 09000000cccccccc
+udp IP_MULTICAST_TTL: get 0 err 0 len 4 v 01000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 03000000cccccccc
+udp IP_MULTICAST_LOOP: get 0 err 0 len 4 v 01000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+udp IP_DONTFRAGMENT: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+udp IP_PKTINFO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+listener SO_DEBUG: get 0 err 0 len 16 v 00000000cccccccc | set 0 err 4660 | get 0 err 0 len 16 v 00000000cccccccc
+listener SO_ACCEPTCONN: get 0 err 0 len 4 v 01000000cccccccc | set -1 err 10042 | get 0 err 0 len 4 v 01000000cccccccc
+listener SO_REUSEADDR: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+listener SO_KEEPALIVE: get 0 err 0 len 1 v 00cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+listener SO_DONTROUTE: get 0 err 0 len 1 v 01cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+listener SO_BROADCAST: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+listener SO_USELOOPBACK: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_LINGER: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000700cccccccc
+listener SO_OOBINLINE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+listener SO_DONTLINGER: get 0 err 0 len 4 v 01000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc | linger 01000000
+listener SO_EXCLUSIVEADDRUSE: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc | linger 00000000
+listener SO_SNDBUF: get 0 err 0 len 4 value nonzero | set 0 err 0 | get 0 err 0 len 4 v 00800000cccccccc
+listener SO_RCVBUF: get 0 err 0 len 4 value nonzero | set 0 err 0 | get 0 err 0 len 4 v 00800000cccccccc
+listener SO_SNDLOWAT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_RCVLOWAT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_SNDTIMEO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v d2040000cccccccc
+listener SO_RCVTIMEO: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v d2040000cccccccc
+listener SO_ERROR: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+listener SO_TYPE: get 0 err 4660 len 16 v 01000000cccccccc | set -1 err 10042 | get 0 err 4660 len 16 v 01000000cccccccc
+listener SO_MAX_MSG_SIZE: get 0 err 4660 len 4 v e3ff0000cccccccc | set -1 err 10042 | get 0 err 4660 len 4 v e3ff0000cccccccc
+listener SO_CONDITIONAL_ACCEPT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_RANDOMIZE_PORT: get -1 err 10042 len 16 v cccccccccccccccc | set 0 err 4660 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_MAXDG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_MAXPATHDG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener SO_OPENTYPE: get 0 err 0 len 4 v 20000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 20000000cccccccc
+listener SO_CONNECT_TIME: get 0 err 0 len 4 v ffffffffcccccccc | set -1 err 10042 | get 0 err 0 len 4 v ffffffffcccccccc
+listener TCP_NODELAY: get 0 err 0 len 1 v 00cccccccccccccc | set 0 err 0 | get 0 err 0 len 1 v 01cccccccccccccc
+listener TCP_EXPEDITED_1122: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener TCP_KEEPALIVE: get 0 err 0 len 4 v 201c0000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 1e000000cccccccc
+listener TCP_MAXSEG: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener TCP_MAXRT: get -1 err 10042 len 16 v cccccccccccccccc | set -1 err 10042 | get -1 err 10042 len 16 v cccccccccccccccc
+listener TCP_KEEPCNT: get 0 err 0 len 4 v 09000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 03000000cccccccc
+listener TCP_KEEPINTVL: get 0 err 0 len 4 v 4b000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 03000000cccccccc
+listener IP_OPTIONS: get 0 err 0 len 0 v cccccccccccccccc | set 0 err 0 | get 0 err 0 len 4 v 00000000cccccccc
+listener IP_HDRINCL: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+listener IP_TOS: get 0 err 0 len 4 v 00000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 08000000cccccccc
+listener IP_TTL: get 0 err 0 len 4 v 40000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 09000000cccccccc
+listener IP_MULTICAST_TTL: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+listener IP_MULTICAST_LOOP: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+listener IP_DONTFRAGMENT: get 0 err 0 len 4 v 01000000cccccccc | set 0 err 0 | get 0 err 0 len 4 v 01000000cccccccc
+listener IP_PKTINFO: get -1 err 10022 len 16 v cccccccccccccccc | set -1 err 10022 | get -1 err 10022 len 16 v cccccccccccccccc
+getsockopt unknown option: ret -1 err 10042 len 4 v cccccccc
+getsockopt unknown level: ret -1 err 10022 len 4 v cccccccc
+getsockopt unknown TCP option: ret -1 err 10042 len 4 v cccccccc
+getsockopt unknown IP option: ret -1 err 10042 len 4 v cccccccc
+getsockopt UDP level on tcp: ret -1 err 10042 len 4 v cccccccc
+setsockopt unknown option: ret -1 err 10042
+setsockopt unknown level: ret -1 err 10022
+setsockopt NULL value len 4: ret -1 err 10014
+setsockopt NULL value len 0: ret -1 err 10014
+setsockopt NULL value SO_LINGER: ret -1 err 10014
+getsockopt NULL value: ret -1 err 10014 len 4 v cccccccc
+getsockopt NULL length: ret -1 err 10014 len 4 v cccccccc
+getsockopt closed socket: ret -1 err 10038 len 4 v cccccccc
+setsockopt closed socket: ret -1 err 10038
+udp lo/lo none then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo bound none then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo listening none then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp any/lo none then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/any none then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp lo/lo none then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp lo/lo bound none then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp lo/lo listening none then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp any/lo none then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp lo/any none then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp lo/lo none then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo bound none then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo listening none then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp any/lo none then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/any none then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp lo/lo reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo bound reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo listening reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp any/lo reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/any reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp lo/lo reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind 0 err 0 listen 0 err 0
+tcp lo/lo bound reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind 0 err 0 listen 0 err 0
+tcp lo/lo listening reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp any/lo reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind 0 err 0 listen 0 err 0
+tcp lo/any reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp lo/lo reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo bound reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo listening reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp any/lo reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/any reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp lo/lo exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo bound exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo listening exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp any/lo exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/any exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp lo/lo exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp lo/lo bound exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp lo/lo listening exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp any/lo exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp lo/any exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp lo/lo exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo bound exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/lo listening exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp any/lo exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp lo/any exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp set after bind reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp set after bind reuse then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp set after bind reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind 0 err 0 listen 0 err 0
+tcp set after bind reuse then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp set after bind reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp set after bind reuse then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp set after bind exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp set after bind exclusive then none: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+udp set after bind exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+tcp set after bind exclusive then reuse: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10013 listen 0 err 0
+udp set after bind exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+tcp set after bind exclusive then exclusive: set 0 bind 0 err 0 listen 0 err 0 | set 0 bind -1 err 10048 listen 0 err 0
+SO_REUSEADDR 1: ret 0 err 0
+then SO_EXCLUSIVEADDRUSE 1: ret -1 err 10022
+SO_REUSEADDR 0: ret 0 err 0
+SO_EXCLUSIVEADDRUSE 1: ret 0 err 0
+then SO_REUSEADDR 1: ret -1 err 10022
+SO_CONNECT_TIME listener: ret 0 err 0 value ffffffff len 4
+SO_ERROR after blocking refused: ret 0 err 0 value 10061
+SO_ERROR after blocking refused, again: ret 0 err 0 value 10061
+setsockopt SO_ERROR with one pending: ret 0 err 0
+SO_ERROR after that: ret 0 err 0 value 10061
+FIONBIO 1: ret 0 err 0 value 00000001
+recv unconnected after FIONBIO 1: ret -1 err 10057 buf cc
+FIONBIO 2: ret 0 err 0 value 00000002
+FIONBIO 0: ret 0 err 0 value 00000000
+FIONBIO NULL: ret -1 err 10014
+FIONREAD unconnected: ret 0 err 0 value 00000000
+FIONREAD NULL: ret -1 err 10014
+SIOCATMARK unconnected: ret 0 err 0 value 00000001
+FIOASYNC 1: ret -1 err 10045 value 00000001
+unknown ioctl 0x12345678: ret -1 err 10045 value 00000001
+unknown ioctl 0: ret -1 err 10045 value 00000001
+ioctlsocket closed socket: ret -1 err 10038 value cccccccc
+ioctlsocket closed socket NULL: ret -1 err 10038
+FIONREAD listener: ret 0 err 0 value 00000000
+FIONREAD listener, one pending: ret 0 err 0 value 00000000
+FIONREAD nothing: ret 0 err 0 value 00000000
+SIOCATMARK nothing: ret 0 err 0 value 00000001
+FIONREAD 10 bytes: ret 0 err 0 value 0000000a
+FIONREAD 10 bytes, peer closed: ret 0 err 0 value 0000000a
+FIONREAD at end of stream: ret 0 err 0 value 00000000
+udp FIONREAD nothing: ret 0 err 0 value 00000000
+udp SIOCATMARK: ret -1 err 10022 value cccccccc
+udp FIONREAD 5 and 7: ret 0 err 0 value 00000005
+SIO_GET_INTERFACE_LIST out 0: ret -1 err 10014 bytes 00000000
+SIO_GET_INTERFACE_LIST out 1: ret -1 err 10014 bytes 00000000
+SIO_GET_INTERFACE_LIST out 75: ret -1 err 10014 bytes 00000000
+SIO_GET_INTERFACE_LIST out 76: ret 0 err 0 bytes 0000004c
+SIO_GET_INTERFACE_LIST out 2048: ret 0 err 0 bytes 0000004c
+interface list: ret 0 entries 1 rest 0
+loopback flags 00000005 address 020000007f00000100000000000000000000000000000000 broadcast 000000000000000000000000000000000000000000000000 netmask 02000000ff00000000000000000000000000000000000000
+SIO_GET_INTERFACE_LIST NULL count: ret -1 err 10014 bytes cccccccc
+SIO_KEEPALIVE_VALS in 8: ret -1 err 10014 bytes 00000000
+SIO_KEEPALIVE_VALS udp: ret -1 err 10022 bytes 00000000
+SIO_UDP_CONNRESET in 1: ret 0 err 0 bytes 00000000
+SIO_UDP_CONNRESET in 8: ret 0 err 0 bytes 00000000
+SIO_UDP_CONNRESET tcp: ret 0 err 0 bytes 00000000
+WSAIoctl FIONBIO in 4: ret 0 err 0 bytes 00000000
+WSAIoctl FIONBIO in 2: ret -1 err 10014 bytes cccccccc
+WSAIoctl FIONBIO NULL count: ret -1 err 10014 bytes cccccccc
+WSAIoctl FIONREAD out 4: ret 0 err 0 bytes 00000004
+WSAIoctl FIONREAD out 2: ret -1 err 10014 bytes cccccccc
+WSAIoctl unknown: ret -1 err 10045 bytes 00000000
+wsock32 has setsockopt 1 getsockopt 1
+IP_TOS set through wsock32: ret 0 err 0
+IP_TOS set through wsock32: wsock32 8 -> 0 err 0 len 4 value 8 | ws2_32 3 -> 0 err 0 len 4 value 8
+IP_TOS set through ws2_32: ret 0 err 0
+IP_TOS set through ws2_32: wsock32 8 -> 0 err 0 len 4 value 9 | ws2_32 3 -> 0 err 0 len 4 value 9
+IP_TTL set through wsock32: ret 0 err 0
+IP_TTL set through wsock32: wsock32 7 -> 0 err 0 len 4 value 11 | ws2_32 4 -> 0 err 0 len 4 value 11
+IP_TTL set through ws2_32: ret 0 err 0
+IP_TTL set through ws2_32: wsock32 7 -> 0 err 0 len 4 value 12 | ws2_32 4 -> 0 err 0 len 4 value 12
+IP_MULTICAST_TTL set through wsock32: ret 0 err 0
+IP_MULTICAST_TTL set through wsock32: wsock32 3 -> 0 err 0 len 4 value 5 | ws2_32 10 -> 0 err 0 len 4 value 5
+IP_MULTICAST_TTL set through ws2_32: ret 0 err 0
+IP_MULTICAST_TTL set through ws2_32: wsock32 3 -> 0 err 0 len 4 value 6 | ws2_32 10 -> 0 err 0 len 4 value 6
+IP_MULTICAST_LOOP set through wsock32: ret 0 err 0
+IP_MULTICAST_LOOP set through wsock32: wsock32 4 -> 0 err 0 len 4 value 0 | ws2_32 11 -> 0 err 0 len 4 value 0
+IP_MULTICAST_LOOP set through ws2_32: ret 0 err 0
+IP_MULTICAST_LOOP set through ws2_32: wsock32 4 -> 0 err 0 len 4 value 1 | ws2_32 11 -> 0 err 0 len 4 value 1
+IP_DONTFRAGMENT set through wsock32: ret 0 err 0
+IP_DONTFRAGMENT set through wsock32: wsock32 9 -> 0 err 0 len 4 value 1 | ws2_32 14 -> 0 err 0 len 4 value 1
+IP_DONTFRAGMENT set through ws2_32: ret 0 err 0
+IP_DONTFRAGMENT set through ws2_32: wsock32 9 -> 0 err 0 len 4 value 1 | ws2_32 14 -> 0 err 0 len 4 value 1
+IP_MULTICAST_IF 127.0.0.1 through wsock32: ret 0 err 0
+IP_MULTICAST_IF through ws2_32: ret 0 err 0 len 4 v 7f000001
+IP_MULTICAST_IF through wsock32: ret 0 err 0 len 4 v 7f000001
+wsock32 add membership (5), len 4: ret -1 err 10014
+ws2_32 option 5, len 4: ret -1 err 10042
+ws2_32 add membership (12), len 4: ret -1 err 10014
+wsock32 add membership of 127.0.0.1: ret -1 err 10022
+ws2_32 add membership of 127.0.0.1: ret -1 err 10022
+wsock32 drop membership (6) never joined: ret -1 err 10022
+ws2_32 drop membership (13) never joined: ret -1 err 10022
+wsock32 TCP_NODELAY: ret 0 err 0
+wsock32 SO_KEEPALIVE: ret 0 err 0
+wsock32 unknown IP option: ret -1 err 10042
+SO_KEEPALIVE len 0: set -1 err 10014 then 0 len 1 v 00cccccc | get -1 err 10014 len 0 v cccccccccccccccc
+SO_KEEPALIVE len 1: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+SO_KEEPALIVE len 2: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+SO_KEEPALIVE len 3: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+SO_KEEPALIVE len 4: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+SO_KEEPALIVE len 8: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+SO_KEEPALIVE len -1: set -1 err 10055 then 0 len 1 v 00cccccc | get -1 err 10014 len -1 v cccccccccccccccc
+SO_BROADCAST len 0: set 0 err 0 then 0 len 4 v 00000000 | get -1 err 10014 len 0 v cccccccccccccccc
+SO_BROADCAST len 1: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 1 v 01cccccccccccccc
+SO_BROADCAST len 2: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 1 v 0100cccccccccccc
+SO_BROADCAST len 3: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 1 v 010000cccccccccc
+SO_BROADCAST len 4: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 4 v 01000000cccccccc
+SO_BROADCAST len 8: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 4 v 01000000cccccccc
+SO_BROADCAST len -1: set 0 err 0 then 0 len 4 v 01000000 | get -1 err 10014 len -1 v cccccccccccccccc
+TCP_NODELAY len 0: set -1 err 10014 then 0 len 1 v 00cccccc | get -1 err 10014 len 0 v cccccccccccccccc
+TCP_NODELAY len 1: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+TCP_NODELAY len 2: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+TCP_NODELAY len 3: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+TCP_NODELAY len 4: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+TCP_NODELAY len 8: set 0 err 0 then 0 len 1 v 01cccccc | get 0 err 0 len 1 v 01cccccccccccccc
+TCP_NODELAY len -1: set -1 err 10055 then 0 len 1 v 00cccccc | get -1 err 10014 len -1 v cccccccccccccccc
+SO_LINGER len 0: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 0 v cccccccccccccccc
+SO_LINGER len 1: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 1 v 00cccccccccccccc
+SO_LINGER len 2: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 2 v 0000cccccccccccc
+SO_LINGER len 3: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 3 v 000000cccccccccc
+SO_LINGER len 4: set 0 err 0 then 0 len 4 v 0100cccc | get 0 err 0 len 4 v 0100cccccccccccc
+SO_LINGER len 8: set 0 err 0 then 0 len 4 v 0100cccc | get 0 err 0 len 4 v 0100cccccccccccc
+SO_LINGER len -1: set 0 err 0 then 0 len 4 v 0100cccc | get -1 err 10014 len -1 v cccccccccccccccc
+SO_DONTLINGER len 0: set 0 err 0 then 0 len 4 v 01000000 | get -1 err 10014 len 0 v cccccccccccccccc
+SO_DONTLINGER len 1: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 1 v 01cccccccccccccc
+SO_DONTLINGER len 2: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 1 v 0100cccccccccccc
+SO_DONTLINGER len 3: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 1 v 010000cccccccccc
+SO_DONTLINGER len 4: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 4 v 01000000cccccccc
+SO_DONTLINGER len 8: set 0 err 0 then 0 len 4 v 01000000 | get 0 err 0 len 4 v 01000000cccccccc
+SO_DONTLINGER len -1: set 0 err 0 then 0 len 4 v 01000000 | get -1 err 10014 len -1 v cccccccccccccccc
+SO_RCVBUF len 0: set -1 err 10014 then 0 len 4 v 00000200 | get -1 err 10014 len 0 v cccccccccccccccc
+SO_RCVBUF len 1: set -1 err 10014 then 0 len 4 v 00000200 | get -1 err 10014 len 1 v 00cccccccccccccc
+SO_RCVBUF len 2: set -1 err 10014 then 0 len 4 v 00000200 | get -1 err 10014 len 2 v 0000cccccccccccc
+SO_RCVBUF len 3: set -1 err 10014 then 0 len 4 v 00000200 | get -1 err 10014 len 3 v 000000cccccccccc
+SO_RCVBUF len 4: set 0 err 0 then 0 len 4 v 00cccccc | get 0 err 0 len 4 v 00cccccccccccccc
+SO_RCVBUF len 8: set 0 err 0 then 0 len 4 v 00cccccc | get 0 err 0 len 4 v 00cccccccccccccc
+SO_RCVBUF len -1: set 0 err 0 then 0 len 4 v 00cccccc | get -1 err 10014 len -1 v cccccccccccccccc
+SO_RCVTIMEO len 0: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 0 v cccccccccccccccc
+SO_RCVTIMEO len 1: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 1 v cccccccccccccccc
+SO_RCVTIMEO len 2: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 2 v cccccccccccccccc
+SO_RCVTIMEO len 3: set -1 err 10014 then 0 len 4 v 00000000 | get -1 err 10014 len 3 v cccccccccccccccc
+SO_RCVTIMEO len 4: set 0 err 0 then 0 len 4 v d2cccccc | get 0 err 0 len 4 v d2cccccccccccccc
+SO_RCVTIMEO len 8: set 0 err 0 then 0 len 4 v d2cccccc | get 0 err 0 len 4 v d2cccccccccccccc
+SO_RCVTIMEO len -1: set 0 err 0 then 0 len 4 v d2cccccc | get -1 err 10014 len -1 v cccccccccccccccc
+IP_TTL len 0: set -1 err 10014 then 0 len 4 v 40000000 | get -1 err 10014 len 0 v cccccccccccccccc
+IP_TTL len 1: set 0 err 0 then 0 len 4 v 09000000 | get 0 err 0 len 1 v 09cccccccccccccc
+IP_TTL len 2: set 0 err 0 then 0 len 4 v 09000000 | get 0 err 0 len 1 v 09cccccccccccccc
+IP_TTL len 3: set 0 err 0 then 0 len 4 v 09000000 | get 0 err 0 len 1 v 09cccccccccccccc
+IP_TTL len 4: set -1 err 10022 then 0 len 4 v 40000000 | get 0 err 0 len 4 v 40000000cccccccc
+IP_TTL len 8: set -1 err 10022 then 0 len 4 v 40000000 | get 0 err 0 len 4 v 40000000cccccccc
+IP_TTL len -1: set -1 err 10055 then 0 len 4 v 40000000 | get -1 err 10014 len -1 v cccccccccccccccc
+setsockopt len 100000: ret 0 err 0
+end

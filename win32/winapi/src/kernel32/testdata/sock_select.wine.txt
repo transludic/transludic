@@ -1,0 +1,101 @@
+# wine: wine-12.0-rc1
+# ws2_32: build_module Loaded L"C:\\windows\\system32\\ws2_32.dll" at 7AA20000: builtin
+# wsock32: build_module Loaded L"C:\\windows\\system32\\wsock32.dll" at 7A790000: builtin
+sizeof SOCKET 4
+sizeof fd_set 260
+offsetof fd_set.fd_count 0
+offsetof fd_set.fd_array 4
+sizeof struct timeval 8
+offsetof struct timeval.tv_usec 4
+sizeof WSABUF 8
+offsetof WSABUF.len 0
+offsetof WSABUF.buf 4
+sizeof struct hostent 16
+offsetof struct hostent.h_name 0
+offsetof struct hostent.h_aliases 4
+offsetof struct hostent.h_addrtype 8
+offsetof struct hostent.h_length 10
+offsetof struct hostent.h_addr_list 12
+sizeof struct sockaddr_in 16
+offsetof struct sockaddr_in.sin_port 2
+offsetof struct sockaddr_in.sin_addr 4
+sizeof struct linger 4
+sizeof struct in_addr 4
+sizeof WSADATA 400
+offsetof WSADATA.szDescription 4
+offsetof WSADATA.szSystemStatus 261
+offsetof WSADATA.iMaxSockets 390
+offsetof WSADATA.iMaxUdpDg 392
+offsetof WSADATA.lpVendorInfo 396
+sizeof INTERFACE_INFO 76
+sizeof WSAPROTOCOL_INFOA 372
+sizeof WSAPROTOCOL_INFOW 628
+sizeof struct addrinfo 32
+offsetof struct addrinfo.ai_addrlen 16
+offsetof struct addrinfo.ai_canonname 20
+offsetof struct addrinfo.ai_addr 24
+offsetof struct addrinfo.ai_next 28
+all sets NULL: ret -1 err 10022
+all sets NULL, 100 ms: ret -1 err 10022 before 80..3000 ms
+all sets empty: ret -1 err 10022 read 0 [....] write 0 [....] except 0 [....]
+count 0 over a filled array: ret -1 err 10022 read 0 [ABC.]
+count 0 beside a ready set: ret 1 err 0 read 0 [ABC.] write 1 [A...]
+the same socket twice: ret 1 err 0 write 1 [AA..]
+ready, not ready, the ready one again: ret 1 err 0 read 1 [BCB.]
+mixed read and write: ret 4 err 0 read 1 [BBA.] write 3 [ABC.]
+nothing ready, zero timeout: ret 0 err 0 read 0 [CA..]
+one set ready, the other not: ret 1 err 0 read 0 [C...] write 1 [A...]
+except set of an idle udp socket: ret 0 err 0 except 0 [A...]
+a bogus socket in the read set: ret -1 err 10038 read 2 [B?..] write 1 [A...]
+a bogus socket in the write set: ret -1 err 10038 read 1 [B...] write 2 [A?..]
+a closed socket: ret -1 err 10038 read 2 [BD..]
+INVALID_SOCKET: ret -1 err 10038 read 2 [B?..]
+socket 0: ret -1 err 10038 read 2 [B?..]
+a bogus socket in the except set: ret -1 err 10038 write 1 [A...] except 1 [?...]
+65 times one socket: ret 1 err 0 write 1 [AAAA]
+65 entries, the last one ready: ret 1 err 0 read 1 [BCCC]
+100 unbound udp sockets, write: ret 100 err 0 count 100 in order 1
+nfds -1: ret 1, timeval after 0 5000
+__WSAFDIsSet: 65th of 65 1
+__WSAFDIsSet: past the count 0
+listener, nothing: ret 0 err 0 read 0 write 0 except 0
+listener, connection pending: ret 1 err 0 read 1 write 0 except 0
+connected, idle: ret 1 err 0 read 0 write 1 except 0
+connected, data: ret 2 err 0 read 1 write 1 except 0
+data then peer closed: ret 2 err 0 read 1 write 1 except 0
+peer closed, data read: ret 2 err 0 read 1 write 1 except 0
+peer reset: ret 2 err 0 read 1 write 1 except 0
+own SD_RECEIVE: ret 1 err 0 read 0 write 1 except 0
+own SD_SEND too: ret 1 err 0 read 0 write 1 except 0
+tcp as created: ret 0 err 0 read 0 write 0 except 0
+tcp bound: ret 0 err 0 read 0 write 0 except 0
+udp as created: ret 1 err 0 read 0 write 1 except 0
+udp bound: ret 1 err 0 read 0 write 1 except 0
+oob byte only: all sets: ret 2 err 0 read 0 write 1 except 1
+oob byte read: all sets: ret 1 err 0 read 0 write 1 except 0
+oobinline byte only: all sets: ret 2 err 0 read 1 write 1 except 0
+oobinline byte read: all sets: ret 1 err 0 read 0 write 1 except 0
+timeout {-1,0}: ret 0 err 0 at once
+timeout {0,-1}: ret 0 err 0 at once
+timeout {0,-1000000}: ret 0 err 0 at once
+timeout {-1,500000}: ret 0 err 0 at once
+timeout {1,-900000}: ret 0 err 0 at once
+timeout {0,999999}: ret 0 err 0 after a while
+timeout {0,1500000}: ret 0 err 0 after a while
+timeout {2147483647,0}: blocked, woken by data: ret 1
+timeout {-1,-1}: ret 0 err 0 at once
+timeout NULL: blocked, woken by data: ret 1
+all sets NULL, timeout NULL: ret -1 err 10022 at once
+woken by a connection: ret 1 err 0 read 1 1
+woken by data: ret 1 err 0 read 1 1 except 0 0
+woken by the peer closing: ret 1 err 0 read 1 1 except 0 0
+woken by out-of-band data: ret 1 err 0 read 0 0 except 1 1
+shutdown SD_BOTH under select: ret 0 err 0
+select when its socket was shut down: still blocked
+closesocket under select: ret 0 err 4660
+select when its socket was closed: ret 1 err 0 read 1 1
+closesocket under select, udp: ret 0 err 4660
+select when its udp socket was closed: ret 1 err 0 read 1 1
+pending connect, queue accepted: ret 1 err 0 read 0 0 write 1 1 except 0 0
+pending connect, listener closed: ret 1 err 0 read 0 0 write 0 0 except 1 1
+end

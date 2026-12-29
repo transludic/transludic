@@ -17,6 +17,9 @@ misc = { package = "winapi_misc", path = "../winapi_misc" }
 # BUILTIN_TABLE's entries are runtime::ContFn.
 runtime = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+vulkan_1 = { path = "../vulkan_1", optional = true }
+
 [dev-dependencies]
 winapi_core = { package = "winapi", path = "../winapi", default-features = false, features = ["test-util"] }
 
@@ -25,6 +28,9 @@ winapi_core = { package = "winapi", path = "../winapi", default-features = false
 default = ["interp"]
 interp = ["winapi_core/interp"]
 x64 = ["winapi_core/x64", "d3dx9/x64", "misc/x64"]
+# vulkan-1.dll (win32/vulkan_1) and its rows in the tables: for whoever runs 64-bit programs. Off, a
+# program for 32 bits has nothing of it, with or without x64. No effect on the web.
+vulkan = ["x64", "dep:vulkan_1"]
 host-heap-stats = ["winapi_core/host-heap-stats"]
 # This crate's BUILTIN_TABLE (every crate's builtins), for win32/pe-interp; the core's own table
 # isn't needed.

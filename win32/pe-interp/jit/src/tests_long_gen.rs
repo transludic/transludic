@@ -164,7 +164,7 @@ pub(crate) struct Inst {
 /// The instruction of `code` in arrangement `var` (None: it has an operand kind no
 /// arrangement here covers, or doesn't encode this way). `imm`: the 8-bit immediate, else
 /// one picked by the arrangement.
-fn instance(code: Code, v: usize, imm: Option<i64>, l: &Lay) -> Result<Option<Inst>, K> {
+pub(crate) fn instance(code: Code, v: usize, imm: Option<i64>, l: &Lay) -> Result<Option<Inst>, K> {
     let var = &VARS[v];
     let info = code.op_code();
     let mut i = Instruction::default();
@@ -400,7 +400,7 @@ pub(crate) fn instances(l: &Lay) -> (Vec<Inst>, BTreeMap<String, Vec<Code>>) {
     (out, left)
 }
 
-fn case_of(inst: &Inst) -> Case {
+pub(crate) fn case_of(inst: &Inst) -> Case {
     let (instr, mem) = (inst.instr, inst.mem);
     case(inst.name.clone(), move |a, l| {
         match mem {

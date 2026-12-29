@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use runtime::Context;
 use zerocopy::{FromBytes, IntoBytes};
 
+use crate::cpu_info::DIRECTDRAW_VIDEO_MEMORY;
 use crate::ddraw::{
     DD,
     ddraw::{DdIface, SurfIface, ddraw_iface_of, surface_addref, surface_iface},
@@ -372,9 +373,6 @@ pub fn evaluate_mode(this: u32) -> DD {
     DD::OK
 }
 
-/// The video memory the device has: 256 MB, what d3d9's GetAvailableTextureMem reports.
-const VIDEO_MEMORY: u32 = 256 << 20;
-
 /// Wine: dlls/ddraw/ddraw.c ddraw7_GetAvailableVidMem: both pointers NULL is
 /// DDERR_INVALIDPARAMS; total and free are the video memory less the display mode's frame
 /// buffer (nothing else counts against it here).
@@ -414,7 +412,7 @@ pub fn get_available_vid_mem(ctx: &mut Context, this: u32, total: u32, free: u32
         .div_ceil(4)
         .saturating_mul(4)
         .saturating_mul(h);
-    let left = VIDEO_MEMORY.saturating_sub(fb);
+    let left = DIRECTDRAW_VIDEO_MEMORY.saturating_sub(fb);
     for (p, v) in [
         (free, left.saturating_sub(video_memory_used(this))),
         (total, left),
@@ -471,7 +469,7 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
         .map_or(((640, 480, 4), Default::default()), |dd| {
             (dd.display_mode(), dd.create_mode)
         });
-    let left = VIDEO_MEMORY.saturating_sub(w.saturating_mul(bpp).saturating_mul(h));
+    let left = DIRECTDRAW_VIDEO_MEMORY.saturating_sub(w.saturating_mul(bpp).saturating_mul(h));
     put(0x3c, left);
     put(0x40, left.saturating_sub(video_memory_used(this)));
     put(0x60, 8);
