@@ -263,10 +263,11 @@ pub(super) fn expire() {
     if !holding() {
         return;
     }
-    let now = host::host().time();
     let mut notify = DinputNotify::default();
     {
         let mut st = super::lock();
+        // (With the lock taken: no key's time starts after `now`, which would read as late.)
+        let now = host::host().time();
         while let Some(front) = st.message_queue.held.front() {
             let late = front.late(now);
             let unhooked = owner() == 0 && front.in_hook.is_none();
@@ -303,10 +304,10 @@ impl Drop for Taken {
 /// Take `serial` out of the queue and pass it on; nothing if that was done already, as when its
 /// time ran out while the hook had it.
 fn finish(serial: u32, swallowed: bool) {
-    let now = host::host().time();
     let mut notify = DinputNotify::default();
     {
         let mut st = super::lock();
+        let now = host::host().time();
         let queue = &st.message_queue.held;
         let Some(at) = queue.iter().position(|h| h.serial == serial) else {
             return;
@@ -447,8 +448,7 @@ fn call(ctx: &mut Context, told: Told, serial: u32) -> bool {
     let (alt, message) = {
         let st = super::lock();
         let alt = st.input.alt_after(told.vkey, told.down);
-        let ctrl = st.input.ctrl_after(told.vkey, told.down);
-        let message = st.input.key_message(told.vkey, told.down, alt, ctrl);
+        let message = st.input.key_message(told.vkey, told.down);
         (alt, message as u32)
     };
     let mut flags = 0;

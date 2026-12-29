@@ -369,3 +369,38 @@ fn the_recorded_orders_of_alt() {
         },
     );
 }
+
+/// Recording: ll_r3, row "alt ctrl a a_up alt_up ctrl_up".
+#[test]
+fn alt_ctrl_a_then_alt_up_ctrl_up() {
+    in_own_process(
+        concat!(module_path!(), "::alt_ctrl_a_then_alt_up_ctrl_up"),
+        || {
+            told_and_posted(&[
+                (ALT, true, WM_SYSKEYDOWN),
+                (CTRL, true, WM_KEYDOWN),
+                (A, true, WM_KEYDOWN),
+                (A, false, WM_KEYUP),
+                (ALT, false, WM_SYSKEYUP),
+                (CTRL, false, WM_KEYUP),
+            ]);
+        },
+    );
+}
+
+/// Recording: ll_r3, row "lalt ralt lalt_up ralt_up".
+#[test]
+fn left_alt_right_alt_let_go_in_order() {
+    in_own_process(
+        concat!(module_path!(), "::left_alt_right_alt_let_go_in_order"),
+        || {
+            const RIGHT_ALT: (u32, u8) = (0xa5, 0x38);
+            told_and_posted(&[
+                (ALT, true, WM_SYSKEYDOWN),
+                (RIGHT_ALT, true, WM_SYSKEYDOWN),
+                (ALT, false, WM_SYSKEYUP),
+                (RIGHT_ALT, false, WM_KEYUP),
+            ]);
+        },
+    );
+}

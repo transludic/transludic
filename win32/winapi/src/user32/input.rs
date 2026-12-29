@@ -423,8 +423,10 @@ pub struct Input {
     /// tests/input.c 1206-1213, KEY_MSG(WM_KEYDOWN, 0, VK_PACKET) then WM_CHAR(0x3c0)).
     packet_char: Option<u16>,
     keys: [u8; 256],
-    /// A key other than Alt went down or up since Alt last went down.
-    alt_used: bool,
+    /// The last system key was Alt going down, so its release is one too (note_key).
+    alt_alone: bool,
+    /// The message of the key noted last.
+    last_key_message: WM,
     /// Indexed by DirectInput scan code, holding KEY_DOWN.
     dik: [u8; 256],
     /// Keys pressed since GetAsyncKeyState last reported them, by VK_* code: Wine's 0x40
@@ -452,7 +454,8 @@ impl Default for Input {
             msg_keys: [0; 256],
             packet_char: None,
             keys: [0; 256],
-            alt_used: false,
+            alt_alone: false,
+            last_key_message: WM::KEYDOWN,
             dik: [0; 256],
             async_pressed: [false; 256],
             async_released: [0; 256],
@@ -852,22 +855,25 @@ impl Input {
         self.on_key_dinput(key, down);
     }
 
-    /// Key `vkey` went down or up (before the key state has it): whether Alt, once pressed,
-    /// was used meanwhile. Ctrl going down doesn't use it, its release does. Alt pressed with
-    /// Ctrl down counts as used (recorded: testdata/doom_llalt.wine.txt).
-    pub(super) fn note_alt(&mut self, vkey: u8, down: bool) {
-        if matches!(vkey, 0x12 | 0xa4 | 0xa5) {
-            if down && !self.key_down(0x12) {
-                self.alt_used = self.key_down(0x11);
-            }
-        } else if !(down && matches!(vkey, 0x11 | 0xa2 | 0xa3)) {
-            self.alt_used = true;
+    /// Key `vkey` went down or up (before the key state has it): its message, kept for the one
+    /// posted, and whether Alt's release will be a system key.
+    pub(super) fn note_key(&mut self, vkey: u8, down: bool) {
+        let message = self.key_message(vkey, down);
+        if matches!(message, WM::SYSKEYDOWN | WM::SYSKEYUP) {
+            self.alt_alone = down && super::message::is_alt(vkey);
         }
+        self.last_key_message = message;
     }
 
-    /// message.rs key_message with this state's use of Alt.
-    pub(super) fn key_message(&self, vkey: u8, down: bool, alt: bool, ctrl: bool) -> WM {
-        super::message::key_message(vkey, down, alt, ctrl, self.alt_used)
+    /// The message of key `vkey` going down or up, before the key state has it (note_key).
+    pub(super) fn key_message(&self, vkey: u8, down: bool) -> WM {
+        let (alt, ctrl) = (self.alt_after(vkey, down), self.ctrl_after(vkey, down));
+        super::message::key_message(vkey, down, alt, ctrl, self.alt_alone)
+    }
+
+    /// The message of the key noted last.
+    pub(super) fn last_key_message(&self) -> WM {
+        self.last_key_message
     }
 
     /// Whether Alt is down once key `vkey` has gone down or up.

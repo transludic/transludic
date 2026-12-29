@@ -342,18 +342,22 @@ fn mouse_coords_in(st: &State, hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
     )
 }
 
+/// VK_MENU, VK_LMENU, VK_RMENU.
+pub(super) fn is_alt(vkey: u8) -> bool {
+    matches!(vkey, 0x12 | 0xa4 | 0xa5)
+}
+
 /// The message of key `vkey` going down or up; `alt`, `ctrl`: Alt and Ctrl are down once it
-/// has; `alt_used`: Alt went down with Ctrl down, or since then a key other than Ctrl went down
-/// or a key went up (input.rs note_alt).
-pub(super) fn key_message(vkey: u8, down: bool, alt: bool, ctrl: bool, alt_used: bool) -> WM {
+/// has; `alt_alone`: the last system key was Alt going down (input.rs note_key).
+pub(super) fn key_message(vkey: u8, down: bool, alt: bool, ctrl: bool, alt_alone: bool) -> WM {
     // "System" keys: F10, keys with Alt held, and Alt itself (Microsoft's WM_SYSKEYDOWN
     // page), but none that leaves Ctrl down (AltGr is Ctrl with Alt; Windows: Wine's
     // tests/msg.c WmCtrlAltVkN, tests/input.c lmenu_lcontrol_vkey). Letting Alt go is one
-    // only if it was not used meanwhile, Ctrl held or not (recorded: testdata/
-    // doom_llkeys.wine.txt, cases "alt_tab_swallowed" and "alt_then_a").
-    let is_alt = matches!(vkey, 0x12 | 0xa4 | 0xa5);
+    // only if no system key came after it went down as one, Ctrl held or not (recorded:
+    // testdata/doom_llalt.wine.txt, doom_llkeys.wine.txt).
+    let is_alt = is_alt(vkey);
     let system = if is_alt && !down {
-        !alt_used
+        alt_alone
     } else {
         vkey == 0x79 || ((alt || is_alt) && !ctrl)
     };
@@ -385,8 +389,8 @@ fn key_msg_in(st: &State, hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG
         lParam |= 1 << 31;
     }
 
-    let ctrl = st.input.key_down(0x11); // VK_CONTROL
-    let message = st.input.key_message(key.vkey, down, alt, ctrl);
+    // (enqueue_now noted this key.)
+    let message = st.input.last_key_message();
 
     MSG {
         hwnd,
@@ -1200,8 +1204,8 @@ impl State {
         // same state, and this is the only place host events are consumed.
         // (A swallowed key too counts as used with Alt.)
         match &msg {
-            host::Message::KeyDown(key) => self.input.note_alt(key.vkey, true),
-            host::Message::KeyUp(key) => self.input.note_alt(key.vkey, false),
+            host::Message::KeyDown(key) => self.input.note_key(key.vkey, true),
+            host::Message::KeyUp(key) => self.input.note_key(key.vkey, false),
             _ => {}
         }
         match &mut msg {
