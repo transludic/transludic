@@ -470,7 +470,7 @@ pub fn UnhookWindowsHookEx(_ctx: &mut Context, hhk: u32) -> bool {
 
 /// Wine: dlls/user32/hook.c CallNextHookEx (win32u NtUserCallNextHookEx): the next hook's
 /// result, 0 when there is none (hooks.rs call_next; the handle passed is ignored, as Wine's).
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn CallNextHookEx(ctx: &mut Context, _hhk: u32, nCode: i32, wParam: u32, lParam: u32) -> u32 {
     super::hooks::call_next(ctx, nCode, wParam, lParam)
 }

@@ -79,7 +79,10 @@ fn post_after_the_look_get() {
 fn post_after_the_look_get_napping() {
     let mut ctx = main_thread();
     TEST_NAP_MS.store(HOUR_MS, Ordering::Relaxed);
-    assert_ne!(SetTimer(&mut ctx, HWND::null(), 0, HOUR_MS, Ptr::new(0)), 0);
+    assert_ne!(
+        SetTimer(&mut ctx, HWND::null(), crate::Uptr(0), HOUR_MS, Ptr::new(0)).low(),
+        0
+    );
     *AFTER_LOOK.lock().unwrap() = Some(post_now);
     assert_eq!(GetMessageA(&mut ctx, Ptr::new(MSGP), HWND::null(), 0, 0), 1);
 }

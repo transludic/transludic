@@ -208,7 +208,10 @@ fn get_with_a_second_thread(calls: Calls) {
 
 fn get_with_a_timer(calls: Calls) {
     let mut ctx = main_thread();
-    assert_ne!(SetTimer(&mut ctx, HWND::null(), 0, HOUR_MS, Ptr::new(0)), 0);
+    assert_ne!(
+        SetTimer(&mut ctx, HWND::null(), crate::Uptr(0), HOUR_MS, Ptr::new(0)).low(),
+        0
+    );
     get_one(calls, &mut ctx, 0);
 }
 

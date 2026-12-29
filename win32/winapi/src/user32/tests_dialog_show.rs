@@ -101,7 +101,7 @@ fn first_timer_sees_dialog_hidden() {
             let count = Rc::new(RefCell::new(0));
             let (r, seen) = dialog_box(ctx, move |ctx, dlg, msg, wparam| match msg {
                 WM_INITDIALOG => {
-                    assert_ne!(SetTimer(ctx, dlg, 1, 20, Ptr::new(0)), 0);
+                    assert_ne!(SetTimer(ctx, dlg, crate::Uptr(1), 20, Ptr::new(0)).low(), 0);
                     std::thread::sleep(std::time::Duration::from_millis(60));
                     0
                 }
@@ -197,7 +197,10 @@ fn canvas_dialog_shown_when_queue_empties() {
             let ctx = &mut ctx;
             let (r, seen) = dialog_box(ctx, |ctx, dlg, msg, _| match msg {
                 WM_INITDIALOG => {
-                    assert_ne!(SetTimer(ctx, dlg, 1, 200, Ptr::new(0)), 0);
+                    assert_ne!(
+                        SetTimer(ctx, dlg, crate::Uptr(1), 200, Ptr::new(0)).low(),
+                        0
+                    );
                     0
                 }
                 WM_TIMER => {

@@ -18,6 +18,39 @@ use crate::{
     user32::{HCURSOR, HICON, HINSTANCE, HMENU, HWND, State, WM, lock},
 };
 
+/// The largest canvas side, and the largest canvas in pixels (8192x8192, THESEUS_SCREEN's
+/// largest screen). A larger window has no canvas: what is drawn on it is lost.
+const CANVAS_SIDE: u32 = 16384;
+const CANVAS_PIXELS: u32 = 8192 * 8192;
+
+/// The bytes of a `width`x`height` canvas; None for one larger than we hold.
+fn canvas_bytes(width: u32, height: u32) -> Option<u32> {
+    if width > CANVAS_SIDE || height > CANVAS_SIDE {
+        return None;
+    }
+    width
+        .checked_mul(height)
+        .filter(|&pixels| pixels <= CANVAS_PIXELS)?
+        .checked_mul(4)
+}
+
+/// A new canvas in the process heap; None (logged once) if it is too large or guest memory is
+/// gone. Windows takes any window size, so neither ends the program.
+fn alloc_canvas(ctx: &mut Context, width: u32, height: u32) -> Option<u32> {
+    let pixels = canvas_bytes(width, height).and_then(|bytes| {
+        kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, bytes)
+    });
+    if pixels.is_none() {
+        crate::faked::faked!(
+            "user32",
+            "a window too large for a canvas, or no memory for one: what is drawn on it is lost"
+        );
+    }
+    pixels
+}
+
 pub struct Window {
     /// There is a single unique HWND for each window, it's not a refcounted handle.
     pub hwnd: HWND,
@@ -63,13 +96,14 @@ impl Window {
         self.guest_size = None;
         self.width = width;
         self.height = height;
-        self.host.resize(width, height);
+        self.host
+            .resize(width.min(CANVAS_SIDE), height.min(CANVAS_SIDE));
         if let Some(old_pixels) = self.pixels {
-            let new_pixels = width
-                .checked_mul(height)
-                .and_then(|n| n.checked_mul(4))
-                .filter(|&bytes| bytes != 0)
-                .map(|bytes| kernel32::lock().process_heap.alloc(&mut ctx.memory, bytes));
+            let new_pixels = if width == 0 || height == 0 {
+                None
+            } else {
+                alloc_canvas(ctx, width, height)
+            };
             self.pixels = new_pixels;
             self.surface = None;
             let to_free = {
@@ -95,23 +129,12 @@ impl Window {
         }
     }
 
-    pub fn ensure_pixels(&mut self, ctx: &mut Context) -> u32 {
-        *self.pixels.get_or_insert_with(|| {
-            let addr = kernel32::lock()
-                .process_heap
-                .alloc(&mut ctx.memory, self.width * self.height * 4);
-            addr
-        })
-    }
-
+    /// The canvas, made now if nothing has drawn yet; None if there can be none (alloc_canvas).
     pub fn try_ensure_pixels(&mut self, ctx: &mut Context) -> Option<u32> {
         if let Some(p) = self.pixels {
             return Some(p);
         }
-        let len = self.width.checked_mul(self.height)?.checked_mul(4)?;
-        let addr = kernel32::lock()
-            .process_heap
-            .try_alloc(&mut ctx.memory, len)?;
+        let addr = alloc_canvas(ctx, self.width, self.height)?;
         self.pixels = Some(addr);
         Some(addr)
     }
@@ -426,7 +449,9 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
     let Some(window) = st.window.as_mut() else {
         return;
     };
-    let pixels = window.ensure_pixels(ctx);
+    let Some(pixels) = window.try_ensure_pixels(ctx) else {
+        return;
+    };
     let stride = 4 * width.min(window.width) as usize;
     for y in 0..height.min(window.height) {
         let src = &rgba[(height - 1 - y) as usize * 4 * width as usize..][..stride];
@@ -586,7 +611,7 @@ pub fn present_unread(ctx: &mut Context) {
     let Some(window) = st.window.as_mut() else {
         return;
     };
-    window.ensure_pixels(ctx);
+    window.try_ensure_pixels(ctx);
     STALE_3D.store(true, std::sync::atomic::Ordering::Relaxed);
     window.count_unread_frame();
 }
@@ -674,6 +699,8 @@ struct CreateWindowArgs {
 
 const CW_USEDEFAULT: u32 = 0x8000_0000;
 
+const WM_QUERYOPEN: u32 = 0x0013;
+
 pub struct CW(u32);
 impl CW {
     fn value(&self) -> Option<u32> {
@@ -729,7 +756,7 @@ impl State {
             y,
             width,
             height,
-            host: host::host().create_window(name, width, height),
+            host: host::host().create_window(name, width.min(CANVAS_SIDE), height.min(CANVAS_SIDE)),
             pixels: None,
             surface: None,
             ddraw_primary: false,
@@ -761,100 +788,121 @@ fn legacy_creation_messages_faked() {
     );
 }
 
-// Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
-#[win32_derive::dllexport(nolock)]
+/// CreateWindowExA for code inside winapi; a program's call enters in wide.rs.
+#[allow(clippy::too_many_arguments)]
 pub fn CreateWindowExA(
     ctx: &mut Context,
-    _dwExStyle: u32, /* WINDOW_EX_STYLE */
-    _lpClassName: Ptr<u8>,
+    dwExStyle: u32, /* WINDOW_EX_STYLE */
+    lpClassName: Ptr<u8>,
     lpWindowName: Ptr<u8>,
-    _dwStyle: u32, /* WINDOW_STYLE */
+    dwStyle: u32, /* WINDOW_STYLE */
     X: i32,
     Y: i32,
     nWidth: CW,
     nHeight: CW,
-    _hWndParent: HWND,
-    _hMenu: HMENU,
-    _hInstance: HINSTANCE,
-    _lpParam: Ptr<()>,
+    hWndParent: HWND,
+    hMenu: HMENU,
+    hInstance: HINSTANCE,
+    lpParam: Ptr<()>,
+) -> HWND {
+    create_window_export(
+        ctx,
+        dwExStyle,
+        lpClassName.addr,
+        lpWindowName.addr,
+        dwStyle,
+        X,
+        Y,
+        nWidth,
+        nHeight,
+        hWndParent,
+        hMenu.into(),
+        hInstance,
+        lpParam.addr.into(),
+        false,
+    )
+}
+
+/// CreateWindowExW for code inside winapi; a program's call enters in wide.rs.
+#[allow(clippy::too_many_arguments)]
+pub fn CreateWindowExW(
+    ctx: &mut Context,
+    dwExStyle: u32, /* WINDOW_EX_STYLE */
+    lpClassName: Ptr<u16>,
+    lpWindowName: Ptr<u16>,
+    dwStyle: u32, /* WINDOW_STYLE */
+    X: i32,
+    Y: i32,
+    nWidth: CW,
+    nHeight: CW,
+    hWndParent: HWND,
+    hMenu: HMENU,
+    hInstance: HINSTANCE,
+    lpParam: Ptr<()>,
+) -> HWND {
+    create_window_export(
+        ctx,
+        dwExStyle,
+        lpClassName.addr,
+        lpWindowName.addr,
+        dwStyle,
+        X,
+        Y,
+        nWidth,
+        nHeight,
+        hWndParent,
+        hMenu.into(),
+        hInstance,
+        lpParam.addr.into(),
+        true,
+    )
+}
+
+/// CreateWindowExA or W (`wide`), with a 64-bit program's whole hMenu (a child's id) and
+/// lpParam: the window of a registered class (wnd.rs), else the single host window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_window_export(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name_at: u32,
+    style: u32,
+    X: i32,
+    Y: i32,
+    nWidth: CW,
+    nHeight: CW,
+    parent: HWND,
+    menu: u64,
+    instance: u32,
+    param: u64,
+    wide: bool,
 ) -> HWND {
     let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
-    if let Some(hwnd) = super::create_window_ex(
+    if let Some(hwnd) = super::wnd::create_window_ex_wide(
         ctx,
-        _dwExStyle,
-        _lpClassName.addr,
-        lpWindowName.addr,
-        _dwStyle,
+        ex_style,
+        class,
+        name_at,
+        style,
         xywh,
-        _hWndParent.to_raw(),
-        _hMenu,
-        _hInstance,
-        _lpParam.addr,
-        false,
+        parent.to_raw(),
+        menu,
+        instance,
+        param,
+        wide,
     ) {
         return hwnd;
     }
-    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
+    let Ok(menu) = super::menu::host_create_menu(style, menu as u32) else {
         return HWND::null();
     };
     // (An unreadable or NULL title is empty: issue 1022.)
-    let name = super::guestmem::str_a(&ctx.memory, lpWindowName.addr).unwrap_or_default();
-    if super::hooks::first_is_unicode(ctx, 5).is_some() {
-        // (WH_CBT: the single-window path keeps no window record for a hook to look at.)
-        crate::faked::faked!(
-            "user32",
-            "CreateWindowEx: no HCBT_CREATEWND for a window of a RegisterClass class"
-        );
+    let name = if wide {
+        super::guestmem::str_w(&ctx.memory, name_at)
+    } else {
+        super::guestmem::str_a(&ctx.memory, name_at)
     }
-    let hwnd = lock().create_window(CreateWindowArgs {
-        name,
-        x: X,
-        y: Y,
-        width: nWidth.value(),
-        height: nHeight.value(),
-    });
-    super::menu::set_host_menu(hwnd.to_raw(), menu);
-    legacy_creation_messages_faked();
-    hwnd
-}
-
-// Wine: dlls/user32/win.c CreateWindowExW (WIN_CreateWindowEx, NtUserCreateWindowEx)
-#[win32_derive::dllexport(nolock)]
-pub fn CreateWindowExW(
-    ctx: &mut Context,
-    _dwExStyle: u32,        /* WINDOW_EX_STYLE */
-    _lpClassName: Ptr<u16>, /* WSTR */
-    lpWindowName: Ptr<u16>, /* WSTR */
-    _dwStyle: u32,          /* WINDOW_STYLE */
-    X: i32,
-    Y: i32,
-    nWidth: CW,
-    nHeight: CW,
-    _hWndParent: HWND,
-    _hMenu: HMENU,
-    _hInstance: HINSTANCE,
-    _lpParam: Ptr<()>,
-) -> HWND {
-    let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
-    if let Some(hwnd) = super::create_window_ex(
-        ctx,
-        _dwExStyle,
-        _lpClassName.addr,
-        lpWindowName.addr,
-        _dwStyle,
-        xywh,
-        _hWndParent.to_raw(),
-        _hMenu,
-        _hInstance,
-        _lpParam.addr,
-        true,
-    ) {
-        return hwnd;
-    }
-    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
-        return HWND::null();
-    };
-    let name = super::guestmem::str_w(&ctx.memory, lpWindowName.addr).unwrap_or_default();
+    .unwrap_or_default();
     if super::hooks::first_is_unicode(ctx, 5).is_some() {
         // (WH_CBT: the single-window path keeps no window record for a hook to look at.)
         crate::faked::faked!(
@@ -911,6 +959,14 @@ pub fn ShowWindow(
         super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
         old_style = super::wnd::with_window(hWnd, |w| w.style);
     }
+    // A restore asks first (WM_QUERYOPEN), and FALSE leaves the window minimized.
+    let was_minimized = old_style.is_some_and(|s| s & WS_MINIMIZE != 0);
+    if was_minimized
+        && matches!(_nCmdShow, 1 | 3 | 4 | 9 | 10)
+        && super::wnd::send_to_window(_ctx, hWnd.to_raw(), WM_QUERYOPEN, 0, 0) == 0
+    {
+        return before.is_some_and(|b| b.0);
+    }
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
@@ -928,7 +984,10 @@ pub fn ShowWindow(
     if let (Some((visible, _, _)), Some(old), Some(new)) = (before, old_style, after)
         && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
     {
-        state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
+        state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible, was_minimized);
+        if was_minimized && new & WS_MINIMIZE == 0 {
+            super::paint::invalidate_all(hWnd.to_raw());
+        }
     }
     // Wine: dlls/win32u/window.c show_window. SW_HIDE: once hidden, the active window has
     // another activated (activate_other_window) and the focus goes back to the parent.
@@ -996,7 +1055,9 @@ fn state_change_window_pos(
     hwnd: HWND,
     cmd: u32,
     was_visible: bool,
+    was_minimized: bool,
 ) -> Option<bool> {
+    const SWP_NOCOPYBITS: u32 = 0x100;
     const SWP_NOZORDER: u32 = 0x4;
     const SWP_NOACTIVATE: u32 = 0x10;
     const SWP_FRAMECHANGED: u32 = 0x20;
@@ -1004,7 +1065,7 @@ fn state_change_window_pos(
     const SWP_STATECHANGED: u32 = 0x8000;
     crate::faked::faked!(
         "user32",
-        "ShowWindow(minimize/maximize/restore): the window keeps its rect (no iconic, maximized or saved normal placement; a maximize asks WM_GETMINMAXINFO but doesn't take its rect); no HCBT_MINMAX hook or WM_QUERYOPEN"
+        "ShowWindow(maximize): the window keeps its rect (a maximize asks WM_GETMINMAXINFO but doesn't take its rect; a minimized window maximized goes to its normal rect); no HCBT_MINMAX hook"
     );
     if cmd == 3 {
         // SW_SHOWMAXIMIZED (SW_MAXIMIZE): Wine's window_min_maximize asks before the move.
@@ -1025,12 +1086,22 @@ fn state_change_window_pos(
         resize_host_to_client(ctx, hwnd);
         return None;
     };
-    let rect = [
+    let mut rect = [
         r.left,
         r.top,
         r.right.wrapping_sub(r.left),
         r.bottom.wrapping_sub(r.top),
     ];
+    let minimized = super::IsIconic(ctx, hwnd);
+    let other = match (was_minimized, minimized) {
+        (false, true) => super::iconic::minimized_rect(hwnd.to_raw()),
+        (true, false) => super::iconic::normal_rect(hwnd.to_raw()),
+        _ => None,
+    };
+    if let Some(other) = other {
+        rect = other;
+        flags |= SWP_NOCOPYBITS;
+    }
     super::fullscreen::show_window_state_messages(ctx, hwnd.to_raw(), rect, flags)
 }
 
@@ -1045,6 +1116,11 @@ pub fn MoveWindow(
     bRepaint: bool,
 ) -> bool {
     let (X, Y, nWidth, nHeight) = window_pos(X, Y, nWidth, nHeight);
+    // A minimized window stays at its iconic place (as SetWindowPos; recorded: "top minimized
+    // movewindow", user32_64_windows.wine.txt).
+    if is_minimized_window(_hWnd) {
+        return true;
+    }
     // bRepaint: the window is redrawn where it now is (Wine: dlls/win32u/window.c
     // NtUserMoveWindow, SetWindowPos without SWP_NOREDRAW: its area invalidated and erased),
     // any window of the program's.
@@ -1145,8 +1221,7 @@ pub(super) fn def_window_proc_a_inner(
     def_window_proc_w_inner(ctx, hWnd, msg, wParam, lParam)
 }
 
-// Wine: dlls/user32/defwnd.c DefWindowProcA
-#[win32_derive::dllexport]
+/// DefWindowProcA for code inside winapi; a program's call enters in wide.rs.
 pub fn DefWindowProcA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1220,7 +1295,9 @@ fn default_text_message(
                 }
             };
             let text = pending.or_else(|| {
-                let name = ctx.memory.read::<u32>(l.wrapping_add(36));
+                let name = super::layout::read_createstruct(ctx, l)
+                    .and_then(|cs| u32::try_from(cs[9]).ok())
+                    .unwrap_or(0);
                 if name < 0x1_0000 {
                     return None; // (none, or IS_INTRESOURCE: set_window_text FALSE)
                 }
@@ -1369,8 +1446,7 @@ fn handle_control_color(ctx: &mut Context, hdc_raw: u32, ctl_type: u32) -> u32 {
     super::GetSysColorBrush(ctx, bg_index)
 }
 
-// Wine: dlls/user32/defwnd.c DefWindowProcW
-#[win32_derive::dllexport(nolock)]
+/// DefWindowProcW for code inside winapi; a program's call enters in wide.rs.
 pub fn DefWindowProcW(
     _ctx: &mut Context,
     _hWnd: HWND,
@@ -1484,6 +1560,7 @@ pub(super) fn def_window_proc_w_inner(
         Err(0xea) => {
             return super::mfc::scroll_bar_get_info(_ctx, _hWnd, _lParam).unwrap_or(0);
         }
+        Err(WM_QUERYOPEN) => return 1,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;
@@ -1539,7 +1616,7 @@ fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
 /// background. Only the host window has pixels here: another window's erase is taken as done
 /// (faked).
 ///
-/// H88: hold `user32::lock()` across `ensure_pixels` and the pixel fill so a concurrent
+/// H88: hold `user32::lock()` across `try_ensure_pixels` and the pixel fill so a concurrent
 /// `Window::fit` cannot free or reallocate the pixel buffer underneath.
 fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
     let Some(color) = class_background(ctx, hwnd) else {
@@ -1549,15 +1626,16 @@ fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
         let mut st = lock();
         match st.window.as_mut() {
             Some(window) if window.hwnd == hwnd => {
-                let pixels = window.ensure_pixels(ctx);
-                let count = (window.width as usize).saturating_mul(window.height as usize);
-                let px = color.to_pixel();
-                if let Some(bytes) =
-                    crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
-                {
-                    for p in bytes.chunks_exact_mut(4) {
-                        for (d, s) in p.iter_mut().zip(px) {
-                            *d = s;
+                if let Some(pixels) = window.try_ensure_pixels(ctx) {
+                    let count = (window.width as usize).saturating_mul(window.height as usize);
+                    let px = color.to_pixel();
+                    if let Some(bytes) =
+                        crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
+                    {
+                        for p in bytes.chunks_exact_mut(4) {
+                            for (d, s) in p.iter_mut().zip(px) {
+                                *d = s;
+                            }
                         }
                     }
                 }
@@ -1631,7 +1709,9 @@ pub enum COLOR {
 // Wine: dlls/user32/class.c RegisterClassA
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
-    if super::wnd::class_windows() {
+    // (A 64-bit program's classes are wnd.rs's: the single-window path reads 32-bit ones and
+    // sends no creation messages.)
+    if super::wnd::class_windows() || ctx.cpu.long_mode() {
         return super::wnd::register_class(ctx, lpWndClass.addr, false);
     }
     RegisterClassW(ctx, lpWndClass)
@@ -1639,7 +1719,7 @@ pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
 
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
-    if super::wnd::class_windows() {
+    if super::wnd::class_windows() || ctx.cpu.long_mode() {
         return super::wnd::register_class(ctx, lpWndClass.addr, true);
     }
     // Wine: dlls/user32/class.c RegisterClassW reads *wc (a bad pointer faults:
@@ -1697,7 +1777,8 @@ pub struct PAINTSTRUCT {
     reserved: [u32; 10],
 }
 
-#[win32_derive::dllexport(nolock)]
+/// BeginPaint into a 32-bit PAINTSTRUCT: the export of 32-bit programs (wide.rs), and what our
+/// own window procedures call with their 64 bytes, whatever the program's width.
 pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> HDC {
     // Wine: dlls/win32u/dce.c NtUserBeginPaint stores *ps (a bad pointer faults:
     // guest::bad_pointer); checked before anything is painted.
@@ -1721,6 +1802,43 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> H
     hdc
 }
 
+/// BeginPaint into a 64-bit program's PAINTSTRUCT, 72 bytes: hdc 0 (8), fErase 8, rcPaint 12,
+/// then fRestore, fIncUpdate and rgbReserved, all zero (testdata/user32_64_layout.w64.wine.txt).
+pub(crate) fn begin_paint64(ctx: &mut Context, hwnd: HWND, at: u32) -> HDC {
+    let out = Ptr::<[u32; 18]>::new(at);
+    if !out.valid(&ctx.memory) {
+        crate::guest::bad_pointer("BeginPaint", at);
+        return HDC::null();
+    }
+    let Some((hdc, rc, erase)) = super::paint::begin_paint(ctx, hwnd.to_raw()) else {
+        return HDC::null();
+    };
+    let handle = crate::guest::handle64(hdc);
+    let paint: [u32; 18] = [
+        handle as u32,
+        (handle >> 32) as u32,
+        erase as u32,
+        rc.left as u32,
+        rc.top as u32,
+        rc.right as u32,
+        rc.bottom as u32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let _ = out.write(&mut ctx.memory, paint); // (valid: checked above)
+    HDC::from_raw(hdc)
+}
+
+/// (A 64-bit program's PAINTSTRUCT has its hdc at 0 too, and nothing else is read.)
 #[win32_derive::dllexport(nolock)]
 pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bool {
     // Wine: dlls/win32u/dce.c NtUserEndPaint: NULL is FALSE; it reads ps->hdc (a bad pointer
@@ -1772,11 +1890,13 @@ pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
     if let Some(window) = st.window.as_mut() {
         let Some(pixels) = window.try_ensure_pixels(ctx) else {
             drop(st);
-            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
-            if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-                dc.hwnd = hwnd;
-            }
-            return hdc;
+            // No canvas: a DC that clips everything.
+            let mut gdi = gdi32::lock();
+            let bitmap = gdi32::Bitmap::new_simple(0, 0, 0);
+            let (hbitmap, bitmap) = gdi.new_bitmap_handle(bitmap);
+            let mut dc = DC::new(hbitmap, bitmap);
+            dc.hwnd = hwnd;
+            return gdi.dcs.add(dc);
         };
         let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
         let mut gdi = gdi32::lock();
@@ -1811,9 +1931,13 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     // the host moved, and whatever the pixels do.
     let client = client_rect_of(HWND::from_raw(hwnd));
     let mut st = lock();
-    let host_buf = st.window.as_mut().and_then(|window| {
-        let pixels = window.try_ensure_pixels(ctx)?;
-        Some((window.width, window.height, pixels))
+    let host_buf = st.window.as_mut().map(|window| {
+        match window.try_ensure_pixels(ctx) {
+            Some(pixels) => (window.width, window.height, pixels),
+            // No canvas: a bitmap that clips everything, not the one the DC had (freed
+            // when the window was resized).
+            None => (0, 0, 0),
+        }
     });
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.get_mut(hdc) else {
@@ -2109,6 +2233,16 @@ pub(super) fn set_window_pos(
     // Every known window keeps its rect (GetWindowRect), the host window's or not.
     let known = super::get_rect(hWnd);
     let old_client = super::wnd::client_size(hWnd.to_raw());
+    // A minimized window stays at its iconic place whatever position and size are asked for
+    // (recorded: "top minimized setwindowpos"); only a state change (SWP_STATECHANGED) moves
+    // it.
+    const SWP_STATECHANGED: u32 = 0x8000;
+    let minimized = is_minimized_window(hWnd);
+    let uFlags = if minimized && uFlags & SWP_STATECHANGED == 0 {
+        uFlags | SWP_NOMOVE | SWP_NOSIZE
+    } else {
+        uFlags
+    };
     if let Some(old) = known {
         let (x, y) = if uFlags & SWP_NOMOVE != 0 {
             (old.left, old.top)
@@ -2145,6 +2279,11 @@ pub(super) fn set_window_pos(
     let Some(window) = window.as_mut().filter(|w| w.hwnd == hWnd) else {
         return true;
     };
+    // Minimizing changes what the program sees, not our host window: it stays as it is.
+    if minimized {
+        window.guest_size = Some((0, 0));
+        return true;
+    }
     // A table window's rect was set above (its size kept by SWP_NOSIZE: the window's, frame
     // included, not the canvas's, which is its client area; review r1 (1)). The legacy host
     // (no table entry, no frame) takes its size from the canvas.
@@ -2187,6 +2326,7 @@ pub(super) fn set_window_pos(
 
 /// SWP_FRAMECHANGED without a move or size: the host canvas follows the new client area.
 fn resize_host_to_client(ctx: &mut Context, hwnd: HWND) {
+    let minimized = is_minimized_window(hwnd);
     let mut st = lock();
     let State {
         window, windows, ..
@@ -2197,11 +2337,19 @@ fn resize_host_to_client(ctx: &mut Context, hwnd: HWND) {
     let Some(window) = window.as_mut().filter(|w| w.hwnd == hwnd) else {
         return;
     };
+    if minimized {
+        window.guest_size = Some((0, 0));
+        return;
+    }
     let (w, h) = (
         r.right.wrapping_sub(r.left).max(0) as u32,
         r.bottom.wrapping_sub(r.top).max(0) as u32,
     );
     host_size_in(ctx, window, windows, w, h);
+}
+
+fn is_minimized_window(hwnd: HWND) -> bool {
+    super::wnd::with_window(hwnd, |w| w.style & 0x2000_0000 != 0) == Some(true)
 }
 
 /// Wine: dlls/win32u/window.c SetWindowPos's checks (NtUserMoveWindow goes there too): the
@@ -2766,39 +2914,20 @@ pub(crate) fn gdi_hidden_now() -> bool {
         .is_some_and(|h| h.gdi_hidden_in(&st.devices_3d, &st.windows))
 }
 
-/// Wine: dlls/user32/win.c CloseWindow: minimizes a top-level window via ShowWindow(SW_MINIMIZE);
-/// refuses child windows and invalid window handles.
-// provenance: wine-port dlls/user32/win.c CloseWindow (LGPL-2.1-or-later)
+/// Minimizes the window.
+///
+/// Wine: the recorded rows "CloseWindow ..." of testdata/user32_closewindow.wine.txt.
+// provenance: clean (one call of iconic.rs)
 #[win32_derive::dllexport]
 pub fn CloseWindow(ctx: &mut Context, hWnd: HWND) -> bool {
-    const WS_CHILD: u32 = 0x4000_0000;
-    const SW_MINIMIZE: u32 = 6;
-    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
-    let Some(style) = super::wnd::with_window(hWnd, |w| w.style) else {
-        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return false;
-    };
-    if style & WS_CHILD != 0 {
-        return false;
-    }
-    ShowWindow(ctx, hWnd, SW_MINIMIZE);
-    true
+    super::iconic::minimize_window(ctx, hWnd)
 }
 
-/// Wine: dlls/user32/win.c OpenIcon: restores a minimized window via ShowWindow(SW_SHOWNORMAL);
-/// returns FALSE if the window is not minimized or invalid.
-// provenance: wine-port dlls/user32/win.c OpenIcon (LGPL-2.1-or-later)
+/// Restores a minimized window.
+///
+/// Wine: the recorded rows "OpenIcon ..." of testdata/user32_closewindow.wine.txt.
+// provenance: clean (one call of iconic.rs)
 #[win32_derive::dllexport]
 pub fn OpenIcon(ctx: &mut Context, hWnd: HWND) -> bool {
-    const SW_SHOWNORMAL: u32 = 1;
-    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
-    if !super::wnd::is_window(hWnd.to_raw()) {
-        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return false;
-    }
-    if !super::IsIconic(ctx, hWnd) {
-        return false;
-    }
-    ShowWindow(ctx, hWnd, SW_SHOWNORMAL);
-    true
+    super::iconic::restore_window(ctx, hWnd)
 }

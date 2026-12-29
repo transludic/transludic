@@ -1,0 +1,421 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 00006FA1E91E0000: builtin
+window foreground=1 focus=1
+fresh timer then input: get,remove,remove = input timer none
+seen timer add input: peek,add,get,remove,remove = timer input timer none
+seen timer add input: peek,add,peek,get,remove = timer input input timer
+fresh timer then paint: get,remove,remove = paint timer none
+seen timer add paint: peek,add,get,remove,remove = timer paint timer none
+seen timer add paint: peek,add,peek,get,remove = timer paint paint timer
+fresh timer then posted: get,remove,remove = posted timer none
+seen timer add posted: peek,add,get,remove,remove = timer posted timer none
+seen timer add posted: peek,add,peek,get,remove = timer posted posted timer
+fresh timer then quit: get,remove,remove = quit timer none
+seen timer add quit: peek,add,get,remove,remove = timer quit timer none
+seen timer add quit: peek,add,peek,get,remove = timer quit quit timer
+fresh input then timer: get,remove,remove = input timer none
+seen input add timer: peek,add,get,remove,remove = input input timer none
+seen input add timer: peek,add,peek,get,remove = input input input timer
+fresh input then paint: get,remove,remove = input paint none
+seen input add paint: peek,add,get,remove,remove = input input paint none
+seen input add paint: peek,add,peek,get,remove = input input input paint
+fresh input then posted: get,remove,remove = posted input none
+seen input add posted: peek,add,get,remove,remove = input posted input none
+seen input add posted: peek,add,peek,get,remove = input posted posted input
+fresh input then quit: get,remove,remove = quit input none
+seen input add quit: peek,add,get,remove,remove = input quit input none
+seen input add quit: peek,add,peek,get,remove = input quit quit input
+fresh paint then timer: get,remove,remove = paint timer none
+seen paint add timer: peek,add,get,remove,remove = paint paint timer none
+seen paint add timer: peek,add,peek,get,remove = paint paint paint timer
+fresh paint then input: get,remove,remove = input paint none
+seen paint add input: peek,add,get,remove,remove = paint input paint none
+seen paint add input: peek,add,peek,get,remove = paint input input paint
+fresh paint then posted: get,remove,remove = posted paint none
+seen paint add posted: peek,add,get,remove,remove = paint posted paint none
+seen paint add posted: peek,add,peek,get,remove = paint posted posted paint
+fresh paint then quit: get,remove,remove = quit paint none
+seen paint add quit: peek,add,get,remove,remove = paint quit paint none
+seen paint add quit: peek,add,peek,get,remove = paint quit quit paint
+fresh posted then timer: get,remove,remove = posted timer none
+seen posted add timer: peek,add,get,remove,remove = posted posted timer none
+seen posted add timer: peek,add,peek,get,remove = posted posted posted timer
+fresh posted then input: get,remove,remove = posted input none
+seen posted add input: peek,add,get,remove,remove = posted posted input none
+seen posted add input: peek,add,peek,get,remove = posted posted posted input
+fresh posted then paint: get,remove,remove = posted paint none
+seen posted add paint: peek,add,get,remove,remove = posted posted paint none
+seen posted add paint: peek,add,peek,get,remove = posted posted posted paint
+fresh posted then quit: get,remove,remove = posted quit none
+seen posted add quit: peek,add,get,remove,remove = posted posted quit none
+seen posted add quit: peek,add,peek,get,remove = posted posted posted quit
+fresh quit then timer: get,remove,remove = quit timer none
+seen quit add timer: peek,add,get,remove,remove = quit quit timer none
+seen quit add timer: peek,add,peek,get,remove = quit quit quit timer
+fresh quit then input: get,remove,remove = quit input none
+seen quit add input: peek,add,get,remove,remove = quit quit input none
+seen quit add input: peek,add,peek,get,remove = quit quit quit input
+fresh quit then paint: get,remove,remove = quit paint none
+seen quit add paint: peek,add,get,remove,remove = quit quit paint none
+seen quit add paint: peek,add,peek,get,remove = quit quit quit paint
+fresh quit then posted: get,remove,remove = posted quit none
+seen quit add posted: peek,add,get,remove,remove = quit posted quit none
+seen quit add posted: peek,add,peek,get,remove = quit posted posted quit
+seen posted2 by range, behind posted: peek,get,remove = posted2 posted posted2
+posted, seen timer by range, posted2: peek,add,get,get,get = timer posted posted2 timer
+posted, seen input by range, posted2: peek,add,get,get,get = input posted posted2 input
+seen timer, posted added, get posted only, get any: = timer posted timer
+seen posted, posted2 added, get posted2 only, get any: = posted posted2 posted
+seen timer of this window, posted to another, get, get: = timer posted2 timer
+seen timer, posted added, peek other window, get, get: = timer none posted timer
+seen paint, posted added, validate, remove, remove: = paint posted none
+seen timer, posted added, killtimer, remove, remove: = timer posted none
+seen timer twice around a post: peek,post,peek,post2,get,get,get = timer posted posted posted2 timer
+seen timer with qs_input, posted added: peek,get,remove = none posted timer
+seen input with qs_input, posted added: peek,get,remove = input posted input
+seen paint with qs_input, posted added: peek,get,remove = none posted paint
+seen timer with qs_paint, posted added: peek,get,remove = none posted timer
+seen input with qs_paint, posted added: peek,get,remove = none posted input
+seen paint with qs_paint, posted added: peek,get,remove = paint posted paint
+seen timer with qs_postmessage, posted added: peek,get,remove = timer posted timer
+seen input with qs_postmessage, posted added: peek,get,remove = none posted input
+seen paint with qs_postmessage, posted added: peek,get,remove = none posted paint
+seen timer with qs_sendmessage, posted added: peek,get,remove = none posted timer
+seen input with qs_sendmessage, posted added: peek,get,remove = none posted input
+seen paint with qs_sendmessage, posted added: peek,get,remove = none posted paint
+child.setwindowpos 32767 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.movewindow 32767 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.createwindow 32767 r=1 err=578 window=32767,32767 client=32767,32767 pos=61166,61166 size_l=00000000:7fff7fff
+child.setwindowpos 32768 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.movewindow 32768 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.createwindow 32768 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+child.setwindowpos 40000 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.movewindow 40000 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.createwindow 40000 r=1 err=578 window=40000,40000 client=40000,40000 pos=61166,61166 size_l=ffffffff:9c409c40
+child.setwindowpos 65546 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.movewindow 65546 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.createwindow 65546 r=1 err=578 window=65546,65546 client=65546,65546 pos=61166,61166 size_l=00000000:000a000a
+child.setwindowpos -1 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+child.movewindow -1 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+child.createwindow -1 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+child.setwindowpos -32769 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+child.movewindow -32769 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+child.createwindow -32769 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+child.setwindowpos 2147483647 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.movewindow 2147483647 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+child.createwindow 2147483647 r=1 err=578 window=2147483647,2147483647 client=2147483647,2147483647 pos=61166,61166 size_l=ffffffff:ffffffff
+child.setwindowpos -2147483648 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+child.movewindow -2147483648 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+child.createwindow -2147483648 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+child.setwindowpos at 32767 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+child.createwindow at 32767 rect=32767,32767-32817,32817
+child.setwindowpos at 32768 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+child.createwindow at 32768 rect=0,0-50,50
+child.setwindowpos at -32768 r=1 err=1234 rect=-32768,-32768--32718,-32718 pos=-32768,-32768 move_l=ffffffff:80008000
+child.createwindow at -32768 rect=-32768,-32768--32718,-32718
+child.setwindowpos at -32769 r=1 err=1234 rect=-32768,-32768--32718,-32718 pos=-32768,-32768 move_l=ffffffff:80008000
+child.createwindow at -32769 rect=-32769,-32769--32719,-32719
+child.setwindowpos at 100000 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+child.createwindow at 100000 rect=100000,100000-100050,100050
+child.setwindowpos at 2147483647 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+child.createwindow at 2147483647 rect=2147483647,2147483647-2147483647,2147483647
+child.setwindowpos at -2147483648 r=1 err=1234 rect=-32768,-32768--32718,-32718 pos=-32768,-32768 move_l=ffffffff:80008000
+child.createwindow at -2147483648 rect=0,0-50,50
+popup.setwindowpos 32767 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.movewindow 32767 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.createwindow 32767 r=1 err=578 window=32767,32767 client=32767,32767 pos=61166,61166 size_l=00000000:7fff7fff
+popup.setwindowpos 32768 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.movewindow 32768 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.createwindow 32768 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+popup.setwindowpos 40000 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.movewindow 40000 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.createwindow 40000 r=1 err=578 window=40000,40000 client=40000,40000 pos=61166,61166 size_l=ffffffff:9c409c40
+popup.setwindowpos 65546 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.movewindow 65546 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.createwindow 65546 r=1 err=578 window=65546,65546 client=65546,65546 pos=61166,61166 size_l=00000000:000a000a
+popup.setwindowpos -1 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+popup.movewindow -1 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+popup.createwindow -1 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+popup.setwindowpos -32769 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+popup.movewindow -32769 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+popup.createwindow -32769 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+popup.setwindowpos 2147483647 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.movewindow 2147483647 r=1 err=1234 window=32767,32767 client=32767,32767 pos=32767,32767 size_l=00000000:7fff7fff
+popup.createwindow 2147483647 r=1 err=578 window=2147483647,2147483647 client=2147483647,2147483647 pos=61166,61166 size_l=ffffffff:ffffffff
+popup.setwindowpos -2147483648 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+popup.movewindow -2147483648 r=1 err=1234 window=0,0 client=0,0 pos=0,0 size_l=00000000:00000000
+popup.createwindow -2147483648 r=1 err=578 window=0,0 client=0,0 pos=61166,61166 size_l=00000000:00000000
+popup.setwindowpos at 32767 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+popup.createwindow at 32767 rect=32767,32767-32817,32817
+popup.setwindowpos at 32768 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+popup.createwindow at 32768 rect=0,0-50,50
+popup.setwindowpos at -32768 r=1 err=1234 rect=-32768,-32768--32718,-32718 pos=-32768,-32768 move_l=ffffffff:80008000
+popup.createwindow at -32768 rect=-32768,-32768--32718,-32718
+popup.setwindowpos at -32769 r=1 err=1234 rect=-32768,-32768--32718,-32718 pos=-32768,-32768 move_l=ffffffff:80008000
+popup.createwindow at -32769 rect=-32769,-32769--32719,-32719
+popup.setwindowpos at 100000 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+popup.createwindow at 100000 rect=100000,100000-100050,100050
+popup.setwindowpos at 2147483647 r=1 err=1234 rect=32767,32767-32817,32817 pos=32767,32767 move_l=00000000:7fff7fff
+popup.createwindow at 2147483647 rect=2147483647,2147483647-2147483647,2147483647
+popup.setwindowpos at -2147483648 r=1 err=1234 rect=-32768,-32768--32718,-32718 pos=-32768,-32768 move_l=ffffffff:80008000
+popup.createwindow at -2147483648 rect=0,0-50,50
+overlapped.setwindowpos 32767 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.movewindow 32767 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.createwindow 32767 r=1 err=578 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos 32768 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.movewindow 32768 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.createwindow 32768 r=1 err=578 window=768,576 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos 40000 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.movewindow 40000 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.createwindow 40000 r=1 err=578 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos 65546 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.movewindow 65546 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.createwindow 65546 r=1 err=578 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos -1 r=1 err=1234 window=119,34 nonclient=6,32 pos=119,34 size_is_client=1
+overlapped.movewindow -1 r=1 err=1234 window=119,34 nonclient=6,32 pos=119,34 size_is_client=1
+overlapped.createwindow -1 r=1 err=578 window=119,34 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos -32769 r=1 err=1234 window=119,34 nonclient=6,32 pos=119,34 size_is_client=1
+overlapped.movewindow -32769 r=1 err=1234 window=119,34 nonclient=6,32 pos=119,34 size_is_client=1
+overlapped.createwindow -32769 r=1 err=578 window=119,34 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos 2147483647 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.movewindow 2147483647 r=1 err=1234 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=maxtrack+0,maxtrack+0 size_is_client=1
+overlapped.createwindow 2147483647 r=1 err=578 window=maxtrack+0,maxtrack+0 nonclient=6,32 pos=61166,61166 size_is_client=0
+overlapped.setwindowpos -2147483648 r=1 err=1234 window=119,34 nonclient=6,32 pos=119,34 size_is_client=1
+overlapped.movewindow -2147483648 r=1 err=1234 window=119,34 nonclient=6,32 pos=119,34 size_is_client=1
+overlapped.createwindow -2147483648 r=1 err=578 window=768,576 nonclient=6,32 pos=61166,61166 size_is_client=0
+huge child shown r=1 err=5
+  fill r=1 pixel10=000000ff pixel1000=ffffffff
+  small again fill r=1 pixel10=000000ff
+paint.validating shown iconic=0 visible=1 paints=0 invalidated_update=1 paints=1 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating minimize_then_hide iconic=1 visible=0 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.validating hide_then_minimize iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating hide_then_closewindow iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating never_shown_minimize iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating never_shown_closewindow iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating created_minimized_hidden iconic=1 visible=0 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.validating created_minimized_visible iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating minimized iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.validating child_of_hidden_minimized iconic=1 visible=0 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.validating child_of_minimized iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.not_validating shown iconic=0 visible=1 paints=10 invalidated_update=1 paints=10 validated_paints=0 internal_paints=1
+  timer_arrives=0
+paint.not_validating minimize_then_hide iconic=1 visible=0 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.not_validating hide_then_minimize iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.not_validating hide_then_closewindow iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.not_validating never_shown_minimize iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.not_validating never_shown_closewindow iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.not_validating created_minimized_hidden iconic=1 visible=0 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.not_validating created_minimized_visible iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.not_validating minimized iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=1
+  timer_arrives=1
+paint.not_validating child_of_hidden_minimized iconic=1 visible=0 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+paint.not_validating child_of_minimized iconic=1 visible=1 paints=0 invalidated_update=0 paints=0 validated_paints=0 internal_paints=0
+  timer_arrives=1
+child first minimize
+    poschanging x=0 y=269 cx=160 cy=31 flags=8174
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=0 y=269 cx=160 cy=31 flags=8134
+    move l=00000000:010d0000
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=1234
+  iconic=1 zoomed=0 visible=1 left=0 from_bottom=31 size=160,31 minus_metric=0,0 client=0,0
+  placement flags=0 show=2 min=0,269 max=-1,-1 normal=10,10-160,110
+child second minimize
+    poschanging x=160 y=269 cx=160 cy=31 flags=8174
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=160 y=269 cx=160 cy=31 flags=8134
+    move l=00000000:010d00a0
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=1234
+  iconic=1 zoomed=0 visible=1 left=160 from_bottom=31 size=160,31 minus_metric=0,0 client=0,0
+  placement flags=0 show=2 min=160,269 max=-1,-1 normal=60,60-210,160
+child first after the second
+  iconic=1 zoomed=0 visible=1 left=0 from_bottom=31 size=160,31 minus_metric=0,0 client=0,0
+  placement flags=0 show=2 min=0,269 max=-1,-1 normal=10,10-160,110
+child first restore
+    queryopen
+    poschanging x=10 y=10 cx=150 cy=100 flags=8120
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=10 y=10 cx=150 cy=100 flags=8124
+    move l=00000000:0028000e
+    size w=00000000:00000000 l=00000000:0042008e
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 left=10 from_bottom=290 size=150,100 minus_metric=-10,69 client=142,66
+  placement flags=0 show=1 min=0,269 max=-1,-1 normal=10,10-160,110
+child first showminnoactive
+    poschanging x=0 y=269 cx=160 cy=31 flags=8174
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=0 y=269 cx=160 cy=31 flags=8134
+    move l=00000000:010d0000
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 left=0 from_bottom=31 size=160,31 minus_metric=0,0 client=0,0
+  placement flags=0 show=2 min=0,269 max=-1,-1 normal=10,10-160,110
+child first shownoactivate
+    queryopen
+    poschanging x=10 y=10 cx=150 cy=100 flags=8134
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=10 y=10 cx=150 cy=100 flags=8134
+    move l=00000000:0028000e
+    size w=00000000:00000000 l=00000000:0042008e
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 left=10 from_bottom=290 size=150,100 minus_metric=-10,69 client=142,66
+  placement flags=0 show=1 min=0,269 max=-1,-1 normal=10,10-160,110
+top showminnoactive
+    poschanging x=-32000 y=-32000 cx=160 cy=31 flags=8174
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=-32000 y=-32000 cx=160 cy=31 flags=8134
+    move l=00000000:83008300
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top shownoactivate
+    queryopen
+    poschanging x=40 y=50 cx=200 cy=120 flags=8134
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=40 y=50 cx=200 cy=120 flags=8134
+    move l=00000000:0050002c
+    size w=00000000:00000000 l=00000000:005600c0
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 rect=40,50-240,170 client=192,86
+  placement flags=0 show=1 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top forceminimize
+    poschanging x=-32000 y=-32000 cx=160 cy=31 flags=8174
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=-32000 y=-32000 cx=160 cy=31 flags=8134
+    move l=00000000:83008300
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top restore
+    queryopen
+    poschanging x=40 y=50 cx=200 cy=120 flags=8120
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=40 y=50 cx=200 cy=120 flags=8124
+    move l=00000000:0050002c
+    size w=00000000:00000000 l=00000000:005600c0
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 rect=40,50-240,170 client=192,86
+  placement flags=0 show=1 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top minimize
+    poschanging x=-32000 y=-32000 cx=160 cy=31 flags=8174
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=-32000 y=-32000 cx=160 cy=31 flags=8134
+    move l=00000000:83008300
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top minimized setwindowpos
+    poschanging x=50 y=60 cx=170 cy=90 flags=14
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=-32000 y=-32000 cx=160 cy=31 flags=1816
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top minimized movewindow
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top restore after moving minimized
+    queryopen
+    poschanging x=40 y=50 cx=200 cy=120 flags=8120
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=40 y=50 cx=200 cy=120 flags=8124
+    move l=00000000:0050002c
+    size w=00000000:00000000 l=00000000:005600c0
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 rect=40,50-240,170 client=192,86
+  placement flags=0 show=1 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top created minimized
+    getminmaxinfo
+    nccalcsize w=00000000:00000000
+    poschanging x=0 y=0 cx=160 cy=31 flags=8130
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=0 y=0 cx=160 cy=31 flags=893c
+    move l=00000000:00000000
+    size w=00000000:00000001 l=00000000:00000000
+    showwindow w=00000000:00000001 l=00000000:00000000
+    poschanging x=-32000 y=-32000 cx=160 cy=31 flags=61
+    nccalcsize w=00000000:00000001
+    poschanged x=-32000 y=-32000 cx=160 cy=31 flags=865
+    move l=00000000:83008300
+    size w=00000000:00000001 l=00000000:00000000
+    move l=00000000:83008300
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top restore created minimized
+    queryopen
+    poschanging x=40 y=50 cx=200 cy=120 flags=8120
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=40 y=50 cx=200 cy=120 flags=8124
+    move l=00000000:0050002c
+    size w=00000000:00000000 l=00000000:005600c0
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 rect=40,50-240,170 client=192,86
+  placement flags=0 show=1 min=-32000,-32000 max=-1,-1 normal=40,50-240,170
+top setwindowplacement minimized with a place
+    poschanging x=30 y=30 cx=200 cy=100 flags=14
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=30 y=30 cx=200 cy=100 flags=14
+    move l=00000000:003c0022
+    size w=00000000:00000000 l=00000000:004200c0
+    poschanging x=-32000 y=-32000 cx=160 cy=31 flags=8160
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=-32000 y=-32000 cx=160 cy=31 flags=8124
+    move l=00000000:83008300
+    size w=00000000:00000001 l=00000000:00000000
+  r=1 err=578
+  iconic=1 zoomed=0 visible=1 rect=-32000,-32000--31840,-31969 client=0,0
+  placement flags=0 show=2 min=-32000,-32000 max=-1,-1 normal=30,30-230,130
+top restore after placement
+    queryopen
+    poschanging x=30 y=30 cx=200 cy=100 flags=8120
+    getminmaxinfo
+    nccalcsize w=00000000:00000001
+    poschanged x=30 y=30 cx=200 cy=100 flags=8124
+    move l=00000000:003c0022
+    size w=00000000:00000000 l=00000000:004200c0
+  r=1 err=578
+  iconic=0 zoomed=0 visible=1 rect=30,30-230,130 client=192,66
+  placement flags=0 show=1 min=-32000,-32000 max=-1,-1 normal=30,30-230,130
+huge visible popup r=1 err=578
+  small again r=1 err=578
+done

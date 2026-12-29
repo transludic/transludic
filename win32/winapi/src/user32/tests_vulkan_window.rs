@@ -56,7 +56,7 @@ fn window(ctx: &mut Context, sizes: &Sizes) -> HWND {
                     sizes.borrow_mut().push((pos[4] as i32, pos[5] as i32));
                 }
             }
-            ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
+            ctx.cpu.regs.eax = u32::from(matches!(a[1], WM_NCCREATE | 0x13)); // and WM_QUERYOPEN
         }))
     });
     crate::guest::write_bytes(&mut ctx.memory, NAME, b"VulkanWindowTest\0");

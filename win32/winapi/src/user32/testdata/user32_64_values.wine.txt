@@ -1,0 +1,275 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7A8D0000: builtin
+windows made=1 unicode a=0 w=1
+send.a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+send.w r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+send.w_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+send.a_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+send.in_send=0 ex=0
+send.negative r=00000000:fffffffb err=1234 got=1 w=00000000:fffffffe l=00000000:fffffffd
+send.bit31 r=00000000:80000000 err=1234 got=1 w=00000000:80000000 l=00000000:80000000
+post r=1 err=1234 got=0
+post.peek_noremove r=1 err=1234 same_hwnd=1 msg=402 w=00000000:11223344 l=00000000:55667788
+post.getmessage r=1 err=1234 same_hwnd=1 msg=402 w=00000000:11223344 l=00000000:55667788
+dispatch.a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+dispatch.w_on_a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+dispatch.no_hwnd r=00000000:00000000 err=1234 got=0 w=00000000:0000eeee l=00000000:0000eeee
+post.negative.peekw r=1 err=1234 same_hwnd=1 msg=402 w=00000000:fffffffe l=00000000:fffffffd
+postthread r=1 err=1234
+postthread.peek r=1 err=578 same_hwnd=1 msg=403 w=00000000:11223344 l=00000000:55667788
+postthread.getmessage r=1 err=578 same_hwnd=1 msg=403 w=00000000:11223344 l=00000000:55667788
+timeout.a r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+timeout.a result=00000000:0badf00d
+timeout.w r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+timeout.w result=00000000:0badf00d
+timeout.destroyed r=00000000:00000000 err=578 got=0 w=00000000:0000eeee l=00000000:0000eeee
+timeout.destroyed result=00000000:00000000
+send.destroyed r=00000000:00000000 err=578
+post.destroyed r=0 err=578
+callback.a r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+callback.a count=1 data=00000000:00007777 result=00000000:0badf00d
+callback.w r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+callback.w count=1 data=00000000:ffffffff result=00000000:0badf00d
+notify.a r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+notify.w r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+callwndproc.a_pointer r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+callwndproc.w_pointer r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+callwndproc.a_handle_of_w r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+callwndproc.w_handle_of_a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+defproc.user r=00000000:00000000 err=1234
+defproc.nchittest_high_only r=00000000:00000001 err=1234
+reply.outside r=0 err=1234
+insend.outside r=0 err=1234
+thread.send.a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+thread.send in_send=1 ex=1
+thread.send.w_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+thread.replymessage r=00000000:0000005a err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+thread.replymessage returned=1 in_send=1 ex=9
+thread.timeout r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+thread.timeout result=00000000:0badf00d
+thread.callback r=1 err=1234
+thread.callback count=1 data=00000000:00007777 result=00000000:0badf00d w=00000000:11223344 l=00000000:55667788
+thread.notify r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+thread.notify in_send=1 ex=2
+thread.post r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+thread.postthread r=00000000:00000001 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+convert char
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=102 w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=102 w=00000000:00000041 l=00000000:55667788
+convert syschar
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=106 w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=106 w=00000000:00000041 l=00000000:55667788
+convert deadchar
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=103 w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=103 w=00000000:00000041 l=00000000:55667788
+convert sysdeadchar
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=107 w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=107 w=00000000:00000041 l=00000000:55667788
+convert menuchar
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=120 w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=120 w=00000000:00000041 l=00000000:55667788
+convert chartoitem
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=2f w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=2f w=00000000:00000041 l=00000000:55667788
+convert ime_char
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=286 w=00000000:00420041 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=286 w=00000000:00420041 l=00000000:55667788
+convert setpasswordchar
+  sendw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  senda_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  callw_to_a r=00000000:0badf00d err=1234 got=1 w=00000000:00420041 l=00000000:55667788
+  calla_to_w r=00000000:0badf00d err=1234 got=1 w=00000000:00000041 l=00000000:55667788
+  postw_peeka r=1 err=1234 same_hwnd=1 msg=cc w=00000000:00004241 l=00000000:55667788
+  posta_peekw r=1 err=1234 same_hwnd=1 msg=cc w=00000000:00000041 l=00000000:55667788
+settext.a r=00000000:00000001 err=1234
+gettextlength.a r=00000000:00000003 err=1234
+gettextlength.w_to_a r=00000000:00000003 err=1234
+settext.w r=00000000:00000001 err=1234
+gettextlength.a_to_w r=00000000:00000004 err=1234
+create.plain made=1 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:00c0ffee
+create.create_minus1 made=0 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:00c0ffee
+create.create_low_ffffffff made=0 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:00c0ffee
+create.create_high_low_ffffffff made=0 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:00c0ffee
+create.create_high_only made=1 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:00c0ffee
+create.nccreate_high_only made=0 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:0000eeee
+create.nccreate_zero made=0 err=578 nccreate_param=00000000:00c0ffee create_param=00000000:0000eeee
+dialogbox.big r=00000000:00000077 err=2 initdialog_l=00000000:00001217
+dialogbox.minus5 r=00000000:fffffffb err=2 initdialog_l=00000000:00001217
+dialogbox.bit31 r=00000000:80000000 err=2 initdialog_l=00000000:00001217
+dialogbox.low_ffffffff r=00000000:ffffffff err=2 initdialog_l=00000000:00001217
+dialogbox.high_only r=00000000:00000000 err=2 initdialog_l=00000000:00001217
+createdialog made=1 err=0 initdialog_l=00000000:fffffffd
+dialog.msgresult r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+dialog.msgresult_negative r=00000000:fffffffb err=1234 got=1 w=00000000:fffffffe l=00000000:fffffffd
+dialog.returns_high_only r=00000000:00000000 err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+dialog.ctlcolor_returns r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+dialog.defdlgproc r=00000000:0badf00d err=1234 got=1 w=00000000:11223344 l=00000000:55667788
+dialog.dwlp_user=00000000:00000099
+dialog.dwlp_dlgproc_is_proc=1
+settimer.hwnd r_nonzero=1 r_is_id=1 r=00000000:00000051 err=1234
+settimer.message got=1 w=00000000:00000051 l=00000000:00000000
+killtimer.low_only r=1 err=1234
+killtimer.full r=0 err=57
+two_timers.kill_big r=1 err=1234
+two_timers.kill_low r=0 err=57
+settimer.minus1 r=00000000:ffffffff err=1234
+settimer.minus1 got=1 w=00000000:ffffffff
+killtimer.minus1 r=1 err=1234
+settimer.thread r_nonzero=1 err=1234
+settimer.thread got=1 no_hwnd=1 w_is_r=1 l=00000000:00000000
+killtimer.thread r=1 err=1234
+settimer.proc r_nonzero=1 err=1234
+settimer.proc got=1 w=00000000:00000052 l_is_proc=0
+settimer.proc dispatch r=00000000:00000052 err=1234 calls=1 same_hwnd=1 msg=113 id=00000000:00000052
+enumwindows r=00000000:00000000 err=1234 got=1 w=00000000:0000eeee l=00000000:000000e1
+enumchildwindows r=00000000:00000000 err=1234 got=1 w=00000000:0000eeee l=00000000:000000e2
+enumthreadwindows r=00000000:00000000 err=1234 got=1 w=00000000:0000eeee l=00000000:000000e3
+enumdisplaymonitors r=00000000:00000000 err=1234 got=1 w=00000000:0000eeee l=00000000:000000e5
+setprop r=1 err=1234
+getprop r=00000000:00000abc err=1234
+enumprops r=00000000:00000000 err=1234 got=1 w=00000000:00a00001 l=00000000:00000001
+enumpropsex r=00000000:00000000 err=1234 got=1 w=00000000:00a00001 l=00000000:000000e4
+removeprop r=00000000:00000abc err=1234
+getprop.gone r=00000000:00000000 err=2
+getprop.minus1 r=00000000:ffffffff err=1234
+graystring r=00000000:00000001 err=1234 got=1 w=00000000:00000001 l=00000000:000000d6
+drawstate r=00000000:00000001 err=1234 got=1 w=00000000:000000d8 l=00000000:000000d7
+windowextra 0 set prev=00000000:00000000 err=1234
+windowextra 0 get r=00000000:00000100 err=1234
+windowextra 0 get32 r=00000000:00000100 err=1234
+windowextra 1 set prev=00000000:00000001 err=1234
+windowextra 1 get r=00000000:00000101 err=1234
+windowextra 1 get32 r=00000000:00000101 err=1234
+windowextra 4 set prev=00000000:00000000 err=1234
+windowextra 4 get r=00000000:00000104 err=1234
+windowextra 4 get32 r=00000000:00000104 err=1234
+windowextra 8 set prev=00000000:00000000 err=1234
+windowextra 8 get r=00000000:00000108 err=1234
+windowextra 8 get32 r=00000000:00000108 err=1234
+windowextra 12 set prev=00000000:00000000 err=1234
+windowextra 12 get r=00000000:0000010c err=1234
+windowextra 12 get32 r=00000000:0000010c err=1234
+windowextra 16 set prev=00000000:00000000 err=1234
+windowextra 16 get r=00000000:00000110 err=1234
+windowextra 16 get32 r=00000000:00000110 err=1234
+windowextra 17 set prev=00000000:00000001 err=1234
+windowextra 17 get r=00000000:00000111 err=1234
+windowextra 17 get32 r=00000000:00000111 err=1234
+windowextra 20 set prev=00000000:00000000 err=1234
+windowextra 20 get r=00000000:00000114 err=1234
+windowextra 20 get32 r=00000000:00000114 err=1234
+windowextra 24 set prev=00000000:00000000 err=585
+windowextra 24 get r=00000000:00000000 err=585
+windowextra 24 get32 r=00000000:00000000 err=585
+classextra 0 set prev=00000000:00000000 err=1234
+classextra 0 get r=00000000:00000200 err=1234
+classextra 1 set prev=00000000:00000002 err=1234
+classextra 1 get r=00000000:00000201 err=1234
+classextra 4 set prev=00000000:00000000 err=1234
+classextra 4 get r=00000000:00000204 err=1234
+classextra 8 set prev=00000000:00000000 err=1234
+classextra 8 get r=00000000:00000208 err=1234
+classextra 12 set prev=00000000:00000000 err=1234
+classextra 12 get r=00000000:0000020c err=1234
+classextra 16 set prev=00000000:00000000 err=1234
+classextra 16 get r=00000000:00000210 err=1234
+classextra 17 set prev=00000000:00000002 err=1234
+classextra 17 get r=00000000:00000211 err=1234
+classextra 20 set prev=00000000:00000000 err=1234
+classextra 20 get r=00000000:00000214 err=1234
+classextra 24 set prev=00000000:00000000 err=585
+classextra 24 get r=00000000:00000000 err=585
+userdata set prev=00000000:00000000 err=1234
+userdata get r=00000000:00000300 err=1234
+id.minus1 made=1 cs_hMenu=00000000:ffffffff
+  getdlgctrlid=ffffffff err=1234
+  gwlp_id=00000000:ffffffff err=1234
+  gwl_id_32=00000000:ffffffff err=1234
+  getmenu=00000000:ffffffff err=1234
+  getdlgitem_low_finds=1
+  set_gwlp_id prev=00000000:ffffffff err=1234
+  after: getdlgctrlid=00004321 gwlp_id=00000000:00004321
+  command calls=1 w=00000000:0000ffff l_is_button=1 r=00000000:00000000
+id.big made=1 cs_hMenu=00000000:00001234
+  getdlgctrlid=00001234 err=1234
+  gwlp_id=00000000:00001234 err=1234
+  gwl_id_32=00000000:00001234 err=1234
+  getmenu=00000000:00001234 err=1234
+  getdlgitem_low_finds=1
+  set_gwlp_id prev=00000000:00001234 err=1234
+  after: getdlgctrlid=00004321 gwlp_id=00000000:00004321
+  command calls=1 w=00000000:00001234 l_is_button=1 r=00000000:00000000
+id.bit31 made=1 cs_hMenu=00000000:80000001
+  getdlgctrlid=80000001 err=1234
+  gwlp_id=00000000:80000001 err=1234
+  gwl_id_32=00000000:80000001 err=1234
+  getmenu=00000000:80000001 err=1234
+  getdlgitem_low_finds=1
+  set_gwlp_id prev=00000000:80000001 err=1234
+  after: getdlgctrlid=00004321 gwlp_id=00000000:00004321
+  command calls=1 w=00000000:00000001 l_is_button=1 r=00000000:00000000
+menu.append r=1 err=1234
+menu.appended r=1 err=1234 type=0 wid=00001234 data=00000000:00000000 submenu=none id=00001234
+menu.append_ownerdraw r=1 err=1234
+menu.ownerdraw r=1 err=1234 type=100 wid=00000005 data=00000000:000000d1 submenu=none id=00000005
+menu.insertitem r=1 err=1234
+menu.inserted r=1 err=1234 type=0 wid=ffffffff data=00000000:000000d2 submenu=none id=ffffffff
+menu.append_popup r=1 err=1234
+menu.popup r=1 err=1234 type=0 wid=00000001 data=00000000:00000000 submenu=same id=00000001
+menu.modify r=1 err=1234
+menu.modified r=1 err=1234 type=0 wid=00004444 data=00000000:00000000 submenu=none id=00004444
+menu.state_by_low_id r=0 err=1234
+menu.cbsize 44 r=1 err=1234 wid=00004444
+menu.cbsize 48 r=1 err=1234 wid=00004444
+menu.cbsize 72 r=0 err=57 wid=cccccccc
+menu.cbsize 76 r=0 err=57 wid=cccccccc
+menu.cbsize 80 r=0 err=57 wid=cccccccc
+menu.cbsize 84 r=0 err=57 wid=cccccccc
+menu.setinfo r=1 err=1234
+menu.getinfo r=1 err=1234 data=00000000:000000d3
+accel.f5 r=1 err=1234 calls=1 w=00000000:00018123 l=00000000:00000000
+accel.f5_high r=1 err=1234 calls=1 w=00000000:00018123 l=00000000:00000000
+accel.f6 r=1 err=1234 calls=1 w=00000000:0001ffff l=00000000:00000000
+hook.cbt set=1 calls=1 w_is_hwnd=1 w_is_sign_extended=1 param=00000000:0000cbcb
+hook.callwndproc calls=1 same_hwnd=1 w=00000000:11223344 l=00000000:55667788 hook_w_nonzero=1 r=00000000:0badf00d
+hook.callwndprocret calls=1 same_hwnd=1 w=00000000:11223344 l=00000000:55667788 result=00000000:0badf00d hook_w_nonzero=1 r=00000000:0badf00d
+hook.getmessage calls=1 hook_w=00000000:00000001 saw w=00000000:11223344 l=00000000:55667788
+hook.getmessage.returned r=1 err=1234 same_hwnd=1 msg=41f w=00000000:00000e0e l=00000000:00000f0f
+hook.msgfilter r=1 err=1234 calls=2 msg w=00000000:11223344 l=00000000:55667788 next got w=00000000:00000021 l=00000000:00000022 next_returned=00000000:00000023
+hook.msgfilter.high_only r=0 err=1234 next_returned=00000000:00000000
+hook.callnext_outside r=00000000:00000000 err=1234
+hook.set 9 made=1 err=1234
+hook.set 10 made=1 err=1234
+hook.set 11 made=1 err=1234
+gettext.big_count.a r=00000000:00000003 err=1234 text=abc
+gettext.big_count.w_to_a r=00000000:00000003 err=1234 first=61 last=63
+gettext.big_count.a_to_w r=00000000:00000004 err=1234 text=abcd
+done

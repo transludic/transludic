@@ -34,10 +34,13 @@ fn wait_message_ends_for_a_timer() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let hwnd = window(ctx);
-            assert_ne!(SetTimer(ctx, hwnd, 7, 20, Ptr::new(0)), 0);
+            assert_ne!(
+                SetTimer(ctx, hwnd, crate::Uptr(7), 20, Ptr::new(0)).low(),
+                0
+            );
             assert!(WaitMessage(ctx));
             assert_eq!(peek(ctx, PM_REMOVE), Some(WM_TIMER));
-            assert!(KillTimer(ctx, hwnd, 7));
+            assert!(KillTimer(ctx, hwnd, crate::Uptr(7)));
         },
     );
 }

@@ -102,8 +102,18 @@ fn installed(handle: u32) -> Option<Hook> {
     with_table(|t| t.hooks.iter().find(|h| h.handle == handle).copied())
 }
 
+/// A HOOKPROC(int code, WPARAM, LPARAM) with the program's whole values and result.
+fn call_hook(ctx: &mut Context, f: Cont, code: i32, w: u64, l: u64) -> u64 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        ctx.call_x64(f, &[u64::from(code as u32), w, l]);
+        return ctx.cpu64.regs.rax;
+    }
+    ctx.call_guest(f, &[code as u32, w as u32, l as u32]).into()
+}
+
 /// Call the hook at `chain[at]` or the first still installed after it; 0 with none.
-fn call_from(ctx: &mut Context, chain: Vec<u32>, mut at: usize, code: i32, w: u32, l: u32) -> u32 {
+fn call_from(ctx: &mut Context, chain: Vec<u32>, mut at: usize, code: i32, w: u64, l: u64) -> u64 {
     let hook = loop {
         let Some(&h) = chain.get(at) else {
             return 0;
@@ -126,7 +136,7 @@ fn call_from(ctx: &mut Context, chain: Vec<u32>, mut at: usize, code: i32, w: u3
     };
     let f: Cont = f;
     CALLS.with(|c| c.borrow_mut().push(Call { chain, at }));
-    let r = ctx.call_guest(f, &[code as u32, w, l]);
+    let r = call_hook(ctx, f, code, w, l);
     CALLS.with(|c| c.borrow_mut().pop());
     r
 }
@@ -143,7 +153,7 @@ pub(crate) fn call_hooks(ctx: &mut Context, id: i32, code: i32, w: u32, l: u32) 
     if chain.is_empty() {
         return 0;
     }
-    call_from(ctx, chain, 0, code, w, l)
+    call_from(ctx, chain, 0, code, w.into(), l.into()) as u32
 }
 
 /// Wine: server/queue.c send_hook_ll_message and dlls/win32u/hook.c call_hooks: a low-level hook
@@ -174,7 +184,7 @@ pub(crate) fn ll_chain(ctx: &Context, id: i32) -> Vec<u32> {
 /// MSG_HOOK_LL message); 0 with an empty chain.
 pub(crate) fn call_ll_hooks(ctx: &mut Context, chain: Vec<u32>, w: u32, l: u32) -> u32 {
     const HC_ACTION: i32 = 0;
-    call_from(ctx, chain, 0, HC_ACTION, w, l)
+    call_from(ctx, chain, 0, HC_ACTION, w.into(), l.into()) as u32
 }
 
 /// Whether the first hook of `id` for this thread is a Unicode one (SetWindowsHookExW), for
@@ -188,6 +198,11 @@ pub(crate) fn first_is_unicode(ctx: &Context, id: i32) -> Option<bool> {
 /// in (the handle passed is ignored, as Wine's get_hook_info uses the thread's current hook);
 /// 0 at the end of the chain or outside a hook.
 pub(super) fn call_next(ctx: &mut Context, code: i32, w: u32, l: u32) -> u32 {
+    call_next_wide(ctx, code, w.into(), l.into()) as u32
+}
+
+/// call_next with a 64-bit program's whole values and result.
+pub(super) fn call_next_wide(ctx: &mut Context, code: i32, w: u64, l: u64) -> u64 {
     let Some((chain, at)) = CALLS.with(|c| c.borrow().last().map(|c| (c.chain.clone(), c.at)))
     else {
         return 0;

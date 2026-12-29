@@ -154,7 +154,7 @@ pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
     }
     crate::faked::faked!(
         "user32",
-        "SetWindowPlacement: the min/max positions and normal rect aren't kept for a later ShowWindow restore or GetWindowPlacement (only this call's own restore uses rcNormalPosition), and no rect is moved onto a monitor (make_rect_onscreen) or from work-area coordinates"
+        "SetWindowPlacement: the max position isn't kept (the min position and normal rect only for a window that is or gets minimized), and no rect is moved onto a monitor (make_rect_onscreen) or from work-area coordinates"
     );
     let style = super::GetWindowLongA(ctx, hWnd, GWL_STYLE);
     let normal = RECT {
@@ -164,9 +164,13 @@ pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
         bottom,
     };
     let keep = SWP_NOZORDER | SWP_NOACTIVATE;
+    let min_pos = (flags & WPF_SETMINPOSITION != 0).then_some((min_x, min_y));
+    let child = style & 0x4000_0000 != 0;
     if style & WS_MINIMIZE != 0 {
-        if flags & WPF_SETMINPOSITION != 0 {
-            super::SetWindowPos(ctx, hWnd, 0, min_x, min_y, 0, 0, SWP_NOSIZE | keep);
+        super::iconic::set_placement(hWnd.to_raw(), normal, min_pos);
+        // Only a child's minimized place can be chosen; SWP_STATECHANGED moves it there.
+        if child && min_pos.is_some() {
+            super::SetWindowPos(ctx, hWnd, 0, min_x, min_y, 0, 0, SWP_NOSIZE | keep | 0x8000);
         }
     } else if style & WS_MAXIMIZE != 0 {
         super::SetWindowPos(ctx, hWnd, 0, max_x, max_y, 0, 0, SWP_NOSIZE | keep);
@@ -182,12 +186,16 @@ pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
             keep,
         );
     }
+    if child && min_pos.is_some() && style & WS_MINIMIZE == 0 {
+        super::iconic::set_placement(hWnd.to_raw(), normal, min_pos);
+    }
     super::ShowWindow(ctx, hWnd, show_cmd);
     // Wine stores rcNormalPosition as the normal rect before show_window (window.c 3295), so a
     // minimized or maximized window that showCmd restores goes to it (window_min_maximize,
     // "Restore to normal position"). ShowWindow here keeps the rect on a restore, so move it.
     if style & (WS_MINIMIZE | WS_MAXIMIZE) != 0
         && super::GetWindowLongA(ctx, hWnd, GWL_STYLE) & (WS_MINIMIZE | WS_MAXIMIZE) == 0
+        && super::wnd::get_rect(hWnd) != Some(normal)
     {
         super::SetWindowPos(
             ctx,

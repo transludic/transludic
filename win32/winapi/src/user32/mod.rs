@@ -78,6 +78,18 @@ mod tests_gamma_owners;
 #[cfg(test)]
 mod tests_gamma_ramp;
 #[cfg(test)]
+mod tests_input_wide;
+#[cfg(test)]
+mod tests_message_seen;
+#[cfg(test)]
+mod tests_msg64_review;
+#[cfg(test)]
+mod tests_msg_layout;
+#[cfg(test)]
+mod tests_msg_wide;
+#[cfg(test)]
+mod tests_paint_minimized;
+#[cfg(test)]
 mod tests_registry_mode;
 #[cfg(test)]
 mod window_tree_tests;
@@ -90,11 +102,13 @@ pub(crate) mod guestmem;
 pub(crate) mod hooks;
 #[cfg(test)]
 mod hooks_tests;
+pub(crate) mod iconic;
 mod input;
 #[cfg(test)]
 mod input_first_motion_tests;
 #[cfg(test)]
 mod keystate_tests;
+mod layout;
 mod legacy;
 mod listbox;
 #[cfg(test)]
@@ -306,6 +320,8 @@ mod tests_show_window_state;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
+mod tests_struct_wide;
+#[cfg(test)]
 mod tests_subtract_rect;
 #[cfg(test)]
 mod tests_sys_color_brush;
@@ -330,6 +346,8 @@ mod tests_vulkan_window_review;
 #[cfg(test)]
 mod tests_wait_message;
 #[cfg(test)]
+mod tests_window_iconic;
+#[cfg(test)]
 mod tests_window_long_index;
 #[cfg(test)]
 mod tests_window_long_null_proc;
@@ -345,6 +363,8 @@ mod tests_window_messages_as_before;
 mod tests_window_pos_changing;
 #[cfg(test)]
 mod tests_window_pos_client;
+#[cfg(test)]
+mod tests_window_wide;
 #[cfg(test)]
 mod tests_wm_close;
 #[cfg(test)]
@@ -422,6 +442,82 @@ pub use window::*;
 pub use window_rgn::*;
 pub use winstation::*;
 pub use wnd::*;
+// The exports with pointer-sized values are wide.rs's. The plain functions of the same names,
+// which take u32 and are what code inside winapi calls, stay where they were.
+mod wide;
+#[cfg(feature = "x64")]
+pub use wide::{
+    AppendMenuA_CUT64, AppendMenuA_win64, AppendMenuW_CUT64, AppendMenuW_win64, BeginPaint_CUT64,
+    BeginPaint_win64, BroadcastSystemMessageA_CUT64, BroadcastSystemMessageA_win64,
+    BroadcastSystemMessageExA_CUT64, BroadcastSystemMessageExA_win64,
+    BroadcastSystemMessageExW_CUT64, BroadcastSystemMessageExW_win64,
+    BroadcastSystemMessageW_CUT64, BroadcastSystemMessageW_win64, CallNextHookEx_CUT64,
+    CallNextHookEx_win64, CallWindowProcA_CUT64, CallWindowProcA_win64, CallWindowProcW_CUT64,
+    CallWindowProcW_win64, CreateDialogIndirectParamA_CUT64, CreateDialogIndirectParamA_win64,
+    CreateDialogIndirectParamW_CUT64, CreateDialogIndirectParamW_win64, CreateDialogParamA_CUT64,
+    CreateDialogParamA_win64, CreateDialogParamW_CUT64, CreateDialogParamW_win64,
+    CreateWindowExA_CUT64, CreateWindowExA_win64, CreateWindowExW_CUT64, CreateWindowExW_win64,
+    DefDlgProcA_CUT64, DefDlgProcA_win64, DefDlgProcW_CUT64, DefDlgProcW_win64,
+    DefWindowProcA_CUT64, DefWindowProcA_win64, DefWindowProcW_CUT64, DefWindowProcW_win64,
+    DialogBoxIndirectParamA_CUT64, DialogBoxIndirectParamA_win64, DialogBoxParamA_CUT64,
+    DialogBoxParamA_win64, DialogBoxParamW_CUT64, DialogBoxParamW_win64, DispatchMessageA_CUT64,
+    DispatchMessageA_win64, DispatchMessageW_CUT64, DispatchMessageW_win64, EndDialog_CUT64,
+    EndDialog_win64, GetPropA_CUT64, GetPropA_win64, GetPropW_CUT64, GetPropW_win64,
+    InsertMenuA_CUT64, InsertMenuA_win64, InsertMenuW_CUT64, InsertMenuW_win64, ModifyMenuA_CUT64,
+    ModifyMenuA_win64, ModifyMenuW_CUT64, ModifyMenuW_win64, PostMessageA_CUT64,
+    PostMessageA_win64, PostMessageW_CUT64, PostMessageW_win64, PostThreadMessageA_CUT64,
+    PostThreadMessageA_win64, PostThreadMessageW_CUT64, PostThreadMessageW_win64,
+    RemovePropA_CUT64, RemovePropA_win64, RemovePropW_CUT64, RemovePropW_win64, ReplyMessage_CUT64,
+    ReplyMessage_win64, SendMessageA_CUT64, SendMessageA_win64, SendMessageCallbackA_CUT64,
+    SendMessageCallbackA_win64, SendMessageCallbackW_CUT64, SendMessageCallbackW_win64,
+    SendMessageTimeoutA_CUT64, SendMessageTimeoutA_win64, SendMessageTimeoutW_CUT64,
+    SendMessageTimeoutW_win64, SendMessageW_CUT64, SendMessageW_win64, SendNotifyMessageA_CUT64,
+    SendNotifyMessageA_win64, SendNotifyMessageW_CUT64, SendNotifyMessageW_win64, SetPropA_CUT64,
+    SetPropA_win64, SetPropW_CUT64, SetPropW_win64,
+};
+pub use wide::{
+    AppendMenuA_POPS, AppendMenuA_STUB, AppendMenuA_stdcall, AppendMenuW_POPS, AppendMenuW_STUB,
+    AppendMenuW_stdcall, BeginPaint_POPS, BeginPaint_STUB, BeginPaint_stdcall,
+    BroadcastSystemMessageA_POPS, BroadcastSystemMessageA_STUB, BroadcastSystemMessageA_stdcall,
+    BroadcastSystemMessageExA_POPS, BroadcastSystemMessageExA_STUB,
+    BroadcastSystemMessageExA_stdcall, BroadcastSystemMessageExW_POPS,
+    BroadcastSystemMessageExW_STUB, BroadcastSystemMessageExW_stdcall,
+    BroadcastSystemMessageW_POPS, BroadcastSystemMessageW_STUB, BroadcastSystemMessageW_stdcall,
+    CallNextHookEx_POPS, CallNextHookEx_STUB, CallNextHookEx_stdcall, CallWindowProcA_POPS,
+    CallWindowProcA_STUB, CallWindowProcA_stdcall, CallWindowProcW_POPS, CallWindowProcW_STUB,
+    CallWindowProcW_stdcall, CreateDialogIndirectParamA_POPS, CreateDialogIndirectParamA_STUB,
+    CreateDialogIndirectParamA_stdcall, CreateDialogIndirectParamW_POPS,
+    CreateDialogIndirectParamW_STUB, CreateDialogIndirectParamW_stdcall, CreateDialogParamA_POPS,
+    CreateDialogParamA_STUB, CreateDialogParamA_stdcall, CreateDialogParamW_POPS,
+    CreateDialogParamW_STUB, CreateDialogParamW_stdcall, CreateWindowExA_POPS,
+    CreateWindowExA_STUB, CreateWindowExA_stdcall, CreateWindowExW_POPS, CreateWindowExW_STUB,
+    CreateWindowExW_stdcall, DefDlgProcA_POPS, DefDlgProcA_STUB, DefDlgProcA_stdcall,
+    DefDlgProcW_POPS, DefDlgProcW_STUB, DefDlgProcW_stdcall, DefWindowProcA_POPS,
+    DefWindowProcA_STUB, DefWindowProcA_stdcall, DefWindowProcW_POPS, DefWindowProcW_STUB,
+    DefWindowProcW_stdcall, DialogBoxIndirectParamA_POPS, DialogBoxIndirectParamA_STUB,
+    DialogBoxIndirectParamA_stdcall, DialogBoxParamA_POPS, DialogBoxParamA_STUB,
+    DialogBoxParamA_stdcall, DialogBoxParamW_POPS, DialogBoxParamW_STUB, DialogBoxParamW_stdcall,
+    DispatchMessageA_POPS, DispatchMessageA_STUB, DispatchMessageA_stdcall, DispatchMessageW_POPS,
+    DispatchMessageW_STUB, DispatchMessageW_stdcall, EndDialog_POPS, EndDialog_STUB,
+    EndDialog_stdcall, GetPropA_POPS, GetPropA_STUB, GetPropA_stdcall, GetPropW_POPS,
+    GetPropW_STUB, GetPropW_stdcall, InsertMenuA_POPS, InsertMenuA_STUB, InsertMenuA_stdcall,
+    InsertMenuW_POPS, InsertMenuW_STUB, InsertMenuW_stdcall, ModifyMenuA_POPS, ModifyMenuA_STUB,
+    ModifyMenuA_stdcall, ModifyMenuW_POPS, ModifyMenuW_STUB, ModifyMenuW_stdcall,
+    PostMessageA_POPS, PostMessageA_STUB, PostMessageA_stdcall, PostMessageW_POPS,
+    PostMessageW_STUB, PostMessageW_stdcall, PostThreadMessageA_POPS, PostThreadMessageA_STUB,
+    PostThreadMessageA_stdcall, PostThreadMessageW_POPS, PostThreadMessageW_STUB,
+    PostThreadMessageW_stdcall, RemovePropA_POPS, RemovePropA_STUB, RemovePropA_stdcall,
+    RemovePropW_POPS, RemovePropW_STUB, RemovePropW_stdcall, ReplyMessage_POPS, ReplyMessage_STUB,
+    ReplyMessage_stdcall, SendMessageA_POPS, SendMessageA_STUB, SendMessageA_stdcall,
+    SendMessageCallbackA_POPS, SendMessageCallbackA_STUB, SendMessageCallbackA_stdcall,
+    SendMessageCallbackW_POPS, SendMessageCallbackW_STUB, SendMessageCallbackW_stdcall,
+    SendMessageTimeoutA_POPS, SendMessageTimeoutA_STUB, SendMessageTimeoutA_stdcall,
+    SendMessageTimeoutW_POPS, SendMessageTimeoutW_STUB, SendMessageTimeoutW_stdcall,
+    SendMessageW_POPS, SendMessageW_STUB, SendMessageW_stdcall, SendNotifyMessageA_POPS,
+    SendNotifyMessageA_STUB, SendNotifyMessageA_stdcall, SendNotifyMessageW_POPS,
+    SendNotifyMessageW_STUB, SendNotifyMessageW_stdcall, SetPropA_POPS, SetPropA_STUB,
+    SetPropA_stdcall, SetPropW_POPS, SetPropW_STUB, SetPropW_stdcall,
+};
 
 use crate::HANDLE;
 
@@ -535,6 +631,8 @@ mod tests_sysparams_c34;
 mod tests_user32_review;
 #[cfg(test)]
 mod tests_win_quickwins;
+#[cfg(test)]
+mod tests_window_huge;
 #[cfg(test)]
 mod tests_window_icon_c14;
 #[cfg(test)]

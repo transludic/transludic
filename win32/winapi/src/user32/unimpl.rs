@@ -216,16 +216,25 @@ pub fn GetMessageExtraInfo(_ctx: &mut Context) -> u32 {
     0x0
 }
 
-// Wine: dlls/user32/input.c GetRawInputDeviceInfoA
+// The devices GetRawInputDeviceList gives have no name or details here: refused, logged, with the
+// size 0, so that a program that asks for a name's size first doesn't use an unset one.
 #[win32_derive::dllexport(nolock)]
-pub fn GetRawInputDeviceInfoA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetRawInputDeviceInfoA", 0x0u32, a0, a1, a2, a3)
-}
-
-// Wine: dlls/win32u/rawinput.c NtUserGetRawInputDeviceList
-#[win32_derive::dllexport(nolock)]
-pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetRawInputDeviceList", 0xffffffffu32, a0, a1, a2)
+pub fn GetRawInputDeviceInfoA(
+    ctx: &mut Context,
+    _hDevice: u32,
+    _uiCommand: u32,
+    _pData: u32,
+    pcbSize: u32,
+) -> u32 {
+    crate::faked::faked!(
+        "user32",
+        "GetRawInputDeviceInfoA: no device names or details (-1, size 0, error 120)"
+    );
+    if pcbSize != 0 && !crate::guest::write_user(&mut ctx.memory, pcbSize, &[0; 4]) {
+        crate::guest::bad_pointer("GetRawInputDeviceInfoA", pcbSize);
+    }
+    crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    u32::MAX
 }
 
 static DEV_NOTIFY_HANDLES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -317,16 +326,6 @@ pub fn SetLayeredWindowAttributes(ctx: &mut Context, a0: u32, _a1: u32, _a2: u32
         "SetLayeredWindowAttributes: no transparency (TRUE)"
     );
     super::layered_update::note_layered_attributes(ctx, crate::HANDLE::from_raw(a0));
-    0x1
-}
-
-#[win32_derive::dllexport(nolock)]
-pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
-    // (Issue 1031: unlogged.)
-    crate::faked::faked!(
-        "user32",
-        "TrackMouseEvent: no WM_MOUSELEAVE or WM_MOUSEHOVER is sent (TRUE)"
-    );
     0x1
 }
 

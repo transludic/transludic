@@ -852,13 +852,13 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         WM_CREATE => {
             // The CREATESTRUCT's lpCreateParams: a CLIENTCREATESTRUCT (hWindowMenu,
             // idFirstChild). (Wine reads it unchecked; a NULL one is taken as zeros here.)
-            let ccs = ctx.memory.read::<u32>(l);
+            let cs = super::layout::read_createstruct(ctx, l).unwrap_or_default();
+            let [ccs, _, _, frame, ..] = cs.map(|v| v as u32);
             let [window_menu, id_first] = if ccs == 0 {
                 [0, 0]
             } else {
                 ctx.memory.read::<[u32; 2]>(ccs)
             };
-            let frame = ctx.memory.read::<u32>(l.wrapping_add(12));
             let frame_menu = super::GetMenu(ctx, h(frame));
             with(hwnd, |ci| {
                 *ci = Client {
@@ -1421,17 +1421,10 @@ pub fn TranslateMDISysAccel(
     const VK_F4: u32 = 0x73;
     const VK_F6: u32 = 0x75;
 
-    let Some(raw) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28) else {
+    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
         return false;
     };
-    let dword = |at: usize| {
-        raw.get(at..at.saturating_add(4))
-            .and_then(|d| <[u8; 4]>::try_from(d).ok())
-            .map(u32::from_le_bytes)
-    };
-    let (Some(message), Some(wparam)) = (dword(4), dword(8)) else {
-        return false;
-    };
+    let (message, wparam) = (msg.message, msg.wParam as u32);
     if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
         return false;
     }

@@ -51,9 +51,9 @@ enum Kind {
     /// SendNotifyMessage: no reply.
     Notify,
     /// SendMessageCallback: the reply goes back to the sender as a CallbackResult.
-    Callback { proc_: u32, data: u32 },
+    Callback { proc_: u32, data: u64 },
     /// A SendMessageCallback's reply, queued to its sender: the callback runs there.
-    CallbackResult { proc_: u32, data: u32, result: u32 },
+    CallbackResult { proc_: u32, data: u64, result: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,7 +61,7 @@ enum State {
     Queued,
     /// The receiver is running the window procedure.
     Running,
-    Replied(u32),
+    Replied(u64),
     /// The receiver ended before it replied (Wine: free_message's STATUS_ACCESS_DENIED).
     Failed,
 }
@@ -72,8 +72,8 @@ struct Entry {
     to: u32,
     hwnd: u32,
     msg: u32,
-    w: u32,
-    l: u32,
+    w: u64,
+    l: u64,
     /// The kind (A or W) of the API the sender called, if it said (wnd.rs MSG_KIND).
     wide: Option<bool>,
     kind: Kind,
@@ -169,8 +169,8 @@ fn push_callback_result(
     hwnd: u32,
     msg: u32,
     proc_: u32,
-    data: u32,
-    result: u32,
+    data: u64,
+    result: u64,
 ) {
     let id = q.next_id;
     q.next_id = q.next_id.wrapping_add(1);
@@ -292,12 +292,12 @@ pub(crate) fn send(
     to: u32,
     hwnd: u32,
     msg: u32,
-    w: u32,
-    l: u32,
+    w: u64,
+    l: u64,
     wide: Option<bool>,
     flags: u32,
     timeout: Option<u32>,
-) -> Option<u32> {
+) -> Option<u64> {
     let me = ctx.thread_id;
     let id = {
         let mut q = queues();
@@ -335,7 +335,7 @@ pub(crate) fn send(
     // waiting on a thread that is itself waiting on another process doesn't wait for good.
     let foreign = me == super::message::MAIN_THREAD_ID && !block;
     enum Got {
-        Reply(u32),
+        Reply(u64),
         Failed,
         Incoming,
         Foreign,
@@ -425,10 +425,10 @@ pub(crate) fn post(
     to: u32,
     hwnd: u32,
     msg: u32,
-    w: u32,
-    l: u32,
+    w: u64,
+    l: u64,
     wide: Option<bool>,
-    callback: Option<(u32, u32)>,
+    callback: Option<(u32, u64)>,
 ) {
     let kind = match callback {
         Some((proc_, data)) => Kind::Callback { proc_, data },
@@ -509,8 +509,10 @@ pub(crate) fn process(ctx: &mut Context) -> bool {
         };
         RECEIVING.with(|r| r.borrow_mut().push((id, flags)));
         let result = match wide {
-            Some(wide) => super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l)),
-            None => super::send_message(ctx, hwnd, msg, w, l),
+            Some(wide) => {
+                super::wnd::send_kind(wide, || super::wnd::send_message_wide(ctx, hwnd, msg, w, l))
+            }
+            None => super::wnd::send_message_wide(ctx, hwnd, msg, w, l),
         };
         let done = RECEIVING.with(|r| r.borrow_mut().pop());
         // (After a ReplyMessage the procedure's result is dropped: Wine's peek_message replies
@@ -523,7 +525,7 @@ pub(crate) fn process(ctx: &mut Context) -> bool {
 
 /// The receiver's answer to entry `id`: the waiting sender gets `result`; a callback's result
 /// is queued to its sender; a notify's is dropped.
-fn reply(id: u64, result: u32) {
+fn reply(id: u64, result: u64) {
     let mut wake_now = false;
     {
         let mut q = queues();
@@ -556,7 +558,7 @@ fn reply(id: u64, result: u32) {
 
 /// A SendMessageCallback's SENDASYNCPROC (stdcall: hwnd, msg, data, result). Wine:
 /// dlls/win32u/message.c call_sendmsg_callback (a NULL callback isn't called).
-fn call_callback(ctx: &mut Context, proc_: u32, hwnd: u32, msg: u32, data: u32, result: u32) {
+fn call_callback(ctx: &mut Context, proc_: u32, hwnd: u32, msg: u32, data: u64, result: u64) {
     if proc_ == 0 {
         return;
     }
@@ -564,7 +566,8 @@ fn call_callback(ctx: &mut Context, proc_: u32, hwnd: u32, msg: u32, data: u32, 
         crate::guest::bad_pointer("SendMessageCallback callback", proc_);
         return;
     };
-    ctx.call_guest(f, &[hwnd, msg, data, result]);
+    // (Four arguments, as a window procedure's: HWND, UINT, ULONG_PTR, LRESULT.)
+    super::wide::call_window(ctx, f, hwnd, msg, data, result);
 }
 
 /// InSendMessageEx: the flags of the sent message this thread is running (ISMEX_NOSEND if
@@ -578,7 +581,7 @@ pub(crate) fn receive_flags() -> u32 {
 /// gets no reply and no ISMEX_REPLIED; a second reply does nothing. Wine:
 /// dlls/win32u/message.c NtUserReplyMessage -> reply_message (TRUE whenever receive_info is
 /// set); user32 tests msg.c insendmessage_wnd_proc.
-pub(crate) fn reply_message(result: u32) -> bool {
+pub(crate) fn reply_message(result: u64) -> bool {
     let Some((id, flags)) = RECEIVING.with(|r| r.borrow().last().copied()) else {
         return false;
     };
@@ -650,7 +653,7 @@ pub(crate) fn receiver_gone(tid: u32) {
         // its sender with result 0 (Wine: msg_queue_destroy -> empty_msg_list -> free_message and
         // cleanup_results -> reply_message, both store_message_result, which queues the callback
         // to the sender; as window_destroyed does).
-        let results: Vec<(u32, u32, u32, u32, u32)> = q
+        let results: Vec<(u32, u32, u32, u32, u64)> = q
             .entries
             .iter()
             .filter(|e| e.to == tid && e.from != tid && !e.abandoned)
@@ -697,11 +700,10 @@ pub fn InSendMessageEx(_ctx: &mut Context, _lpReserved: u32) -> u32 {
     receive_flags()
 }
 
-/// ReplyMessage: see `reply_message`. Wine: dlls/user32/message.c ReplyMessage ->
-/// NtUserReplyMessage.
-#[win32_derive::dllexport(nolock)]
+/// ReplyMessage for code inside winapi; a program's call enters in wide.rs.
+#[allow(dead_code)]
 pub fn ReplyMessage(_ctx: &mut Context, lResult: u32) -> bool {
-    reply_message(lResult)
+    reply_message(lResult.into())
 }
 
 /// SendMessageCallback: this thread's window runs the message now and the callback gets its
@@ -712,14 +714,14 @@ pub fn ReplyMessage(_ctx: &mut Context, lResult: u32) -> bool {
 /// processes' windows: see the faked! lines. Wine: dlls/win32u/message.c
 /// send_message_callback -> process_message.
 #[allow(clippy::too_many_arguments)]
-fn send_message_callback(
+pub(super) fn send_message_callback(
     ctx: &mut Context,
     hwnd: u32,
     msg: u32,
-    w: u32,
-    l: u32,
+    w: u64,
+    l: u64,
     callback: u32,
-    data: u32,
+    data: u64,
     wide: bool,
 ) -> bool {
     if msg < 0x400 && (w != 0 || l != 0) {
@@ -769,15 +771,17 @@ fn send_message_callback(
             true
         }
         Route::Direct => {
-            let r = super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
+            let r =
+                super::wnd::send_kind(wide, || super::wnd::send_message_wide(ctx, hwnd, msg, w, l));
             call_callback(ctx, callback, hwnd, msg, data, r);
             true
         }
     }
 }
 
-// Wine: dlls/user32/message.c SendMessageCallbackW -> NtUserMessageCall(NtUserSendMessageCallback)
-#[win32_derive::dllexport(nolock)]
+// The program's calls of these enter in wide.rs; what follows is for code inside winapi.
+
+#[allow(dead_code)]
 pub fn SendMessageCallbackW(
     ctx: &mut Context,
     hWnd: super::HWND,
@@ -787,20 +791,12 @@ pub fn SendMessageCallbackW(
     lpResultCallBack: u32,
     dwData: u32,
 ) -> bool {
-    send_message_callback(
-        ctx,
-        hWnd.to_raw(),
-        Msg,
-        wParam,
-        lParam,
-        lpResultCallBack,
-        dwData,
-        true,
-    )
+    let (w, l) = (wParam.into(), lParam.into());
+    let data = dwData.into();
+    send_message_callback(ctx, hWnd.to_raw(), Msg, w, l, lpResultCallBack, data, true)
 }
 
-// Wine: dlls/user32/message.c SendMessageCallbackA (the A message's kind goes along)
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn SendMessageCallbackA(
     ctx: &mut Context,
     hWnd: super::HWND,
@@ -810,14 +806,7 @@ pub fn SendMessageCallbackA(
     lpResultCallBack: u32,
     dwData: u32,
 ) -> bool {
-    send_message_callback(
-        ctx,
-        hWnd.to_raw(),
-        Msg,
-        wParam,
-        lParam,
-        lpResultCallBack,
-        dwData,
-        false,
-    )
+    let (w, l) = (wParam.into(), lParam.into());
+    let data = dwData.into();
+    send_message_callback(ctx, hWnd.to_raw(), Msg, w, l, lpResultCallBack, data, false)
 }

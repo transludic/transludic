@@ -171,7 +171,8 @@ fn set_other_thread_active(thread: u32, hwnd: u32) {
 }
 
 /// The WH_CBT hooks' HCBT_ACTIVATE for `hwnd`: wParam the window, lParam a CBTACTIVATESTRUCT
-/// {fMouse, hWndActive} (on the guest stack); true when a hook refused the activation. Wine:
+/// {fMouse, hWndActive} (on the guest stack; 16 bytes with hWndActive at 8 for a 64-bit program,
+/// recorded: testdata/rev_msg64.w64.wine.txt); true when a hook refused the activation. Wine:
 /// dlls/win32u/input.c set_active_window (after the same-window check, before the old window's
 /// WM_NCACTIVATE; a refusal returns FALSE).
 fn cbt_refuses(ctx: &mut Context, hwnd: u32, mouse: bool, previous: u32) -> bool {
@@ -183,7 +184,13 @@ fn cbt_refuses(ctx: &mut Context, hwnd: u32, mouse: bool, previous: u32) -> bool
     let saved_esp = ctx.cpu.regs.esp;
     let at = saved_esp.wrapping_sub(0x10) & !0xf;
     ctx.memory.write::<u32>(at, mouse as u32);
-    ctx.memory.write::<u32>(at.wrapping_add(4), previous);
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u32>(at.wrapping_add(4), 0);
+        ctx.memory
+            .write::<u64>(at.wrapping_add(8), crate::guest::handle64(previous));
+    } else {
+        ctx.memory.write::<u32>(at.wrapping_add(4), previous);
+    }
     ctx.cpu.regs.esp = at;
     let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_ACTIVATE, hwnd, at);
     ctx.cpu.regs.esp = saved_esp;

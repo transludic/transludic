@@ -184,7 +184,10 @@ fn filtered_peek_delivers_timer_despite_unrelated_queued_msg() {
             make_window(hwnd, MAIN, 0x00cf_0000);
             // Leave an unrelated thread message in the main queue.
             assert!(PostThreadMessageA(ctx, MAIN, WM_USER, 1, 2));
-            assert_ne!(SetTimer(ctx, HWND::from_raw(hwnd), 1, 10, Ptr::new(0)), 0);
+            assert_ne!(
+                SetTimer(ctx, HWND::from_raw(hwnd), crate::Uptr(1), 10, Ptr::new(0)).low(),
+                0
+            );
             crate::kernel32::Sleep(ctx, 25);
             assert!(PeekMessageA(
                 ctx,

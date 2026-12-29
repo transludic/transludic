@@ -205,7 +205,8 @@ pub type LRESULT = i32;
 /// A SetTimer timer: WM_TIMER for (hwnd, id) every `elapse` ms, or `proc` called at dispatch.
 struct UserTimer {
     hwnd: u32,
-    id: u32,
+    /// The program's UINT_PTR, whole.
+    id: u64,
     elapse: u32,
     proc_: u32,
     due: u32,
@@ -232,8 +233,8 @@ fn now_ms() -> u32 {
 #[cfg(test)]
 pub(super) fn due_timers(
     idle: bool,
-    queued: impl Fn(u32, u32) -> bool,
-) -> Vec<(u32, u32, u32, u32)> {
+    queued: impl Fn(u32, u64) -> bool,
+) -> Vec<(u32, u64, u32, u32)> {
     if !idle {
         return Vec::new();
     }
@@ -244,8 +245,8 @@ pub(super) fn due_timers(
 // Wine: server/queue.c get_message -> find_expired_timer (matched against the caller's hwnd filter)
 pub(super) fn due_timers_for(
     want_hwnd: impl Fn(u32) -> bool,
-    queued: impl Fn(u32, u32) -> bool,
-) -> Vec<(u32, u32, u32, u32)> {
+    queued: impl Fn(u32, u64) -> bool,
+) -> Vec<(u32, u64, u32, u32)> {
     let mut timers = TIMERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -283,13 +284,20 @@ pub(super) fn kill_window_timers(hwnd: u32) {
         .retain(|t| t.hwnd != hwnd);
 }
 
-// Wine: dlls/win32u/message.c NtUserKillTimer
+// Wine: dlls/win32u/message.c NtUserKillTimer. No such timer: ERROR_INVALID_PARAMETER (recorded:
+// "killtimer.full" and "killtimer.low_only" in testdata/user32_64_values{,.w64}.wine.txt).
 #[win32_derive::dllexport(nolock)]
-pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
-    let mut timers = TIMERS.lock().unwrap();
-    let n = timers.len();
-    timers.retain(|t| !(t.hwnd == hWnd.to_raw() && t.id == uIDEvent));
-    timers.len() != n
+pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: crate::Uptr) -> bool {
+    let killed = {
+        let mut timers = TIMERS.lock().unwrap();
+        let n = timers.len();
+        timers.retain(|t| !(t.hwnd == hWnd.to_raw() && t.id == uIDEvent.0));
+        timers.len() != n
+    };
+    if !killed {
+        crate::kernel32::set_last_error(87);
+    }
+    killed
 }
 
 // Wine: dlls/user32/msgbox.c MessageBoxA (the default button: message_box_answer; under THE
@@ -505,20 +513,23 @@ pub fn MessageBoxW(
     message_box_answer(_uType)
 }
 
+// Wine: dlls/win32u/message.c NtUserSetTimer. The id is a UINT_PTR: a 64-bit program's is kept
+// whole.
 #[win32_derive::dllexport(nolock)]
 pub fn SetTimer(
     _ctx: &mut Context,
     hWnd: HWND,
-    nIDEvent: u32,
+    nIDEvent: crate::Uptr,
     uElapse: u32,
     lpTimerFunc: Ptr<()>, /* TIMERPROC */
-) -> u32 {
+) -> crate::Uptr {
+    let nIDEvent = nIDEvent.0;
     let hwnd = hWnd.to_raw();
     // Wine: dlls/win32u/message.c NtUserSetTimer (the server's set_win_timer): a handle that
     // isn't a window is 0 with ERROR_INVALID_WINDOW_HANDLE.
     if hwnd != 0 && !super::wnd::is_window(hwnd) {
         crate::kernel32::set_last_error(1400);
-        return 0;
+        return crate::Uptr(0);
     }
     let mut timers = TIMERS.lock().unwrap();
     // Without a window, the id is the system's choice, unless nIDEvent is a timer of this kind
@@ -546,7 +557,7 @@ pub fn SetTimer(
         proc_: lpTimerFunc.addr,
         due: now_ms().wrapping_add(elapse),
     });
-    if id == 0 { 1 } else { id }
+    crate::Uptr(if id == 0 { 1 } else { id })
 }
 
 /// Documented maximum output of wsprintf, including the nul.

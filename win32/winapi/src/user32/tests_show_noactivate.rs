@@ -37,7 +37,7 @@ fn show_noactivate_restores() {
             let ctx = &mut ctx;
             ON_CALLBACK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
-                    ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
+                    ctx.cpu.regs.eax = u32::from(matches!(a[1], WM_NCCREATE | 0x13)); // and WM_QUERYOPEN
                 }))
             });
             let name = STR + 0x400;

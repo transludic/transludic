@@ -93,9 +93,9 @@ fn masks_filters_and_broadcasts_from_64_bit_code() {
                 assert_eq!(post(ctx, to, registered), 1);
                 let args = [msg, 0, registered, registered, PM_REMOVE];
                 assert_eq!(call_win64(ctx, PeekMessageA_win64, &args) as u32, 1);
-                // (The wrapper fills the 32-bit MSG: the window, then the message.)
+                // (The 48-byte MSG: the window's 8 bytes, then the message.)
                 assert_eq!(ctx.memory.read::<u32>(MSGP), hwnd);
-                assert_eq!(ctx.memory.read::<u32>(MSGP + 4), REGISTERED);
+                assert_eq!(ctx.memory.read::<u32>(MSGP + 8), REGISTERED);
                 assert_eq!(call_win64(ctx, PeekMessageA_win64, &args) as u32, 0);
 
                 // A sent one: the window's text is what the broadcast set.

@@ -258,7 +258,10 @@ fn msg_wait_ends_for_a_timer() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let hwnd = window(ctx);
-            assert_ne!(SetTimer(ctx, hwnd, 7, 20, Ptr::new(0)), 0);
+            assert_ne!(
+                SetTimer(ctx, hwnd, crate::Uptr(7), 20, Ptr::new(0)).low(),
+                0
+            );
             // The wait's own timeout (120 s) is past the hang guard (60 s), so a wait the timer
             // didn't end fails it, and a loaded machine that stretches the wait doesn't (issue
             // 2569).
@@ -269,7 +272,7 @@ fn msg_wait_ends_for_a_timer() {
                 "the timer didn't end the wait"
             );
             assert_eq!(peek(ctx, PM_REMOVE), Some(WM_TIMER));
-            assert!(KillTimer(ctx, hwnd, 7));
+            assert!(KillTimer(ctx, hwnd, crate::Uptr(7)));
         },
     );
 }

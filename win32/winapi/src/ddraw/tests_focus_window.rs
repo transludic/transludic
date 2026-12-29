@@ -51,7 +51,7 @@ fn setup(dll: &str) -> (Context, u32, Log) {
             } else {
                 l.borrow_mut().push((addr, a[0], a[1]));
             }
-            ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE
+            ctx.cpu.regs.eax = u32::from(matches!(a[1], 0x81 | 0x13)); // WM_NCCREATE, WM_QUERYOPEN
         }))
     });
     let name = 0x1_0400;

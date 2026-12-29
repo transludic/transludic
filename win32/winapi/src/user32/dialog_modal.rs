@@ -224,7 +224,8 @@ fn fail(name: &str, why: &str) {
 /// log and THESEUS_DIALOG_AUTO): the modal loop, then EndDialog's result; -1 when the dialog
 /// can't be made or fails (see the module comment).
 // Wine: dlls/user32/dialog.c DialogBoxIndirectParamAorW, DIALOG_DoDialogBox
-#[allow(clippy::too_many_arguments)]
+// (The u32 name is what hidden code calls.)
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn run(
     ctx: &mut Context,
     rules: &[Rule],
@@ -237,6 +238,35 @@ pub(crate) fn run(
     param: u32,
     wide: bool,
 ) -> i32 {
+    run_wide(
+        ctx,
+        rules,
+        strict,
+        name,
+        hinstance,
+        template_at,
+        owner,
+        dlgproc,
+        param.into(),
+        wide,
+    ) as i32
+}
+
+/// run with a 64-bit program's whole dwInitParam and result (rows: dialogbox.*,
+/// testdata/user32_64_values.w64.wine.txt).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_wide(
+    ctx: &mut Context,
+    rules: &[Rule],
+    strict: bool,
+    name: &str,
+    hinstance: u32,
+    template_at: u32,
+    owner: u32,
+    dlgproc: u32,
+    param: u64,
+    wide: bool,
+) -> i64 {
     let owner = modal_owner(owner);
     if super::dialog_canvas::wanted() {
         super::dialog_canvas::ensure_canvas();
@@ -248,7 +278,7 @@ pub(crate) fn run(
             true
         }
     };
-    let dlg = super::dialog_create::create_indirect(
+    let dlg = super::dialog_create::create_indirect_wide(
         ctx,
         hinstance,
         template_at,
@@ -283,14 +313,15 @@ fn modal_loop(
     dlg: u32,
     owner: u32,
     wide: bool,
-) -> i32 {
+) -> i64 {
     // (EndDialog from WM_INITDIALOG: no loop, never shown.)
-    if let Some(r) = super::dialog::ended(dlg) {
-        return r as i32;
+    if let Some(r) = super::dialog::ended_result(dlg) {
+        return r;
     }
+    let msg_size = super::layout::msg_size(ctx);
     let msg_at = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, std::mem::size_of::<super::MSG>() as u32);
+        .alloc(&mut ctx.memory, msg_size);
     if msg_at == 0 {
         return -1;
     }
@@ -321,8 +352,8 @@ fn modal_loop(
         if !super::wnd::is_window(dlg) {
             break 0;
         }
-        if let Some(r) = super::dialog::ended(dlg) {
-            break r as i32;
+        if let Some(r) = super::dialog::ended_result(dlg) {
+            break r;
         }
         let late = |t: &u64| crate::idle::clock_ns().saturating_sub(*t) > deadline_ns();
         if !shown && force_show && late(&begun) {
@@ -373,7 +404,7 @@ fn modal_loop(
             continue;
         }
         idle_sent = false;
-        let Some(mut m) = msg().read(&ctx.memory) else {
+        let Some(mut m) = super::layout::read_msg(ctx, msg_at).map(|m| m.low()) else {
             break -1;
         };
         if canvas && shown {
@@ -382,7 +413,7 @@ fn modal_loop(
                 super::dialog_canvas::Route::Keep => {}
                 super::dialog_canvas::Route::Drop => continue,
                 super::dialog_canvas::Route::Retarget(to) => {
-                    let _ = msg().write(&mut ctx.memory, to);
+                    let _ = super::layout::write_msg(ctx, msg_at, to);
                     m = to;
                 }
             }
@@ -397,7 +428,7 @@ fn modal_loop(
             if !super::wnd::is_window(dlg) {
                 break 0;
             }
-            break super::dialog::id_result(dlg).map_or(0, |r| r as i32);
+            break super::dialog::result_as_it_stands(dlg).unwrap_or(0);
         }
         if super::dialog::ended(dlg).is_none() && !super::IsDialogMessageA(ctx, h, msg()) {
             super::TranslateMessage(ctx, msg());

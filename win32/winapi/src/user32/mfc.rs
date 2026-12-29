@@ -491,6 +491,12 @@ fn dde_packed(msg: u32) -> bool {
 #[win32_derive::dllexport(nolock)]
 pub fn UnpackDDElParam(ctx: &mut Context, msg: u32, lParam: u32, puiLo: u32, puiHi: u32) -> bool {
     const WM_DDE_EXECUTE: u32 = 0x3e8;
+    if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "user32",
+            "UnpackDDElParam of a 64-bit program: the lParam's low half, written as 4-byte results"
+        );
+    }
     let (lo, hi, ok) = if dde_packed(msg) {
         crate::faked::faked!(
             "user32",

@@ -1,0 +1,15 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 00006F4EB6460000: builtin
+windows 1
+timer bit31 set=00000000:90000000 got=1 w=00000000:90000000
+timer bit31 kill=1
+timer bit31 proc got=1 calls=1 id=00000000:90000000
+CBTACTIVATESTRUCT size=16 hWndActive=8
+activate window=other mouse=0 previous=top
+activate window=top mouse=0 previous=other
+mdi made=1 active=1
+mdi ctrl_f4 r=1 sent=1 w=00000000:0000f060 l=00000000:00000073
+mdi f4 r=0 sent=0 w=00000000:00000000 l=00000000:00000000
+mdi ctrl_f4_up r=0 sent=0 w=00000000:00000000 l=00000000:00000000
+mdi ctrl_a r=0 sent=0 w=00000000:00000000 l=00000000:00000000
+done

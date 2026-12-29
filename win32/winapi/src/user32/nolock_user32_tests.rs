@@ -529,7 +529,7 @@ fn h88_erase_background_serializes_with_window_fit() {
                     ))),
                 });
                 if let Some(win) = st.window.as_mut() {
-                    let _ = win.ensure_pixels(&mut ctx);
+                    let _ = win.try_ensure_pixels(&mut ctx);
                 }
             }
 

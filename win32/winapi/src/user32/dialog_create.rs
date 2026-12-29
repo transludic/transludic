@@ -31,7 +31,6 @@ const DLGC_HASSETSEL: u32 = 0x8;
 const BS_TYPEMASK: u32 = 0xf;
 const BS_DEFPUSHBUTTON: u32 = 1;
 const WM_INITDIALOG: u32 = 0x0110;
-const DWLP_DLGPROC: usize = 4;
 /// SM_CXDLGFRAME, SM_CYDLGFRAME.
 const DLG_FRAME: i32 = 3;
 /// The template's x of CW_USEDEFAULT16.
@@ -415,6 +414,8 @@ fn first_focus(dlg: u32) -> u32 {
 /// controls, WM_INITDIALOG, shown if the template says WS_VISIBLE. NULL when the template is
 /// unreadable, a class isn't known, or a control can't be made (without DS_NOFAILCREATE).
 // Wine: dlls/user32/dialog.c DIALOG_CreateIndirect, DIALOG_CreateControls32
+// (The u32 name is what hidden code calls.)
+#[allow(dead_code)]
 pub(crate) fn create_indirect(
     ctx: &mut Context,
     hinstance: u32,
@@ -422,6 +423,27 @@ pub(crate) fn create_indirect(
     owner: u32,
     dlgproc: u32,
     param: u32,
+    wide: bool,
+) -> HWND {
+    create_indirect_wide(
+        ctx,
+        hinstance,
+        template_at,
+        owner,
+        dlgproc,
+        param.into(),
+        wide,
+    )
+}
+
+/// create_indirect with a 64-bit program's whole dwInitParam (WM_INITDIALOG's lParam).
+pub(crate) fn create_indirect_wide(
+    ctx: &mut Context,
+    hinstance: u32,
+    template_at: u32,
+    owner: u32,
+    dlgproc: u32,
+    param: u64,
     wide: bool,
 ) -> HWND {
     let Some(t) = parse(&ctx.memory.bytes, template_at) else {
@@ -576,7 +598,7 @@ pub(crate) fn create_indirect(
     };
     if dlgproc != 0 {
         let focus = first_focus(dlg);
-        let set = super::wnd::send_message(ctx, dlg, WM_INITDIALOG, focus, param);
+        let set = super::wnd::send_message_wide(ctx, dlg, WM_INITDIALOG, focus.into(), param);
         // (TRUE: the default focus, found again as WM_INITDIALOG may have changed the tab order;
         // not for a hidden DS_CONTROL dialog.)
         if set != 0
@@ -621,7 +643,7 @@ fn make(
     title: u32,
     owner: u32,
     hinstance: u32,
-    param: u32,
+    param: u64,
     wide: bool,
     dlgproc: u32,
     (bx, by): (i32, i32),
@@ -644,11 +666,15 @@ fn make(
     if dlg == 0 {
         return None;
     }
-    super::wnd::set_extra_dword(dlg, DWLP_DLGPROC, dlgproc);
+    super::dialog::set_dlg_proc(ctx.cpu.long_mode(), dlg, dlgproc);
     let mut default_id = None;
     for &(item, class, text) in items {
         let [x, y, cx, cy] = item.rect;
-        let ctl = super::wnd::create_window_ex(
+        // (A DLGTEMPLATEEX id is a DWORD that reaches hMenu and GWLP_ID with its sign:
+        // testdata/user32_64_structs.w64.wine.txt "dialog templateex id". A classic one, a
+        // WORD, is positive either way.)
+        let id = i64::from(item.id as i32) as u64;
+        let ctl = super::wnd::create_window_ex_wide(
             ctx,
             item.ex_style | WS_EX_NOPARENTNOTIFY,
             class,
@@ -661,9 +687,9 @@ fn make(
                 mul_div(cy, by, 8),
             ],
             dlg,
-            item.id,
+            id,
             hinstance,
-            item.data_at,
+            item.data_at.into(),
             wide,
         )
         .map_or(0, |h| h.to_raw());

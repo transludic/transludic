@@ -1,0 +1,14 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 00006FA53B2D0000: builtin
+OpenIcon top normal r=0 err=1234 top_iconic=0 child_iconic=0
+CloseWindow child r=0 err=1234 top_iconic=0 child_iconic=0
+OpenIcon child minimized r=1 err=0 top_iconic=0 child_iconic=0
+CloseWindow top r=1 err=1400 top_iconic=1 child_iconic=0
+CloseWindow top again r=1 err=1234 top_iconic=1 child_iconic=0
+OpenIcon top r=1 err=0 top_iconic=0 child_iconic=0
+OpenIcon was maximized r=1 err=0 top_iconic=0 child_iconic=0
+zoomed=1
+CloseWindow null r=1 err=1400 top_iconic=0 child_iconic=0
+OpenIcon null r=0 err=1400 top_iconic=0 child_iconic=0
+CloseWindow stale r=1 err=1400 top_iconic=0 child_iconic=0
+OpenIcon stale r=0 err=1400 top_iconic=0 child_iconic=0
