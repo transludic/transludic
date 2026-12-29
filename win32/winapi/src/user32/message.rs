@@ -17,7 +17,7 @@ static LOG_MESSAGES: LazyLock<bool> =
 pub type WPARAM = u32;
 pub type LPARAM = u32;
 
-#[derive(win32_derive::ABIEnum, Debug)]
+#[derive(win32_derive::ABIEnum, Clone, Copy, Debug)]
 pub enum WM {
     ACTIVATE = 0x6,
     SETFOCUS = 0x7,
@@ -1501,15 +1501,9 @@ pub(super) fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
-        match ctx.try_indirect32(wndproc) {
-            Some(f) => in_window_proc(|| {
-                super::wide::call_window(ctx, f, hwnd, msg.message, msg.wParam, msg.lParam)
-            }),
-            None => {
-                crate::guest::bad_pointer("window procedure", wndproc);
-                0
-            }
-        }
+        in_window_proc(|| {
+            super::wide::call_window(ctx, wndproc, hwnd, msg.message, msg.wParam, msg.lParam)
+        })
     } else if msg.message == WM::PAINT as u32 {
         // The host canvas with no procedure (a dialog's blank canvas before the program's
         // window): its paint is validated, as DefWindowProc's WM_PAINT would (BeginPaint,
