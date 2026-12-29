@@ -1,6 +1,8 @@
 //! SetProperty(DIPROP_APPDATA) for the device as a whole, in a 64-bit program. Expected values:
 //! the recording dinput64.w64.wine.txt (probe dinput64.c), rows "appdata.*".
 
+#![cfg(feature = "x64")]
+
 use super::*;
 use crate::test_util::{call_win64, context_with, in_own_process};
 
