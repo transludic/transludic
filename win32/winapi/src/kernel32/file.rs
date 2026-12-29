@@ -696,6 +696,9 @@ pub fn CreateFileA(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return crate::HANDLE::invalid();
     };
+    if super::wide::null_path(lpFileName.addr) {
+        return crate::HANDLE::invalid();
+    }
     let name = ctx.memory.read_str(lpFileName.addr);
     let h = create_file_with_attributes(
         &name,
@@ -2798,6 +2801,9 @@ pub(super) fn copy_access(src: u32, dup: u32, desired: Option<u32>) {
 // (ERROR_FILE_NOT_FOUND for a missing file; kernel32 path.c test_GetTempFileNameA checks it).
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
+    if super::wide::null_path(lpFileName.addr) {
+        return false;
+    }
     let name = ctx.memory.read_str(lpFileName.addr);
     match super::wide::delete_file(&name) {
         Ok(path) => {
@@ -2887,6 +2893,9 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 // Wine: dlls/kernelbase/file.c SetCurrentDirectoryA
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
+    if super::wide::null_path(lpPathName.addr) {
+        return false;
+    }
     let name = ctx.memory.read_str(lpPathName.addr);
     super::wide::set_current_directory(&name, "SetCurrentDirectoryA")
 }
@@ -3044,6 +3053,9 @@ pub(super) fn find_first_a(
     lpFindFileData: Ptr<WIN32_FIND_DATAA>,
     basic: bool,
 ) -> crate::HANDLE {
+    if super::wide::null_path(lpFileName.addr) {
+        return crate::HANDLE::invalid();
+    }
     let pattern = ctx.memory.read_str(lpFileName.addr);
     let mut entries = find_entries(&pattern);
     if basic {

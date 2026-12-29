@@ -77,6 +77,11 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
 // the ANSI code page)
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
+    if lpName.addr == 0 {
+        // As SetEnvironmentVariableW's (environ.c 313-316); waits for probe null_strings.c.
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     let name = ctx.memory.read_str(lpName.addr).to_string();
     // ANSI bytes decoded as the code page (issue 1129; GetEnvironmentVariableA encodes back).
     let value =

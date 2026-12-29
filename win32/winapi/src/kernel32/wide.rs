@@ -22,7 +22,29 @@ pub(super) const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 pub(super) fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
+    // NULL is read as empty: a 64-bit program has nothing at address 0 to read.
+    if p.addr == 0 {
+        return String::new();
+    }
     ctx.memory.read_wstr(p.addr).to_string_lossy()
+}
+
+/// `wstr` of an ANSI string.
+pub(super) fn astr(ctx: &Context, p: Ptr<u8>) -> String {
+    if p.addr == 0 {
+        return String::new();
+    }
+    ctx.memory.read_str(p.addr)
+}
+
+/// A NULL path fails the call with ERROR_PATH_NOT_FOUND. Wine's kernel32 tests have that for
+/// CreateFileW and DeleteFileW (file.c 1691, 1966) and allow it for DeleteFileA (1882); the
+/// other calls' error waits for a recording (probe null_strings.c).
+pub(super) fn null_path(p: u32) -> bool {
+    if p == 0 {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+    }
+    p == 0
 }
 
 /// Write `s` plus a terminator into a buffer of `size` units, GetCurrentDirectory-style:
@@ -68,6 +90,9 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 // Wine: dlls/kernelbase/file.c SetCurrentDirectoryW
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
+    if null_path(lpPathName.addr) {
+        return false;
+    }
     let name = wstr(ctx, lpPathName);
     set_current_directory(&name, "SetCurrentDirectoryW")
 }
@@ -525,12 +550,18 @@ fn set_file_attributes(name: &str, attrs: u32) -> bool {
 
 #[win32_derive::dllexport]
 pub fn GetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>) -> u32 {
+    if null_path(lpFileName.addr) {
+        return INVALID_FILE_ATTRIBUTES;
+    }
     let name = ctx.memory.read_str(lpFileName.addr);
     file_attributes(&name)
 }
 
 #[win32_derive::dllexport]
 pub fn GetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>) -> u32 {
+    if null_path(lpFileName.addr) {
+        return INVALID_FILE_ATTRIBUTES;
+    }
     let name = wstr(ctx, lpFileName);
     file_attributes(&name)
 }
@@ -538,6 +569,9 @@ pub fn GetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>) -> u32 {
 // Wine: dlls/kernelbase/file.c SetFileAttributesA (set_file_attributes)
 #[win32_derive::dllexport]
 pub fn SetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>, dwFileAttributes: u32) -> bool {
+    if null_path(lpFileName.addr) {
+        return false;
+    }
     let name = ctx.memory.read_str(lpFileName.addr);
     let r = set_file_attributes(&name, dwFileAttributes);
     super::dirchanges::deliver(ctx);
@@ -547,6 +581,9 @@ pub fn SetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>, dwFileAttribut
 // Wine: dlls/kernelbase/file.c SetFileAttributesW (set_file_attributes)
 #[win32_derive::dllexport]
 pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttributes: u32) -> bool {
+    if null_path(lpFileName.addr) {
+        return false;
+    }
     let name = wstr(ctx, lpFileName);
     let r = set_file_attributes(&name, dwFileAttributes);
     super::dirchanges::deliver(ctx);
@@ -570,6 +607,9 @@ pub fn CreateFileW(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return crate::HANDLE::invalid();
     };
+    if null_path(lpFileName.addr) {
+        return crate::HANDLE::invalid();
+    }
     let name = wstr(ctx, lpFileName);
     let h = super::file::create_file_with_attributes(
         &name,
@@ -809,6 +849,9 @@ pub(super) fn find_first_w(
     lpFindFileData: Ptr<WIN32_FIND_DATAW>,
     basic: bool,
 ) -> crate::HANDLE {
+    if null_path(lpFileName.addr) {
+        return crate::HANDLE::invalid();
+    }
     let pattern = wstr(ctx, lpFileName);
     let mut entries = find_entries(&pattern);
     if basic {
@@ -871,7 +914,7 @@ pub fn GetEnvironmentVariableW(
     lpBuffer: Ptr<u16>,
     nSize: u32,
 ) -> u32 {
-    let name = ctx.memory.read_wstr(lpName.addr).to_string_lossy();
+    let name = wstr(ctx, lpName);
     let Some(value) = super::env_get(&name) else {
         set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return 0;
@@ -970,6 +1013,9 @@ fn remove_dir_refusal(name: &str) -> Option<u32> {
 // Wine: dlls/kernelbase/file.c RemoveDirectoryA
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
+    if null_path(lpPathName.addr) {
+        return false;
+    }
     let name = ctx.memory.read_str(lpPathName.addr);
     if let Some(code) = remove_dir_refusal(&name) {
         set_last_error(code);
@@ -988,6 +1034,9 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
 // Wine: dlls/kernelbase/file.c RemoveDirectoryW
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
+    if null_path(lpPathName.addr) {
+        return false;
+    }
     let name = wstr(ctx, lpPathName);
     if let Some(code) = remove_dir_refusal(&name) {
         set_last_error(code);
@@ -1006,6 +1055,9 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
 // Wine: dlls/kernelbase/file.c DeleteFileW
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
+    if null_path(lpFileName.addr) {
+        return false;
+    }
     let name = wstr(ctx, lpFileName);
     let r = delete_file_w(&name, "DeleteFileW");
     super::dirchanges::deliver(ctx);
@@ -1077,6 +1129,9 @@ fn move_file(from: &str, to: &str, replace: Replace) -> bool {
 // Wine: dlls/kernel32/path.c MoveFileA -> MoveFileWithProgressW (dlls/kernelbase/file.c)
 #[win32_derive::dllexport]
 pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: Ptr<u8>) -> bool {
+    if null_path(lpExistingFileName.addr) || null_path(lpNewFileName.addr) {
+        return false;
+    }
     let (from, to) = (
         ctx.memory.read_str(lpExistingFileName.addr),
         ctx.memory.read_str(lpNewFileName.addr),
@@ -1089,6 +1144,9 @@ pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: 
 // Wine: dlls/kernel32/path.c MoveFileW -> MoveFileWithProgressW (dlls/kernelbase/file.c)
 #[win32_derive::dllexport]
 pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName: Ptr<u16>) -> bool {
+    if null_path(lpExistingFileName.addr) || null_path(lpNewFileName.addr) {
+        return false;
+    }
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
     let r = move_file(&from, &to, Replace::No);
     super::dirchanges::deliver(ctx);
@@ -1108,6 +1166,9 @@ pub fn MoveFileExA(
     lpNewFileName: Ptr<u8>,
     dwFlags: u32,
 ) -> bool {
+    if null_path(lpExistingFileName.addr) {
+        return false;
+    }
     let from = ctx.memory.read_str(lpExistingFileName.addr);
     let to = (lpNewFileName.addr != 0).then(|| ctx.memory.read_str(lpNewFileName.addr));
     let r = move_file_ex(&from, to.as_deref(), dwFlags);
@@ -1157,6 +1218,9 @@ pub fn MoveFileExW(
     lpNewFileName: Ptr<u16>,
     dwFlags: u32,
 ) -> bool {
+    if null_path(lpExistingFileName.addr) {
+        return false;
+    }
     let from = wstr(ctx, lpExistingFileName);
     let to = (lpNewFileName.addr != 0).then(|| wstr(ctx, lpNewFileName));
     let r = move_file_ex(&from, to.as_deref(), dwFlags);
@@ -1616,6 +1680,9 @@ pub fn GetFileAttributesExA(
     if fInfoLevelId != 0 {
         log::warn!("GetFileAttributesExA: info level {fInfoLevelId}");
         set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    if null_path(lpFileName.addr) {
         return false;
     }
     let name = ctx.memory.read_str(lpFileName.addr);

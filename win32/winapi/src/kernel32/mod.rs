@@ -426,6 +426,8 @@ mod tests_nt_thread_priority;
 #[cfg(test)]
 mod tests_nul_device;
 #[cfg(test)]
+mod tests_null_strings;
+#[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
 mod tests_overlapped;

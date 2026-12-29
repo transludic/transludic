@@ -1352,6 +1352,9 @@ pub fn GetFileAttributesExW(
     fInfoLevelId: u32,
     lpFileInformation: u32,
 ) -> bool {
+    if super::wide::null_path(lpFileName.addr) {
+        return false;
+    }
     let name = wstr(ctx, lpFileName);
     if file_attributes(&name) == 0xffff_ffff {
         return false;
