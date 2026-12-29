@@ -310,6 +310,8 @@ mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
+mod tests_format_wide;
+#[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_find_time;
