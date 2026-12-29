@@ -1851,7 +1851,7 @@ pub(crate) fn pump_work(ctx: &mut Context) {
     // Games poll for messages every frame: run due timer callbacks here, between the game's
     // tasks, and keep the audio mixer fed, in case the app renders without flipping.
     crate::winmm::run_timers(ctx);
-    crate::dsound::pump(ctx);
+    crate::hooks::dsound_pump(ctx);
     crate::crash::poll(ctx);
     run_pump_hooks(ctx);
     // Text drawn into a window DC that is kept (never released): shown here, as Wine flushes

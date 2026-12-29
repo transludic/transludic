@@ -28,8 +28,8 @@ pub struct Timer {
 }
 
 /// A due periodic timer servicing DirectSound, calling `callback` (tests).
-#[cfg(test)]
-pub(crate) fn add_test_audio_timer(id: u32, callback: u32) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn add_test_audio_timer(id: u32, callback: u32) {
     state().timers.push(Timer {
         id,
         period: 1,
@@ -257,8 +257,8 @@ thread_local! {
 
 /// Run `f` as if timer `id`'s callback were running on this thread (tests: a DirectSound call
 /// then reads positions without mixing first, see dsound pump_with).
-#[cfg(test)]
-pub(crate) fn as_timer<R>(id: u32, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-util"))]
+pub fn as_timer<R>(id: u32, f: impl FnOnce() -> R) -> R {
     let was = CURRENT.replace(Some(id));
     let r = f();
     CURRENT.set(was);

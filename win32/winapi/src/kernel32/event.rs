@@ -1288,7 +1288,7 @@ fn wait_handles_parallel(
                 .then(|| crate::winmm::next_timer_in(now))
                 .flatten()
                 .map(|ms| ms as u32);
-            let mix = timers.then(crate::dsound::next_mix_in).flatten();
+            let mix = timers.then(crate::hooks::dsound_next_mix_in).flatten();
             let due = if has_timer {
                 let k = lock();
                 handles
@@ -1366,8 +1366,8 @@ fn wait_handles_parallel(
                     crate::winmm::run_timers(ctx);
                     ran = true;
                 }
-                if crate::dsound::next_mix_in().is_some() {
-                    crate::dsound::wait_pump(ctx);
+                if crate::hooks::dsound_next_mix_in().is_some() {
+                    crate::hooks::dsound_wait_pump(ctx);
                     ran = true;
                 }
                 if ran {
@@ -1780,7 +1780,7 @@ fn wait_handles_held(
         || {
             if timers && ms != 0 && !std::mem::take(&mut first) {
                 crate::winmm::run_timers(ctx);
-                crate::dsound::wait_pump(ctx);
+                crate::hooks::dsound_wait_pump(ctx);
             }
             // The objects first, then the user APCs (Wine: server/thread.c check_wait): a
             // signalled object, or a grant a SetEvent or PulseEvent made, satisfies the wait
@@ -1850,10 +1850,13 @@ fn wait_handles_held(
                 .flatten()
                 .map(|ms| ms as u32);
             // And when dsound has a buffer to mix for its position notifications (issue 1341).
-            let winmm = [winmm, timers.then(crate::dsound::next_mix_in).flatten()]
-                .into_iter()
-                .flatten()
-                .min();
+            let winmm = [
+                winmm,
+                timers.then(crate::hooks::dsound_next_mix_in).flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             // Waitable timers among the handles: wake when the first is due.
             let k = lock();
             let due = handles

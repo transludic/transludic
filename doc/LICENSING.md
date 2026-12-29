@@ -101,7 +101,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | d3d9/mod.rs | `vdecl_convert_fvf`, `clip_and_viewport_vertex` (in part) | dlls/d3d9/vertexdeclaration.c, dlls/wined3d/device.c |
 | win32/winapi/src/d3d8/mod.rs | ValidateVertexShader, ValidatePixelShader with Wine's message strings (in part; issue 628); `lock_rect` (port, in part) | dlls/d3d8/d3d8_main.c, dlls/d3d8/surface.c |
 | win32/winapi/src/d3d6/d3d.rs | `map_blend`, `fixup_modulate`: TEXTUREMAPBLEND (in part; issue 628); `get_viewport`: D3DVIEWPORT/D3DVIEWPORT2 conversion (issue 1700) | dlls/ddraw/device.c, dlls/ddraw/viewport.c |
-| win32/winapi/src/dsound.rs | `gains_3d`: DSOUND_Calc3DBuffer (in part; issue 628) | dlls/dsound/sound3d.c |
+| win32/winapi_dsound/src/dsound.rs | `gains_3d`: DSOUND_Calc3DBuffer (in part; issue 628) | dlls/dsound/sound3d.c |
 | win32/winapi/src/kernel32/sync.rs | Initialize/Enter/DeleteSynchronizationBarrier: RtlInitBarrier, RtlBarrier, RtlDeleteBarrier (port, in part) | dlls/kernelbase/sync.c, dlls/ntdll/sync.c |
 | win32/winapi/src/kernel32/vista.rs | `temp_file_name`: GetTempFileNameW, line by line (in part; issue 628); `mapping_protect_valid`: CreateFileMappingW's protection check (port, in part); `lstrcpynW`, `map_view_internal` (port, in part) | dlls/kernelbase/file.c, dlls/kernelbase/sync.c, dlls/kernelbase/string.c, dlls/ntdll/unix/virtual.c |
 | win32/winapi/src/kernel32/file.rs (when present) | the FindFirstFile pattern-matching functions `fixup_mask` and `match_filename_part` (in part; issue 628). They come with the branch reviewfix-fixes. Whichever of utsushi-fixes and reviewfix-fixes merges second adds the `// provenance: wine-port dlls/kernelbase/file.c dlls/ntdll/unix/file.c [...] (LGPL-2.1-or-later)` marker beside each function, and the file's SPDX header | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
@@ -144,7 +144,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/bitmap_format.rs | `field` (port, in part; provenance review; has borderline items) | dlls/win32u/dibdrv/dc.c, dlls/win32u/dibdrv/primitives.c |
 | win32/winapi/src/d3d8/translate.rs | `register_usage`, `type_size`, `token_len`, `convert_declaration`, `stage_state`, `caps_8` (port, in part; provenance review; has borderline items) | dlls/d3d8/device.c, dlls/d3d8/shader.c, dlls/d3d8/vertexdeclaration.c |
 | win32/winapi/src/d3d9/backend.rs | `ffp_ps_key`, `solve_depth_bias_scale`, `probe_depth_bias_scale` (port, in part; provenance review; has borderline items); `stage_texture_matrix`, `rotate_surfaces_gx` (port, in part) | dlls/wined3d/utils.c, dlls/wined3d/swapchain.c |
-| win32/winapi/src/dsound8.rs | `SetOrientation`, `UNSERVED_CLASSES` (port, in part; provenance review; has borderline items) | dlls/dsound/dsound_main.c, dlls/dsound/sound3d.c |
+| win32/winapi_dsound/src/dsound8.rs | `SetOrientation`, `UNSERVED_CLASSES` (port, in part; provenance review; has borderline items) | dlls/dsound/dsound_main.c, dlls/dsound/sound3d.c |
 | win32/winapi_misc/src/imagehlp.rs | `map_and_load_at`, `pe_bytes`, `image_load_unload` (port, in part; provenance review) | dlls/imagehlp/access.c, dlls/imagehlp/tests/image.c |
 | win32/winapi/src/kernel32/dll.rs | `loader_errors_as_wine`, `trim_tests` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/kernel32/tests/module.c |
 | win32/winapi/src/msvcrt/stdio.rs | `open` (port, in part; provenance review; has borderline items) | dlls/msvcrt/file.c |
@@ -202,7 +202,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi_misc/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |
 | win32/winapi_misc/src/oleaut32/numparse_wine.rs | `parse_num_from_str`, `num_from_parse_num`, `parse_num_f64`, `parse_num_for_vt`: OLE Automation numeric string parser (port, whole file) | dlls/oleaut32/variant.c |
 | win32/winapi/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |
-| win32/winapi/src/dsound_wine.rs | `check_desc` (port) | dlls/dsound/dsound.c |
+| win32/winapi_dsound/src/dsound_wine.rs | `check_desc` (port) | dlls/dsound/dsound.c |
 | win32/winapi/src/program.rs | `LoadError::win32_error` (two status-to-error entries; data) | dlls/ntdll/error.c |
 | win32/winapi/src/msvcrt/locale_wine.rs (when present) | (port; comes with locale-fixes) | dlls/msvcrt/locale.c |
 | win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |

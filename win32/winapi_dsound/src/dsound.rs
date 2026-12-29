@@ -1134,6 +1134,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Lock = LockedState<State>;
 
 fn lock() -> Lock {
+    crate::register_hooks();
     LockedState::from_ranked(
         &STATE,
         crate::gil::lock_audit::D3D_GDI_AUDIO,
@@ -1920,9 +1921,7 @@ pub fn DirectSoundCreate(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u
 // provenance: wine-data include/dsound.h DSDEVID_WinePlayback (line 123) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The one playback device's GUID (what GetDeviceID gives for DSDEVID_DefaultPlayback, and
 /// DirectSoundEnumerate reports), and the capture device's (last byte 0xff).
-pub(crate) const PLAYBACK_DEVICE: [u8; 16] = [
-    0x1d, 0x6a, 0x31, 0x40, 0x5b, 0x60, 0x11, 0xd6, 0x87, 0xc6, 0x00, 0x80, 0xad, 0x00, 0x02, 0xfe,
-];
+pub(crate) const PLAYBACK_DEVICE: [u8; 16] = crate::hooks::AUDIO_PLAYBACK_DEVICE;
 
 /// The device a DirectSoundCreate(8) GUID names: none (null or GUID_NULL), the default playback
 /// aliases and the playback device's own GUID are the one device; the capture aliases are
@@ -2347,8 +2346,8 @@ pub fn DirectSoundEnumerateW(ctx: &mut Context, lpCallback: u32, lpContext: u32)
 
 /// The playback device's name, as Wine's mmdevapi names a default device, and its module (the
 /// device id Wine's send_device passes: "{0.0.0.00000000}.{guid}").
-pub(crate) const DEVICE_NAME: &str = "Speakers";
-pub(crate) const DEVICE_MODULE: &str = "{0.0.0.00000000}.{40316a1d-605b-d611-87c6-0080ad0002fe}";
+pub(crate) const DEVICE_NAME: &str = crate::hooks::AUDIO_DEVICE_NAME;
+pub(crate) const DEVICE_MODULE: &str = crate::hooks::AUDIO_DEVICE_MODULE;
 
 fn enumerate(ctx: &mut Context, lpCallback: u32, lpContext: u32, wide: bool) -> u32 {
     if lpCallback == 0 {

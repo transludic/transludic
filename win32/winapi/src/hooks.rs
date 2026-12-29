@@ -72,8 +72,6 @@ pub struct Hooks {
     pub frames: fn() -> u64,
     /// user32: the calling thread's queue (wake bits, changed bits), GetQueueStatus's two halves.
     pub queue_bits: fn(&Context) -> (u32, u32),
-    /// dsound: the bots' `audio` report.
-    pub dsound_bot_report: fn() -> String,
     /// d3d9: memstat's lines.
     pub d3d9_memstat: fn() -> Vec<String>,
 }
@@ -196,12 +194,70 @@ pub fn queue_bits(ctx: &Context) -> (u32, u32) {
     (get().queue_bits)(ctx)
 }
 
-pub fn dsound_bot_report() -> String {
-    (get().dsound_bot_report)()
-}
-
 pub fn d3d9_memstat() -> Vec<String> {
     (get().d3d9_memstat)()
+}
+
+/// Playback audio device constants shared between `dxdiagn` (core) and `dsound` (leaf crate).
+pub const AUDIO_PLAYBACK_DEVICE: [u8; 16] = [
+    0x1d, 0x6a, 0x31, 0x40, 0x5b, 0x60, 0x11, 0xd6, 0x87, 0xc6, 0x00, 0x80, 0xad, 0x00, 0x02, 0xfe,
+];
+pub const AUDIO_DEVICE_NAME: &str = "Speakers";
+pub const AUDIO_DEVICE_MODULE: &str = "{0.0.0.00000000}.{40316a1d-605b-d611-87c6-0080ad0002fe}";
+
+/// Leaf-crate DirectSound hooks registered by `winapi_dsound` (at startup via `winapi_facade`,
+/// and on first `dsound` use). When unset (no DirectSound buffer exists), pumping is a no-op,
+/// `dsound_next_mix_in` returns `None`, and `dsound_bot_report` returns an empty buffer list.
+struct DsoundHooks {
+    pump: fn(&mut Context),
+    wait_pump: fn(&mut Context),
+    next_mix_in: fn() -> Option<u32>,
+    bot_report: fn() -> String,
+}
+
+static DSOUND_HOOKS: OnceLock<DsoundHooks> = OnceLock::new();
+
+/// Install DirectSound's pump, wait_pump, next_mix_in, and bot_report callbacks. Idempotent.
+pub fn install_dsound(
+    pump: fn(&mut Context),
+    wait_pump: fn(&mut Context),
+    next_mix_in: fn() -> Option<u32>,
+    bot_report: fn() -> String,
+) {
+    let _ = DSOUND_HOOKS.set(DsoundHooks {
+        pump,
+        wait_pump,
+        next_mix_in,
+        bot_report,
+    });
+}
+
+pub fn dsound_pump(ctx: &mut Context) {
+    if let Some(h) = DSOUND_HOOKS.get() {
+        (h.pump)(ctx);
+    }
+}
+
+pub fn dsound_wait_pump(ctx: &mut Context) {
+    if let Some(h) = DSOUND_HOOKS.get() {
+        (h.wait_pump)(ctx);
+    }
+}
+
+pub fn dsound_next_mix_in() -> Option<u32> {
+    DSOUND_HOOKS.get().and_then(|h| (h.next_mix_in)())
+}
+
+pub fn dsound_bot_report() -> String {
+    match DSOUND_HOOKS.get() {
+        Some(h) => (h.bot_report)(),
+        None => format!(
+            "{{\"vms\":{},\"released_dropped\":0,\"buffers\":[]}}",
+            host::vclock::elapsed_ns()
+                .checked_div(1_000_000)
+                .unwrap_or(0),
+        ),
+    }
 }
 
 /// Leaf-crate DirectInput hooks registered by `dinput` (at startup via `winapi_facade`, and on

@@ -69,7 +69,7 @@ pub fn is_reserved(addr: u32) -> bool {
 
 /// A test's `blocks` with the reserved entries added; an address already in `blocks` keeps its
 /// entry.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub fn with_reserved(mut blocks: Vec<(u32, ContFn)>) -> CodeMap<ContFn> {
     blocks.extend(BLOCKS.iter());
     CodeMap::made(&blocks)

@@ -170,7 +170,7 @@ fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
 /// should call [`mta_usage_release`] (or [`revoke_ended`]) when dropping a hold so any ended
 /// apartment revokes and releases immediately.
 // Wine: dlls/combase/combase.c CoIncrementMTAUsage / CoDecrementMTAUsage (the MTA's refcount)
-pub(crate) fn mta_usage(hold: bool) {
+pub fn mta_usage(hold: bool) {
     apartments(|a| {
         if hold {
             a.mta_usage = a.mta_usage.saturating_add(1);
@@ -216,7 +216,7 @@ pub(crate) static TEST_APARTMENT_LEFT: std::sync::Mutex<Option<Box<dyn FnOnce() 
 /// them (issue 1342), outside the apartments' lock: Release calls back into the program.
 // Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
 // Wine: dlls/combase/apartment.c apartment_release (apt->filter: IMessageFilter_Release)
-pub(crate) fn revoke_ended(ctx: &mut Context) {
+pub fn revoke_ended(ctx: &mut Context) {
     let ended = apartments(|a| std::mem::take(&mut a.ended));
     revoke(ctx, ended);
 }
@@ -1835,12 +1835,11 @@ mod tests {
                 // classes are covered by winapi_facade's ole32_classes_without_layout_opt_in).
                 let ifaces = |dll: &str| -> Option<&[&[&str]]> {
                     match dll {
-                        "dsound" => Some(&[crate::dsound::IDirectSound::EXPORTS]),
                         "dxdiagn" => Some(&[
                             crate::dxdiagn::IDxDiagProvider::EXPORTS,
                             crate::dxdiagn::IDxDiagContainer::EXPORTS,
                         ]),
-                        "dplayx" | "shelllink" => None,
+                        "dplayx" | "shelllink" | "dsound" => None,
                         "ddraw" => Some(&[
                             crate::ddraw::IDirectDraw::EXPORTS,
                             crate::ddraw::IDirectDraw2::EXPORTS,

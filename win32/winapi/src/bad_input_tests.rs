@@ -237,40 +237,6 @@ fn message_loop_bad_msg_pointer() {
     );
 }
 
-/// DirectSound's CreateSoundBuffer and SetFormat: a NULL or bad descriptor or format is
-/// DSERR_INVALIDPARAM (Wine: dsound.c DirectSoundDevice_CreateSoundBuffer).
-#[test]
-fn dsound_bad_descriptors() {
-    in_own_process(concat!(module_path!(), "::dsound_bad_descriptors"), || {
-        let mut ctx = context();
-        crate::kernel32::init_state(0, 0..0);
-        use crate::dsound::IDirectSound;
-        const DSERR_INVALIDPARAM: u32 = 0x80070057;
-        for desc in [0, PAST, TAIL] {
-            assert_eq!(
-                IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc, 0x2100, 0),
-                DSERR_INVALIDPARAM
-            );
-        }
-        // A descriptor whose format pointer runs off the memory.
-        let mut d = [0u32; 5];
-        (d[0], d[2], d[4]) = (20, 0x1000, PAST);
-        ctx.memory.write(0x2000, d);
-        assert_eq!(
-            IDirectSound::CreateSoundBuffer(&mut ctx, 0, 0x2000, 0x2100, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(
-            crate::dsound::IDirectSoundBuffer::SetFormat(&mut ctx, 0, 0),
-            DSERR_INVALIDPARAM
-        );
-        assert_eq!(
-            crate::dsound::IDirectSoundBuffer::SetFormat(&mut ctx, 0, PAST),
-            DSERR_INVALIDPARAM
-        );
-    });
-}
-
 /// DirectDraw: methods called on an object that isn't live are DDERR_INVALIDOBJECT; NULL or
 /// bad descriptors and palette entries are DDERR_INVALIDPARAMS (Wine: ddraw.c, surface.c,
 /// palette.c); CreatePalette with bad entries makes no palette.

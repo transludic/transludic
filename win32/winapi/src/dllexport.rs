@@ -237,6 +237,7 @@ impl<T: TryFrom<u32>> FromABIParam for Result<T, u32> {
     }
 }
 
+#[macro_export]
 macro_rules! win32flags {
     (pub struct $name:ident $body:tt) => {
         #[derive(
@@ -295,7 +296,7 @@ macro_rules! win32flags {
         }
     };
 }
-pub(crate) use win32flags;
+pub use crate::win32flags;
 
 #[cfg(test)]
 #[path = "dllexport_ptr_tests.rs"]

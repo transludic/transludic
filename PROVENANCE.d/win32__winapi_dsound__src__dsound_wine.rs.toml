@@ -1,5 +1,5 @@
-# win32/winapi/src/dsound_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/dsound_wine.rs"
+# win32/winapi_dsound/src/dsound_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_dsound/src/dsound_wine.rs"
 class = "wine-port"
 scope = "file"
 functions = ["check_desc: CreateSoundBuffer's buffer-description checks (primary/secondary, format tags, consistency, channels, WAVEFORMATEXTENSIBLE)"]

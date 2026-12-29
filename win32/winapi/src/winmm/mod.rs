@@ -63,10 +63,6 @@ mod tests_playsound_async;
 mod tests_mcistring;
 
 #[cfg(test)]
-#[path = "nolock_audio_tests.rs"]
-mod nolock_audio_tests;
-
-#[cfg(test)]
 #[path = "tests_mci_texts.rs"]
 mod tests_mci_texts;
 

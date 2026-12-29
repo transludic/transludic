@@ -34,7 +34,7 @@ use crate::{
     fxhash::FxHashMap as HashMap,
 };
 
-pub(crate) const DLL: &str = "dsound8";
+pub const DLL: &str = "dsound8";
 
 const S_OK: u32 = 0;
 const E_NOINTERFACE: u32 = 0x8000_4002;
@@ -772,7 +772,7 @@ pub mod IDirectSoundBuffer8 {
         let pinned = super::pin_fx_filter(this, clsid, dwIndex);
         match pinned {
             Some((id, obj)) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-util"))]
                 super::test_fx_get_object_hook(this, obj);
                 let hr = super::call_method(ctx, obj, 0, &[rguidInterface, ppObject])
                     .unwrap_or(super::E_UNEXPECTED);
@@ -865,11 +865,11 @@ fn lock_fx() -> crate::gil::lock_audit::RankedMutexGuard<FxTable> {
     )
 }
 
-#[cfg(test)]
-pub(crate) static TEST_IN_GET_OBJECT_IN_PATH: Mutex<Option<Box<dyn Fn(u32, u32) + Send + Sync>>> =
+#[cfg(any(test, feature = "test-util"))]
+pub static TEST_IN_GET_OBJECT_IN_PATH: Mutex<Option<Box<dyn Fn(u32, u32) + Send + Sync>>> =
     Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn test_fx_get_object_hook(buffer: u32, obj: u32) {
     let hook = TEST_IN_GET_OBJECT_IN_PATH
         .lock()
@@ -971,7 +971,7 @@ fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u
 /// `fx_discontinuity`) currently pins the effects, release is deferred until the last pin drops.
 // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX (dwEffectsCount 0) and
 // secondarybuffer_destroy: IMediaObject_Release of each filter.
-pub(crate) fn release_fx(ctx: &mut Context, buffer: u32) {
+pub fn release_fx(ctx: &mut Context, buffer: u32) {
     let taken = {
         let mut fx = lock_fx();
         retire_fx_locked(&mut fx, buffer)
@@ -1091,6 +1091,7 @@ fn set_fx(ctx: &mut Context, this: u32, count: u32, descs: u32, codes: u32) -> u
             continue;
         };
         ctx.memory.write::<u32>(out, 0);
+        crate::register_hooks();
         let mut hr2 =
             crate::ole32::CoCreateInstance(ctx, rclsid, 0, CLSCTX_INPROC_SERVER, iid, out);
         let obj = ctx.memory.read::<u32>(out);

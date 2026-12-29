@@ -8,6 +8,8 @@
 #![allow(non_upper_case_globals)]
 
 pub use d3dx9::d3dx9_27;
+// win32/winapi_dsound: dsound/dsound8/dsound_propset/dsdmo (crate split X3).
+pub use dsound_leaf::{dsdmo, dsound, dsound_propset, dsound8};
 // win32/winapi_dx_legacy: dinput/dinput7/dinput8/dplayx/shelllink (crate split X2).
 pub use dx_legacy::{dinput, dinput7, dinput8, dplayx, shelllink};
 // win32/winapi_misc: the small leaf DLLs (crate split X1).
@@ -25,6 +27,7 @@ pub use winapi_core::*;
 pub fn install_leaf_hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        dsound_leaf::register_hooks();
         dx_legacy::register_hooks();
     });
 }
@@ -696,10 +699,10 @@ mod wtrace_replay {
 }
 
 #[cfg(test)]
-#[allow(hidden_glob_reexports)]
-mod dsound {
-    pub use winapi_core::dsound::*;
+mod nolock_audio_tests;
 
+#[cfg(test)]
+mod dsound_facade_tests {
     mod dsound_fix_tests {
         /// The import sweep's gpa:DirectSoundCreate (Bink asks dsound for it with GetProcAddress): it is
         /// one of dsound's dynamic exports, and that name is an implemented builtin.
@@ -850,5 +853,263 @@ mod leaf_integration_tests {
                 "{f}: unexpected export_kind {kind:?}"
             );
         }
+    }
+
+    fn run_h101_flip_timer_ddraw_test(parallel: bool) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, Ordering},
+        };
+        use std::time::Duration;
+        use winapi_core::ddraw::ddraw::DirectDrawCreate_stdcall;
+        use winapi_core::ddraw::types::DD;
+        use winapi_core::ddraw::{IDirectDraw, IDirectDrawSurface};
+        use winapi_core::test_util::{CALLBACK_5, ON_CALLBACK, context, push_call};
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(15));
+            eprintln!("H101 test deadlocked (parallel={parallel})");
+            std::process::exit(3);
+        });
+
+        crate::install_leaf_hooks();
+
+        let call_stdcall = |ctx: &mut runtime::Context,
+                            stack: u32,
+                            f: fn(&mut runtime::Context) -> runtime::Cont,
+                            args: &[u32]|
+         -> u32 {
+            ctx.cpu.regs.esp = stack;
+            push_call(ctx, args);
+            f(ctx);
+            assert_eq!(ctx.cpu.regs.esp, stack);
+            ctx.cpu.regs.eax
+        };
+
+        let mut mem = runtime::Memory::leak_new(32 << 20);
+        mem.null_page = false;
+        crate::kernel32::init_state(0, 0..0);
+        {
+            let mut m = crate::kernel32::mappings();
+            m.set_limit(32 << 20);
+            m.reserve(runtime::Mapping {
+                desc: "test low".into(),
+                addr: 0,
+                size: 0x20_0000,
+                section: false,
+            });
+        }
+        let process_heap = crate::heap::Heap::create("process heap", 0x10_0000, 0x10_0000);
+        crate::kernel32::lock().process_heap = process_heap;
+        for i in 1u32..=6 {
+            let teb = i * 0x1000;
+            mem.write::<u32>(teb + 0x18, teb);
+            mem.write::<u32>(teb + 0x24, i);
+        }
+        unsafe {
+            crate::ddraw::IDirectDraw::VTABLE = 0x8100;
+            crate::ddraw::IDirectDrawSurface::VTABLE = 0x8110;
+            crate::dsound::IDirectSound::VTABLE = 0x8300;
+            crate::dsound::IDirectSoundBuffer::VTABLE = 0x8304;
+        }
+        crate::gil::install();
+        assert_eq!(crate::gil::parallel(), parallel);
+
+        let mut ctx = context();
+        ctx.memory = mem.unsafe_clone();
+        ctx.thread_id = 1;
+        ctx.cpu.regs.fs_base = 0x1000;
+
+        let hwnd = crate::user32::create_host_window("h101", 640, 480).to_raw();
+        assert_eq!(
+            call_stdcall(
+                &mut ctx,
+                0x18000,
+                DirectDrawCreate_stdcall,
+                &[0, 0x19000, 0]
+            ),
+            DD::OK as u32
+        );
+        let dd = ctx.memory.read::<u32>(0x19000);
+        assert_ne!(dd, 0);
+        assert_eq!(
+            call_stdcall(
+                &mut ctx,
+                0x18000,
+                IDirectDraw::SetCooperativeLevel_stdcall,
+                &[dd, hwnd, 0x10 | 0x1]
+            ),
+            DD::OK as u32
+        );
+        let desc = 0x30100u32;
+        let out = 0x30200u32;
+        ctx.memory[desc..][..108].fill(0);
+        ctx.memory.write::<u32>(desc, 108);
+        ctx.memory.write::<u32>(desc + 4, 0x1 | 0x20);
+        ctx.memory.write::<u32>(desc + 20, 1);
+        ctx.memory.write::<u32>(desc + 104, 0x200 | 0x8 | 0x10);
+        assert_eq!(
+            call_stdcall(
+                &mut ctx,
+                0x18000,
+                IDirectDraw::CreateSurface_stdcall,
+                &[dd, desc, out, 0]
+            ),
+            DD::OK as u32
+        );
+        let primary = ctx.memory.read::<u32>(out);
+        assert_ne!(primary, 0);
+
+        let ds_out = 0x30300u32;
+        assert_eq!(crate::dsound::DirectSoundCreate(&mut ctx, 0, ds_out, 0), 0);
+        let ds = ctx.memory.read::<u32>(ds_out);
+        assert_ne!(ds, 0);
+        let wf = 0x30400u32;
+        let fmt: [u16; 9] = [1, 1, 0x5622, 0, 0xac44, 0, 2, 16, 0];
+        for (i, v) in fmt.iter().enumerate() {
+            ctx.memory.write::<u16>(wf + 2 * i as u32, *v);
+        }
+        let dsdesc = 0x30440u32;
+        ctx.memory
+            .write::<[u32; 9]>(dsdesc, [36, 0, 4800, 0, wf, 0, 0, 0, 0]);
+        let buf_out = 0x30480u32;
+        assert_eq!(
+            crate::dsound::IDirectSound::CreateSoundBuffer(&mut ctx, ds, dsdesc, buf_out, 0),
+            0
+        );
+        let buf = ctx.memory.read::<u32>(buf_out);
+        assert_eq!(
+            crate::dsound::IDirectSoundBuffer::Play(&mut ctx, buf, 0, 0, 1),
+            0
+        );
+
+        let ev_in_cb = crate::kernel32::CreateEventA(
+            &mut ctx,
+            crate::Ptr::new(0),
+            true,
+            false,
+            crate::Ptr::new(0),
+        );
+        let ev_ddraw_done = crate::kernel32::CreateEventA(
+            &mut ctx,
+            crate::Ptr::new(0),
+            true,
+            false,
+            crate::Ptr::new(0),
+        );
+        assert_ne!(ev_in_cb.to_raw(), 0);
+        assert_ne!(ev_ddraw_done.to_raw(), 0);
+
+        let timer_id = crate::winmm::timeSetEvent(&mut ctx, 1, 0, CALLBACK_5, 0, 1);
+        assert_ne!(timer_id, 0);
+
+        let tick_count = Arc::new(AtomicU32::new(0));
+        let flip_cb_ran = Arc::new(AtomicBool::new(false));
+        let tc = tick_count.clone();
+        let fcr = flip_cb_ran.clone();
+        ON_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |cb_ctx, _addr, _args| {
+                let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    crate::winmm::mark_audio_timer();
+                } else if n == 2 {
+                    assert!(crate::kernel32::SetEvent(cb_ctx, ev_in_cb));
+                    let w = crate::kernel32::WaitForSingleObject(cb_ctx, ev_ddraw_done, 5000);
+                    assert_eq!(w, 0, "timer callback timed out waiting for Thread 2 ddraw");
+                    fcr.store(true, Ordering::SeqCst);
+                }
+            }));
+        });
+
+        while tick_count.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+            crate::winmm::run_timers(&mut ctx);
+        }
+
+        let ticket = crate::gil::thread_created();
+        let wmem = mem.unsafe_clone();
+        let worker_ok = Arc::new(AtomicBool::new(false));
+        let wok = worker_ok.clone();
+        let worker = std::thread::spawn(move || {
+            crate::gil::thread_body(ticket, || {
+                crate::gil::as_guest(|| {
+                    let mut wctx = context();
+                    wctx.memory = wmem;
+                    wctx.thread_id = 2;
+                    wctx.cpu.regs.fs_base = 0x2000;
+                    let sp = 0x24000u32;
+                    let caps = 0x38000u32;
+                    wctx.memory[caps..][..380].fill(0);
+                    wctx.memory.write::<u32>(caps, 380);
+
+                    let w = crate::kernel32::WaitForSingleObject(&mut wctx, ev_in_cb, 5000);
+                    assert_eq!(w, 0, "Thread 2 timed out waiting for Flip timer callback");
+
+                    let hr =
+                        call_stdcall(&mut wctx, sp, IDirectDraw::GetCaps_stdcall, &[dd, caps, 0]);
+                    assert_eq!(hr, DD::OK as u32);
+                    wok.store(true, Ordering::SeqCst);
+                    assert!(crate::kernel32::SetEvent(&mut wctx, ev_ddraw_done));
+                });
+            });
+        });
+
+        crate::gil::as_guest(|| {
+            let hr = call_stdcall(
+                &mut ctx,
+                0x18000,
+                IDirectDrawSurface::Flip_stdcall,
+                &[primary, 0, 1],
+            );
+            assert_eq!(hr, DD::OK as u32);
+            assert!(
+                flip_cb_ran.load(Ordering::SeqCst),
+                "Flip must have pumped dsound and run the audio timer callback"
+            );
+
+            if parallel {
+                worker.join().unwrap();
+            } else {
+                crate::gil::blocking(|| worker.join().unwrap());
+            }
+        });
+        assert!(worker_ok.load(Ordering::SeqCst));
+
+        ON_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+        let _ = crate::winmm::timeKillEvent(&mut ctx, timer_id);
+        let _ = call_stdcall(
+            &mut ctx,
+            0x18000,
+            IDirectDrawSurface::Release_stdcall,
+            &[primary],
+        );
+        let _ = call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]);
+    }
+
+    #[test]
+    fn h101_flip_dsound_pump_timer_callback_releases_api_lock_parallel() {
+        winapi_core::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h101_flip_dsound_pump_timer_callback_releases_api_lock_parallel"
+            ),
+            &[
+                ("THESEUS_THREADS", "parallel"),
+                ("THESEUS_STRICT_LOCKS", "1"),
+            ],
+            || run_h101_flip_timer_ddraw_test(true),
+        );
+    }
+
+    #[test]
+    fn h101_flip_dsound_pump_timer_callback_releases_api_lock_turns() {
+        winapi_core::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h101_flip_dsound_pump_timer_callback_releases_api_lock_turns"
+            ),
+            &[("THESEUS_THREADS", "turn"), ("THESEUS_STRICT_LOCKS", "1")],
+            || run_h101_flip_timer_ddraw_test(false),
+        );
     }
 }

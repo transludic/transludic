@@ -1065,8 +1065,8 @@ fn guest_leave(d: u32) {
 
 /// Tests: run `f` as guest code runs (parallel mode: without the winapi lock, as runtime's guest
 /// hooks leave it), on a thread inside `thread_body`.
-#[cfg(test)]
-pub(crate) fn as_guest<R>(f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-util"))]
+pub fn as_guest<R>(f: impl FnOnce() -> R) -> R {
     let d = guest_enter();
     let r = f();
     guest_leave(d);

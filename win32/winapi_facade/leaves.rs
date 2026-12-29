@@ -4,4 +4,9 @@
 // src/lib.rs's `pub use` lines (deusex-web traces/crate-split-map.md); every_dllexport_is_listed
 // goes red on a win32/winapi_* crate on disk that this list lacks. `include!`d by build.rs and by
 // src/lib.rs's tests.
-const LEAF_CRATES: &[&str] = &["winapi_d3dx9", "winapi_dx_legacy", "winapi_misc"];
+const LEAF_CRATES: &[&str] = &[
+    "winapi_d3dx9",
+    "winapi_dsound",
+    "winapi_dx_legacy",
+    "winapi_misc",
+];

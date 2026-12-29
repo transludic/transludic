@@ -29,7 +29,6 @@ pub(crate) fn all() -> Hooks {
         script_push: crate::user32::script::push,
         frames,
         queue_bits: crate::user32::queue_bits,
-        dsound_bot_report: crate::dsound::bot_report,
         d3d9_memstat: crate::d3d9::memstat,
     }
 }
@@ -40,9 +39,6 @@ const _: () = assert!(crate::hooks::QS_ALLINPUT == crate::user32::QS_ALLINPUT);
 /// Fill the slots, before anything that uses them runs (program::run, load). Again: no change.
 pub fn install_all() {
     crate::hooks::install(all());
-    crate::com_classes::register_create_instance(crate::dsdmo::com_create_instance);
-    crate::com_classes::register_create_instance(crate::dsound::com_create_instance);
-    crate::com_classes::register_class_object(crate::dsound::com_get_class_object);
 }
 
 fn process_heap_alloc(mem: &mut Memory<'_>, size: u32) -> u32 {

@@ -35,6 +35,7 @@ fn run(name: &str, f: impl FnOnce(&mut Context)) {
 
 /// CoCreateInstance(class, iid) through dsdmo: (hr, object).
 fn create(ctx: &mut Context, class: usize, iid: [u8; 16]) -> (u32, u32) {
+    crate::register_hooks();
     ctx.memory.write(CLSID, CLASSES[class].clsid);
     ctx.memory.write(IID, iid);
     ctx.memory.write::<u32>(PPV, 0xdead_beef);
@@ -239,6 +240,7 @@ fn aggregation_is_refused_and_logged() {
     run(
         concat!(module_path!(), "::aggregation_is_refused_and_logged"),
         |ctx| {
+            crate::register_hooks();
             ctx.memory.write(CLSID, CLASSES[0].clsid);
             ctx.memory.write(IID, IID_IUNKNOWN);
             ctx.memory.write::<u32>(PPV, 0xdead_beef);

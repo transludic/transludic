@@ -24,6 +24,7 @@ fn call_stdcall(
 }
 
 fn setup_guest_memory() -> Memory<'static> {
+    crate::install_leaf_hooks();
     let mut mem = Memory::leak_new(32 << 20);
     mem.null_page = false;
     crate::kernel32::init_state(0, 0..0);
@@ -90,29 +91,33 @@ fn winmm_and_dsound_run_while_another_thread_holds_gil() {
 
                 // ---- winmm time / caps / joy / aux / mmio ----
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::timeBeginPeriod_stdcall, &[1]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::timeBeginPeriod_stdcall, &[1]),
                     0
                 );
-                let _t = call_stdcall(&mut ctx, sp, super::timeGetTime_stdcall, &[]);
+                let _t = call_stdcall(&mut ctx, sp, crate::winmm::timeGetTime_stdcall, &[]);
                 let tc = 0x3000u32;
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::timeGetDevCaps_stdcall, &[tc, 8]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::timeGetDevCaps_stdcall, &[tc, 8]),
                     0
                 );
                 assert_eq!(ctx.memory.read::<u32>(tc), 1);
-                let tid =
-                    call_stdcall(&mut ctx, sp, super::timeSetEvent_stdcall, &[50, 1, 0, 0, 0]);
+                let tid = call_stdcall(
+                    &mut ctx,
+                    sp,
+                    crate::winmm::timeSetEvent_stdcall,
+                    &[50, 1, 0, 0, 0],
+                );
                 assert_ne!(tid, 0);
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::timeKillEvent_stdcall, &[tid]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::timeKillEvent_stdcall, &[tid]),
                     0
                 );
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::timeEndPeriod_stdcall, &[1]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::timeEndPeriod_stdcall, &[1]),
                     0
                 );
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::waveOutGetNumDevs_stdcall, &[]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::waveOutGetNumDevs_stdcall, &[]),
                     1
                 );
                 let caps = 0x3100u32;
@@ -120,17 +125,17 @@ fn winmm_and_dsound_run_while_another_thread_holds_gil() {
                     call_stdcall(
                         &mut ctx,
                         sp,
-                        super::waveOutGetDevCapsA_stdcall,
+                        crate::winmm::waveOutGetDevCapsA_stdcall,
                         &[0, caps, 52]
                     ),
                     0
                 );
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::joyGetNumDevs_stdcall, &[]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::joyGetNumDevs_stdcall, &[]),
                     16
                 );
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::auxGetNumDevs_stdcall, &[]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::auxGetNumDevs_stdcall, &[]),
                     0
                 );
 
@@ -144,16 +149,22 @@ fn winmm_and_dsound_run_while_another_thread_holds_gil() {
                     .write::<u32>(mi + 4, u32::from_le_bytes(*b"MEM "));
                 ctx.memory.write::<u32>(mi + 20, 16);
                 ctx.memory.write::<u32>(mi + 24, buf);
-                let hmmio = call_stdcall(&mut ctx, sp, super::mmioOpenA_stdcall, &[0, mi, 0]);
+                let hmmio =
+                    call_stdcall(&mut ctx, sp, crate::winmm::mmioOpenA_stdcall, &[0, mi, 0]);
                 assert_ne!(hmmio, 0);
                 let dst = 0x4200u32;
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::mmioRead_stdcall, &[hmmio, dst, 4]),
+                    call_stdcall(
+                        &mut ctx,
+                        sp,
+                        crate::winmm::mmioRead_stdcall,
+                        &[hmmio, dst, 4]
+                    ),
                     4
                 );
                 assert_eq!(&ctx.memory[dst..][..4], b"RIFF");
                 assert_eq!(
-                    call_stdcall(&mut ctx, sp, super::mmioClose_stdcall, &[hmmio, 0]),
+                    call_stdcall(&mut ctx, sp, crate::winmm::mmioClose_stdcall, &[hmmio, 0]),
                     0
                 );
 
@@ -340,7 +351,7 @@ fn concurrent_winmm_and_dsound_stress() {
 
                     b.wait();
                     for _ in 0..25 {
-                        let _ = call_stdcall(&mut ctx, sp, super::timeGetTime_stdcall, &[]);
+                        let _ = call_stdcall(&mut ctx, sp, crate::winmm::timeGetTime_stdcall, &[]);
                         let ppds = base;
                         assert_eq!(
                             call_stdcall(
