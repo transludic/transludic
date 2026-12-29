@@ -525,7 +525,7 @@ pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
 }
 
 #[win32_derive::dllexport(nolock)]
-pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
+pub fn WindowFromPoint(_ctx: &mut Context, _point: u64) -> u32 {
     // (Issue 1031: unlogged.)
     crate::faked::faked!("user32", "WindowFromPoint: no window found (NULL)");
     0

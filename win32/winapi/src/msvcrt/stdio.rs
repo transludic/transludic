@@ -1823,15 +1823,14 @@ pub fn _tell(ctx: &mut Context, fd: i32) -> i32 {
 // Wine: dlls/msvcrt/file.c _telli64
 #[win32_derive::dllexport(cdecl)]
 pub fn _telli64(ctx: &mut Context, fd: i32) -> i64 {
-    _lseeki64(ctx, fd, 0, 0, 1)
+    _lseeki64(ctx, fd, 0, 1)
 }
 
 /// _lseeki64: _lseek with a 64-bit offset and result.
 // Wine: dlls/msvcrt/file.c _lseeki64: EINVAL for a negative result or a bad origin, EBADF.
 #[win32_derive::dllexport(cdecl)]
-pub fn _lseeki64(ctx: &mut Context, fd: i32, offset_lo: u32, offset_hi: u32, origin: i32) -> i64 {
-    // The __int64 offset arrives as two stack words, low first.
-    let offset = ((u64::from(offset_hi) << 32) | u64::from(offset_lo)) as i64;
+pub fn _lseeki64(ctx: &mut Context, fd: i32, offset: u64, origin: i32) -> i64 {
+    let offset = offset as i64;
     match whence(offset, origin).map(|p| fd_seek(fd, p)) {
         Some(Ok(p)) => p as i64,
         Some(Err(e)) => {

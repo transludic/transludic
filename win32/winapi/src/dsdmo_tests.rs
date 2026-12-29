@@ -378,7 +378,7 @@ fn process_passes_through_and_is_logged() {
             let (_, inplace) = qi(ctx, dmo, IID_IMEDIAOBJECTINPLACE);
             ctx.memory.write(PARAMS, [1u8, 2, 3, 4]);
             assert_eq!(
-                IMediaObjectInPlace::Process(ctx, inplace, 4, PARAMS, 0, 0, 0),
+                IMediaObjectInPlace::Process(ctx, inplace, 4, PARAMS, 0, 0),
                 DMO_E_TYPE_NOT_SET
             );
             assert_eq!(
@@ -389,7 +389,7 @@ fn process_passes_through_and_is_logged() {
             assert_eq!(IMediaObject::SetInputType(ctx, dmo, 0, MT, 0), S_OK);
             assert_eq!(IMediaObject::SetOutputType(ctx, dmo, 0, MT, 0), S_OK);
             assert_eq!(
-                IMediaObjectInPlace::Process(ctx, inplace, 4, PARAMS, 0, 0, 0),
+                IMediaObjectInPlace::Process(ctx, inplace, 4, PARAMS, 0, 0),
                 S_OK
             );
             assert_eq!(ctx.memory.read::<[u8; 4]>(PARAMS), [1, 2, 3, 4]);

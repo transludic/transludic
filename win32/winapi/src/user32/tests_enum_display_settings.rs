@@ -94,7 +94,7 @@ fn current_settings_match_monitor() {
     let ctx = &mut ctx;
     ctx.memory.write::<[u32; 18]>(MI, [0; 18]);
     ctx.memory.write::<u32>(MI, 72);
-    let mon = MonitorFromPoint(ctx, 0, 0, 1);
+    let mon = MonitorFromPoint(ctx, crate::point_arg(0, 0), 1);
     assert!(GetMonitorInfoA(ctx, mon, MI));
     let rc = ctx.memory.read::<[i32; 4]>(MI + 4);
     fill(ctx, 0);

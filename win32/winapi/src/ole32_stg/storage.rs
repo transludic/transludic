@@ -38,6 +38,7 @@ use crate::{
     com::{self, com_methods},
     fxhash::FxHashMap as HashMap,
     kernel32,
+    ole32::Arg,
     ole32_cfb::{self as cfb, Compound, Entry, Kind},
 };
 
@@ -319,31 +320,39 @@ fn write_statstg(ctx: &mut Context, p: u32, e: &Entry, name: Option<&[u16]>, fla
 
 /// ILockBytes methods: ours directly, a program's through its vtable (ReadAt 3, WriteAt 4,
 /// SetSize 6, Stat 9).
-fn lb_call(ctx: &mut Context, lb: u32, slot: u32, a: &[u32]) -> u32 {
+fn lb_call(ctx: &mut Context, lb: u32, slot: u32, a: &[Arg]) -> u32 {
     let ours = super::state(|s| s.lockbytes.contains_key(&lb));
     if ours {
-        let arg = |i: usize| a.get(i).copied().unwrap_or(0);
+        let arg = |i: usize| a.get(i).copied().unwrap_or(Arg::Word(0));
+        let word = |i: usize| arg(i).word();
         use super::ILockBytes as L;
         match slot {
             1 => L::AddRef(ctx, lb),
             2 => L::Release(ctx, lb),
-            3 => L::ReadAt(ctx, lb, arg(0), arg(1), arg(2), arg(3), arg(4)),
-            4 => L::WriteAt(ctx, lb, arg(0), arg(1), arg(2), arg(3), arg(4)),
+            3 => L::ReadAt(ctx, lb, arg(0).quad(), word(1), word(2), word(3)),
+            4 => L::WriteAt(ctx, lb, arg(0).quad(), word(1), word(2), word(3)),
             5 => L::Flush(ctx, lb),
-            6 => L::SetSize(ctx, lb, arg(0), arg(1)),
-            9 => L::Stat(ctx, lb, arg(0), arg(1)),
+            6 => L::SetSize(ctx, lb, arg(0).quad()),
+            9 => L::Stat(ctx, lb, word(0), word(1)),
             _ => E_NOTIMPL,
         }
     } else {
-        crate::ole32::guest_method(ctx, lb, slot, a).unwrap_or(E_FAIL)
+        crate::ole32::guest_method_args(ctx, lb, slot, a).unwrap_or(E_FAIL)
     }
 }
 
 /// The ILockBytes' size (Stat's cbSize).
 fn lb_size(ctx: &mut Context, lb: u32) -> Result<u64, u32> {
-    let p = alloc(ctx, 72, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
-    let hr = lb_call(ctx, lb, 9, &[p, STATFLAG_NONAME]);
-    let size = get64(ctx, p.wrapping_add(8)).unwrap_or(0);
+    // A 64-bit program's own ILockBytes writes STATSTG's x64 layout: cbSize at 16.
+    let ours = super::state(|s| s.lockbytes.contains_key(&lb));
+    let (cb_size, len) = if ctx.cpu.long_mode() && !ours {
+        (16, 80)
+    } else {
+        (8, 72)
+    };
+    let p = alloc(ctx, len, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
+    let hr = lb_call(ctx, lb, 9, &[Arg::Word(p), Arg::Word(STATFLAG_NONAME)]);
+    let size = get64(ctx, p.wrapping_add(cb_size)).unwrap_or(0);
     free(ctx, p);
     if hr & 0x8000_0000 != 0 {
         return Err(hr);
@@ -360,7 +369,13 @@ fn lb_read(ctx: &mut Context, lb: u32, len: u64) -> Result<Vec<u8>, u32> {
     let p = alloc(ctx, n.saturating_add(4), None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
     let pcb = p.wrapping_add(n as u32);
     put32(ctx, pcb, 0);
-    let hr = lb_call(ctx, lb, 3, &[0, 0, p, n as u32, pcb]);
+    let args = [
+        Arg::Quad(0),
+        Arg::Word(p),
+        Arg::Word(n as u32),
+        Arg::Word(pcb),
+    ];
+    let hr = lb_call(ctx, lb, 3, &args);
     let got = get32(ctx, pcb).unwrap_or(0).min(n as u32) as usize;
     let data = crate::guest::bytes(&ctx.memory, p, got)
         .map(|b| b.to_vec())
@@ -383,7 +398,13 @@ fn lb_read_doc(ctx: &mut Context, lb: u32) -> Result<Vec<u8>, u32> {
     }
     let p = alloc(ctx, 516, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
     put32(ctx, p.wrapping_add(512), 0);
-    let hr = lb_call(ctx, lb, 3, &[0, 0, p, 512, p.wrapping_add(512)]);
+    let count = Arg::Word(p.wrapping_add(512));
+    let hr = lb_call(
+        ctx,
+        lb,
+        3,
+        &[Arg::Quad(0), Arg::Word(p), Arg::Word(512), count],
+    );
     free(ctx, p);
     Err(if hr & 0x8000_0000 != 0 {
         hr
@@ -445,9 +466,10 @@ fn lb_write(ctx: &mut Context, lb: u32, data: &[u8]) -> Result<(), u32> {
     let n = u32::try_from(data.len()).map_err(|_| STG_E_MEDIUMFULL)?;
     let p = alloc(ctx, data.len().saturating_add(4), Some(data)).ok_or(STG_E_MEDIUMFULL)?;
     let pcb = p.wrapping_add(n);
-    let hr = lb_call(ctx, lb, 6, &[n, 0]);
+    let hr = lb_call(ctx, lb, 6, &[Arg::Quad(n.into())]);
     let hr2 = if hr & 0x8000_0000 == 0 {
-        lb_call(ctx, lb, 4, &[0, 0, p, n, pcb])
+        let args = [Arg::Quad(0), Arg::Word(p), Arg::Word(n), Arg::Word(pcb)];
+        lb_call(ctx, lb, 4, &args)
     } else {
         hr
     };
@@ -1176,7 +1198,13 @@ pub fn stg_is_storage_ilockbytes(ctx: &mut Context, plkbyt: u32) -> u32 {
         return E_OUTOFMEMORY;
     };
     put32(ctx, p.wrapping_add(8), 0);
-    lb_call(ctx, plkbyt, 3, &[0, 0, p, 8, p.wrapping_add(8)]);
+    let count = Arg::Word(p.wrapping_add(8));
+    lb_call(
+        ctx,
+        plkbyt,
+        3,
+        &[Arg::Quad(0), Arg::Word(p), Arg::Word(8), count],
+    );
     let read = ctx.memory.read::<u32>(p.wrapping_add(8));
     let head = crate::guest::bytes(&ctx.memory, p, 8).map(|b| b.to_vec());
     free(ctx, p);
@@ -2563,8 +2591,7 @@ pub mod StgStream {
     pub fn Seek(
         ctx: &mut Context,
         this: u32,
-        move_lo: u32,
-        move_hi: u32,
+        dlibMove: u64,
         dwOrigin: u32,
         plibNewPosition: u32,
     ) -> u32 {
@@ -2578,8 +2605,7 @@ pub mod StgStream {
             2 => size,
             _ => return STG_E_INVALIDFUNCTION,
         };
-        let mv = (u64::from(move_hi) << 32) | u64::from(move_lo);
-        let pos = base.wrapping_add(mv);
+        let pos = base.wrapping_add(dlibMove);
         set_pos(this, pos);
         put64(ctx, plibNewPosition, pos);
         0
@@ -2588,12 +2614,12 @@ pub mod StgStream {
     // Wine: dlls/ole32/stg_stream.c StgStreamImpl_SetSize (reverted; a high part
     // STG_E_INVALIDFUNCTION; no write access STG_E_ACCESSDENIED)
     #[win32_derive::dllexport]
-    pub fn SetSize(_ctx: &mut Context, this: u32, size_lo: u32, size_hi: u32) -> u32 {
+    pub fn SetSize(_ctx: &mut Context, this: u32, libNewSize: u64) -> u32 {
         state(|s| {
             let (m, _) = stm_of(s, this)?;
-            if size_hi != 0 {
+            let Ok(size_lo) = u32::try_from(libNewSize) else {
                 return Err(STG_E_INVALIDFUNCTION);
-            }
+            };
             if m.mode & (STGM_WRITE | STGM_READWRITE) == 0 {
                 return Err(STG_E_ACCESSDENIED);
             }
@@ -2618,8 +2644,7 @@ pub mod StgStream {
         ctx: &mut Context,
         this: u32,
         pstm: u32,
-        cb_lo: u32,
-        cb_hi: u32,
+        cb: u64,
         pcbRead: u32,
         pcbWritten: u32,
     ) -> u32 {
@@ -2630,8 +2655,7 @@ pub mod StgStream {
         if pstm == 0 {
             return STG_E_INVALIDPOINTER;
         }
-        let want = (u64::from(cb_hi) << 32) | u64::from(cb_lo);
-        let n = size.saturating_sub(m.pos).min(want).min(MAX_SIZE) as u32;
+        let n = size.saturating_sub(m.pos).min(cb).min(MAX_SIZE) as u32;
         let Some(buf) = alloc(ctx, (n as usize).saturating_add(8), None) else {
             return STG_E_INSUFFICIENTMEMORY;
         };
@@ -2675,10 +2699,8 @@ pub mod StgStream {
     pub fn LockRegion(
         _ctx: &mut Context,
         this: u32,
-        _off_lo: u32,
-        _off_hi: u32,
-        _cb_lo: u32,
-        _cb_hi: u32,
+        _libOffset: u64,
+        _cb: u64,
         _dwLockType: u32,
     ) -> u32 {
         state(|s| stm_of(s, this)).err().unwrap_or(E_NOTIMPL)
@@ -2689,10 +2711,8 @@ pub mod StgStream {
     pub fn UnlockRegion(
         _ctx: &mut Context,
         this: u32,
-        _off_lo: u32,
-        _off_hi: u32,
-        _cb_lo: u32,
-        _cb_hi: u32,
+        _libOffset: u64,
+        _cb: u64,
         _dwLockType: u32,
     ) -> u32 {
         state(|s| stm_of(s, this)).err().unwrap_or(E_NOTIMPL)

@@ -568,7 +568,8 @@ pub fn MonitorFromWindow(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
 
 /// Wine: dlls/win32u/sysparams.c monitor_from_point: the 1x1 rect at the point.
 #[win32_derive::dllexport(nolock)]
-pub fn MonitorFromPoint(_ctx: &mut Context, x: i32, y: i32, dwFlags: u32) -> u32 {
+pub fn MonitorFromPoint(_ctx: &mut Context, pt: u64, dwFlags: u32) -> u32 {
+    let (x, y) = crate::point_xy(pt);
     monitor_from_rect((x, y, x.saturating_add(1), y.saturating_add(1)), dwFlags)
 }
 

@@ -123,27 +123,54 @@ fn child_window_from_point() {
         let plain = create(ctx, 0, WS_CHILD | WS_VISIBLE, cover, parent);
 
         // (Client coordinates.)
-        assert_eq!(RealChildWindowFromPoint(ctx, parent, 50, 50), disabled);
-        assert_eq!(ChildWindowFromPoint(ctx, parent, 50, 50), invisible);
         assert_eq!(
-            ChildWindowFromPointEx(ctx, parent, 50, 50, CWP_ALL),
+            RealChildWindowFromPoint(ctx, parent, crate::point_arg(50, 50)),
+            disabled
+        );
+        assert_eq!(
+            ChildWindowFromPoint(ctx, parent, crate::point_arg(50, 50)),
             invisible
         );
         assert_eq!(
-            ChildWindowFromPointEx(ctx, parent, 50, 50, CWP_SKIPINVISIBLE),
+            ChildWindowFromPointEx(ctx, parent, crate::point_arg(50, 50), CWP_ALL),
+            invisible
+        );
+        assert_eq!(
+            ChildWindowFromPointEx(ctx, parent, crate::point_arg(50, 50), CWP_SKIPINVISIBLE),
             transparent
         );
         let skip_all = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
-        assert_eq!(ChildWindowFromPointEx(ctx, parent, 50, 50, skip_all), plain);
+        assert_eq!(
+            ChildWindowFromPointEx(ctx, parent, crate::point_arg(50, 50), skip_all),
+            plain
+        );
         // A rect's right and bottom edges are outside it (PtInRect).
-        assert_eq!(RealChildWindowFromPoint(ctx, parent, 100, 50), parent);
+        assert_eq!(
+            RealChildWindowFromPoint(ctx, parent, crate::point_arg(100, 50)),
+            parent
+        );
         // In the client area but on no child: the parent.
-        assert_eq!(RealChildWindowFromPoint(ctx, parent, 150, 150), parent);
+        assert_eq!(
+            RealChildWindowFromPoint(ctx, parent, crate::point_arg(150, 150)),
+            parent
+        );
         // Outside the client area, or no window: NULL.
-        assert_eq!(RealChildWindowFromPoint(ctx, parent, 200, 50), 0);
-        assert_eq!(RealChildWindowFromPoint(ctx, parent, -1, 50), 0);
-        assert_eq!(RealChildWindowFromPoint(ctx, 0, 50, 50), 0);
-        assert_eq!(RealChildWindowFromPoint(ctx, 0x0bad_0000, 50, 50), 0);
+        assert_eq!(
+            RealChildWindowFromPoint(ctx, parent, crate::point_arg(200, 50)),
+            0
+        );
+        assert_eq!(
+            RealChildWindowFromPoint(ctx, parent, crate::point_arg(-1, 50)),
+            0
+        );
+        assert_eq!(
+            RealChildWindowFromPoint(ctx, 0, crate::point_arg(50, 50)),
+            0
+        );
+        assert_eq!(
+            RealChildWindowFromPoint(ctx, 0x0bad_0000, crate::point_arg(50, 50)),
+            0
+        );
     });
 }
 
@@ -170,7 +197,10 @@ fn create_mdi_window_needs_an_mdi_client() {
             let w = CreateMDIWindowW(ctx, STR + 0x100, 0, 0, 0, 0, 100, 100, frame, 0x40_0000, 0);
             assert_eq!(w, 0);
             // The frame has no children.
-            assert_eq!(ChildWindowFromPoint(ctx, frame, 50, 50), frame);
+            assert_eq!(
+                ChildWindowFromPoint(ctx, frame, crate::point_arg(50, 50)),
+                frame
+            );
         },
     );
 }

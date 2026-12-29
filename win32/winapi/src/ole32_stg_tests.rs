@@ -32,7 +32,7 @@ fn new_stream(ctx: &mut Context, h: u32, delete: bool) -> u32 {
 
 fn pos(ctx: &mut Context, s: u32) -> u64 {
     ctx.memory.write::<u64>(OUT + 8, 0xcafe_cafe_cafe_cafe);
-    assert_eq!(IStream::Seek(ctx, s, 0, 0, 1, OUT + 8), 0);
+    assert_eq!(IStream::Seek(ctx, s, 0, 1, OUT + 8), 0);
     ctx.memory.read::<u64>(OUT + 8)
 }
 
@@ -51,15 +51,15 @@ fn stream_on_hglobal_read_write_seek() {
                 E_INVALIDARG
             );
             let s = new_stream(&mut ctx, 0, true);
-            assert_eq!(IStream::SetSize(&mut ctx, s, n, 0), 0);
+            assert_eq!(IStream::SetSize(&mut ctx, s, u64::from(n)), 0);
             assert_eq!(IStream::Write(&mut ctx, s, BUF, n, 0), 0);
             // Past the end: S_OK, nothing read.
-            assert_eq!(IStream::Seek(&mut ctx, s, n + 16, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, u64::from(n + 16), 0, 0), 0);
             ctx.memory.write::<u32>(OUT + 4, 99);
             assert_eq!(IStream::Read(&mut ctx, s, BUF + 0x100, 128, OUT + 4), 0);
             assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
             assert_eq!(pos(&mut ctx, s), (n + 16) as u64);
-            assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0), 0);
             assert_eq!(IStream::Read(&mut ctx, s, BUF + 0x100, 128, OUT + 4), 0);
             assert_eq!(ctx.memory.read::<u32>(OUT + 4), n);
             assert_eq!(
@@ -67,28 +67,22 @@ fn stream_on_hglobal_read_write_seek() {
                 data
             );
             // SetSize uses the low part only: size 0, position kept.
-            assert_eq!(IStream::SetSize(&mut ctx, s, 0, 0xffff_ffff), 0);
+            assert_eq!(IStream::SetSize(&mut ctx, s, 0xffff_ffff_0000_0000), 0);
             assert_eq!(pos(&mut ctx, s), n as u64);
             // An unknown origin: STG_E_SEEKERROR, position unchanged and written.
             ctx.memory.write::<u64>(OUT + 8, 0xcafe_cafe_cafe_cafe);
-            assert_eq!(
-                IStream::Seek(&mut ctx, s, 123, 0, 3, OUT + 8),
-                STG_E_SEEKERROR
-            );
+            assert_eq!(IStream::Seek(&mut ctx, s, 123, 3, OUT + 8), STG_E_SEEKERROR);
             assert_eq!(ctx.memory.read::<u64>(OUT + 8), n as u64);
             // Backwards past the start: STG_E_SEEKERROR, unchanged.
-            assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0), 0);
             assert_eq!(
-                IStream::Seek(&mut ctx, s, 0xffff_ffff, 0xffff_ffff, 1, OUT + 8),
+                IStream::Seek(&mut ctx, s, u64::MAX, 1, OUT + 8),
                 STG_E_SEEKERROR
             );
             assert_eq!(ctx.memory.read::<u64>(OUT + 8), 0);
             // Forward from the start then back within it.
-            assert_eq!(IStream::Seek(&mut ctx, s, 7, 0, 0, 0), 0);
-            assert_eq!(
-                IStream::Seek(&mut ctx, s, (-3i32) as u32, 0xffff_ffff, 1, OUT + 8),
-                0
-            );
+            assert_eq!(IStream::Seek(&mut ctx, s, 7, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, -3i64 as u64, 1, OUT + 8), 0);
             assert_eq!(ctx.memory.read::<u64>(OUT + 8), 4);
             // Stat: STGTY_STREAM, size 0 after the SetSize.
             crate::guest::write_bytes(&mut ctx.memory, STAT, &[0xaa; 72]);
@@ -105,10 +99,10 @@ fn stream_on_hglobal_read_write_seek() {
             assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
             // Region locks: STG_E_INVALIDFUNCTION; unlock S_OK.
             assert_eq!(
-                IStream::LockRegion(&mut ctx, s, 0, 0, 1, 0, 1),
+                IStream::LockRegion(&mut ctx, s, 0, 1, 1),
                 STG_E_INVALIDFUNCTION
             );
-            assert_eq!(IStream::UnlockRegion(&mut ctx, s, 0, 0, 1, 0, 1), 0);
+            assert_eq!(IStream::UnlockRegion(&mut ctx, s, 0, 1, 1), 0);
             assert_eq!(IStream::Commit(&mut ctx, s, 0), 0);
             assert_eq!(IStream::Revert(&mut ctx, s), 0);
             assert_eq!(IStream::Release(&mut ctx, s), 0);
@@ -155,7 +149,7 @@ fn stream_query_interface_clone_and_hglobal() {
             );
             assert_eq!(ole32::GetHGlobalFromStream(&mut ctx, s, 0), E_INVALIDARG);
             // Clone: same data and position, its own position afterwards.
-            assert_eq!(IStream::Seek(&mut ctx, s, 3, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 3, 0, 0), 0);
             assert_eq!(IStream::Clone(&mut ctx, s, OUT + 4), 0);
             let c = ctx.memory.read::<u32>(OUT + 4);
             assert_ne!(c, s);
@@ -166,20 +160,17 @@ fn stream_query_interface_clone_and_hglobal() {
             // Writing through the clone is seen by the original (one HGLOBAL).
             crate::guest::write_bytes(&mut ctx.memory, BUF, b"XY");
             assert_eq!(IStream::Write(&mut ctx, c, BUF, 2, 0), 0);
-            assert_eq!(IStream::Seek(&mut ctx, s, 5, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 5, 0, 0), 0);
             assert_eq!(IStream::Read(&mut ctx, s, BUF + 8, 2, 0), 0);
             assert_eq!(crate::guest::bytes(&ctx.memory, BUF + 8, 2).unwrap(), b"XY");
             // CopyTo into a new stream: the rest from the position; NULL destination STG_E_INVALIDPOINTER.
             let d = new_stream(&mut ctx, 0, true);
-            assert_eq!(IStream::Seek(&mut ctx, s, 2, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 2, 0, 0), 0);
             assert_eq!(
-                IStream::CopyTo(&mut ctx, s, 0, 100, 0, 0, 0),
+                IStream::CopyTo(&mut ctx, s, 0, 100, 0, 0),
                 STG_E_INVALIDPOINTER
             );
-            assert_eq!(
-                IStream::CopyTo(&mut ctx, s, d, 100, 0, OUT + 8, OUT + 16),
-                0
-            );
+            assert_eq!(IStream::CopyTo(&mut ctx, s, d, 100, OUT + 8, OUT + 16), 0);
             assert_eq!(ctx.memory.read::<u64>(OUT + 8), 6);
             assert_eq!(ctx.memory.read::<u64>(OUT + 16), 6);
             assert_eq!(IStream::Stat(&mut ctx, d, STAT, 1), 0);
@@ -209,7 +200,7 @@ fn class_stm_round_trip() {
         crate::guest::write_bytes(&mut ctx.memory, BUF, &[0xee; 16]);
         assert_eq!(ole32::ReadClassStm(&mut ctx, s, BUF), STG_E_READFAULT);
         assert_eq!(crate::guest::bytes(&ctx.memory, BUF, 16).unwrap(), &[0; 16]);
-        assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0, 0), 0);
+        assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0), 0);
         assert_eq!(ole32::ReadClassStm(&mut ctx, s, BUF), 0);
         assert_eq!(crate::guest::bytes(&ctx.memory, BUF, 16).unwrap(), &clsid);
         assert_eq!(IStream::Release(&mut ctx, s), 0);
@@ -230,13 +221,13 @@ fn lockbytes_on_hglobal() {
         assert_eq!(ctx.memory.read::<u64>(STAT + 8), 0);
         // WriteAt past the end grows it (the gap is part of the size).
         crate::guest::write_bytes(&mut ctx.memory, BUF, b"0123456789");
-        assert_eq!(ILockBytes::WriteAt(&mut ctx, lb, 4, 0, BUF, 10, OUT + 4), 0);
+        assert_eq!(ILockBytes::WriteAt(&mut ctx, lb, 4, BUF, 10, OUT + 4), 0);
         assert_eq!(ctx.memory.read::<u32>(OUT + 4), 10);
         assert_eq!(ILockBytes::Stat(&mut ctx, lb, STAT, 1), 0);
         assert_eq!(ctx.memory.read::<u64>(STAT + 8), 14);
         // ReadAt: whole S_OK; short STG_E_READFAULT with the count; past the end E_FAIL.
         assert_eq!(
-            ILockBytes::ReadAt(&mut ctx, lb, 4, 0, BUF + 0x40, 10, OUT + 4),
+            ILockBytes::ReadAt(&mut ctx, lb, 4, BUF + 0x40, 10, OUT + 4),
             0
         );
         assert_eq!(
@@ -244,28 +235,28 @@ fn lockbytes_on_hglobal() {
             b"0123456789"
         );
         assert_eq!(
-            ILockBytes::ReadAt(&mut ctx, lb, 10, 0, BUF + 0x40, 10, OUT + 4),
+            ILockBytes::ReadAt(&mut ctx, lb, 10, BUF + 0x40, 10, OUT + 4),
             STG_E_READFAULT
         );
         assert_eq!(ctx.memory.read::<u32>(OUT + 4), 4);
         assert_eq!(
-            ILockBytes::ReadAt(&mut ctx, lb, 15, 0, BUF + 0x40, 1, OUT + 4),
+            ILockBytes::ReadAt(&mut ctx, lb, 15, BUF + 0x40, 1, OUT + 4),
             E_FAIL
         );
         // SetSize: a high part STG_E_INVALIDFUNCTION; shrink S_OK.
         assert_eq!(
-            ILockBytes::SetSize(&mut ctx, lb, 0, 1),
+            ILockBytes::SetSize(&mut ctx, lb, 1 << 32),
             STG_E_INVALIDFUNCTION
         );
-        assert_eq!(ILockBytes::SetSize(&mut ctx, lb, 6, 0), 0);
+        assert_eq!(ILockBytes::SetSize(&mut ctx, lb, 6), 0);
         assert_eq!(ILockBytes::Stat(&mut ctx, lb, STAT, 1), 0);
         assert_eq!(ctx.memory.read::<u64>(STAT + 8), 6);
         assert_eq!(
-            ILockBytes::LockRegion(&mut ctx, lb, 0, 0, 1, 0, 1),
+            ILockBytes::LockRegion(&mut ctx, lb, 0, 1, 1),
             STG_E_INVALIDFUNCTION
         );
         assert_eq!(
-            ILockBytes::UnlockRegion(&mut ctx, lb, 0, 0, 1, 0, 1),
+            ILockBytes::UnlockRegion(&mut ctx, lb, 0, 1, 1),
             STG_E_INVALIDFUNCTION
         );
         assert_eq!(ILockBytes::Flush(&mut ctx, lb), 0);
@@ -372,13 +363,13 @@ fn freed_hglobal() {
         // Read: S_OK, nothing read, the buffer untouched.
         crate::guest::write_bytes(&mut ctx.memory, BUF, &[0; 32]);
         ctx.memory.write::<u32>(OUT + 4, u32::MAX);
-        assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0, 0), 0);
+        assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0), 0);
         assert_eq!(IStream::Read(&mut ctx, s, BUF, cap, OUT + 4), 0);
         assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
         assert_eq!(ctx.memory.read::<u8>(BUF), 0);
         // SetSize and a growing Write: E_OUTOFMEMORY, nothing written.
-        assert_eq!(IStream::SetSize(&mut ctx, s, cap, 0), E_OUTOFMEMORY);
-        assert_eq!(IStream::Seek(&mut ctx, s, n, 0, 0, 0), 0);
+        assert_eq!(IStream::SetSize(&mut ctx, s, u64::from(cap)), E_OUTOFMEMORY);
+        assert_eq!(IStream::Seek(&mut ctx, s, u64::from(n), 0, 0), 0);
         ctx.memory.write::<u32>(OUT + 4, u32::MAX);
         assert_eq!(
             IStream::Write(&mut ctx, s, BUF, cap, OUT + 4),
@@ -401,8 +392,8 @@ fn write_past_4gb_writes_nothing() {
             // IStream: a position of 0xfffffffe (two forward seeks), then 16 bytes.
             let s = new_stream(&mut ctx, 0, true);
             assert_eq!(IStream::Write(&mut ctx, s, BUF, 4, 0), 0);
-            assert_eq!(IStream::Seek(&mut ctx, s, 0x7fff_ffff, 0, 0, 0), 0);
-            assert_eq!(IStream::Seek(&mut ctx, s, 0x7fff_ffff, 0, 1, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 0x7fff_ffff, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 0x7fff_ffff, 1, 0), 0);
             assert_eq!(pos(&mut ctx, s), 0xffff_fffe);
             ctx.memory.write::<u32>(OUT + 4, u32::MAX);
             assert_eq!(IStream::Write(&mut ctx, s, BUF, 16, OUT + 4), E_OUTOFMEMORY);
@@ -414,10 +405,10 @@ fn write_past_4gb_writes_nothing() {
             // ILockBytes: an offset of 0xfffffff8 and 16 bytes: STG_E_MEDIUMFULL, size unchanged.
             assert_eq!(ole32::CreateILockBytesOnHGlobal(&mut ctx, 0, true, OUT), 0);
             let lb = ctx.memory.read::<u32>(OUT);
-            assert_eq!(ILockBytes::WriteAt(&mut ctx, lb, 0, 0, BUF, 4, 0), 0);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, lb, 0, BUF, 4, 0), 0);
             ctx.memory.write::<u32>(OUT + 4, u32::MAX);
             assert_eq!(
-                ILockBytes::WriteAt(&mut ctx, lb, 0xffff_fff8, 0, BUF, 16, OUT + 4),
+                ILockBytes::WriteAt(&mut ctx, lb, 0xffff_fff8, BUF, 16, OUT + 4),
                 STG_E_MEDIUMFULL
             );
             assert_eq!(ILockBytes::Stat(&mut ctx, lb, STAT, 1), 0);

@@ -1135,6 +1135,73 @@ fn try_guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Opt
     Some(ctx.call_guest(f, &all))
 }
 
+/// An argument of a method of the program's that takes an 8-byte value by value.
+#[derive(Clone, Copy)]
+pub(crate) enum Arg {
+    /// Anything of 32 bits or fewer, a handle or an address.
+    Word(u32),
+    /// ULARGE_INTEGER, POINTL: two words on x86, low first, and one slot on x64.
+    Quad(u64),
+}
+
+impl Arg {
+    pub(crate) fn word(self) -> u32 {
+        match self {
+            Arg::Word(v) => v,
+            Arg::Quad(v) => v as u32,
+        }
+    }
+
+    pub(crate) fn quad(self) -> u64 {
+        match self {
+            Arg::Word(v) => v.into(),
+            Arg::Quad(v) => v,
+        }
+    }
+}
+
+/// The arguments of a method whose last is preceded by a POINTL passed as its two words, x
+/// first (IDropTarget's DragEnter, DragOver and Drop: ..., pt, pdwEffect).
+pub(crate) fn pointl_before_last(args: &[u32]) -> Vec<Arg> {
+    match args {
+        [before @ .., x, y, last] => {
+            let pt = crate::point_arg(*x as i32, *y as i32);
+            let before = before.iter().map(|&v| Arg::Word(v));
+            before.chain([Arg::Quad(pt), Arg::Word(*last)]).collect()
+        }
+        _ => args.iter().map(|&v| Arg::Word(v)).collect(),
+    }
+}
+
+/// `guest_method` for a method with 8-byte arguments.
+pub(crate) fn guest_method_args(
+    ctx: &mut Context,
+    obj: u32,
+    slot: u32,
+    args: &[Arg],
+) -> Option<u32> {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let f = crate::com::program_method(ctx, obj, slot).and_then(|m| ctx.try_indirect32(m));
+        if let Some(f) = f {
+            let mut all = vec![u64::from(obj)];
+            all.extend(args.iter().map(|a| a.quad()));
+            ctx.call_x64(f, &all);
+            return Some(ctx.cpu64.regs.rax as u32);
+        }
+        // guest_method finds the same and says so.
+        return guest_method(ctx, obj, slot, &[]);
+    }
+    let mut words = Vec::with_capacity(args.len().saturating_mul(2));
+    for arg in args {
+        match *arg {
+            Arg::Word(v) => words.push(v),
+            Arg::Quad(v) => words.extend([v as u32, (v >> 32) as u32]),
+        }
+    }
+    guest_method(ctx, obj, slot, &words)
+}
+
 /// OleRun: asks the object for IRunnableObject; one that doesn't have it is already running
 /// (S_OK); otherwise its Run(NULL)'s result, the interface released. A NULL object, or one
 /// whose vtable can't be read, is E_INVALIDARG (Wine would fault on it).
@@ -1497,12 +1564,19 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         crate::guest::write_ptr(ctx, phglobal, h.into());
         return if h == 0 { E_INVALIDARG } else { 0 };
     }
-    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole.
+    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole. STATSTG is
+    // 72 bytes with cbSize at 8, or 80 with cbSize at 16 for a 64-bit program (its pwcsName is
+    // 8 bytes); ReadAt's count goes after it.
+    let (cb_size, len) = if ctx.cpu.long_mode() {
+        (16, 80)
+    } else {
+        (8, 72)
+    };
     let st = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, 72 + 4);
+        .alloc(&mut ctx.memory, len + 4);
     let hr = guest_method(ctx, plkbyt, 9, &[st, 1]).unwrap_or(0x8000_4005);
-    let size = ctx.memory.read::<u32>(st.wrapping_add(8));
+    let size = ctx.memory.read::<u32>(st.wrapping_add(cb_size));
     let mut out = hr;
     if hr == 0 {
         let h = crate::kernel32::GlobalAlloc(ctx, crate::kernel32::GMEM::MOVEABLE, size);
@@ -1511,8 +1585,14 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         } else {
             crate::guest::write_ptr(ctx, phglobal, h.into());
             let p = crate::kernel32::GlobalLock(ctx, h);
-            out = guest_method(ctx, plkbyt, 3, &[0, 0, p, size, st.wrapping_add(72)])
-                .unwrap_or(0x8000_4005);
+            let count = st.wrapping_add(len);
+            let args = [
+                Arg::Quad(0),
+                Arg::Word(p),
+                Arg::Word(size),
+                Arg::Word(count),
+            ];
+            out = guest_method_args(ctx, plkbyt, 3, &args).unwrap_or(0x8000_4005);
             crate::kernel32::GlobalUnlock(ctx, h);
         }
     }

@@ -998,13 +998,7 @@ pub mod IMediaObject {
     }
     // Wine: include/mediaobj.idl IMediaObject::SetInputMaxLatency; not provided here: E_NOTIMPL, logged (faked)
     #[win32_derive::dllexport(nolock)]
-    pub fn SetInputMaxLatency(
-        _ctx: &mut Context,
-        _this: u32,
-        _i: u32,
-        _rt_lo: u32,
-        _rt_hi: u32,
-    ) -> u32 {
+    pub fn SetInputMaxLatency(_ctx: &mut Context, _this: u32, _i: u32, _rtMaxLatency: u64) -> u32 {
         not_provided("SetInputMaxLatency")
     }
     /// Nothing is buffered (in place only): nothing to drop.
@@ -1060,10 +1054,8 @@ pub mod IMediaObject {
         _i: u32,
         _pBuffer: u32,
         _dwFlags: u32,
-        _rtTimestamp_lo: u32,
-        _rtTimestamp_hi: u32,
-        _rtTimelength_lo: u32,
-        _rtTimelength_hi: u32,
+        _rtTimestamp: u64,
+        _rtTimelength: u64,
     ) -> u32 {
         not_provided("ProcessInput")
     }
@@ -1136,8 +1128,7 @@ pub mod IMediaObjectInPlace {
         this: u32,
         ulSize: u32,
         pData: u32,
-        _refTimeStart_lo: u32,
-        _refTimeStart_hi: u32,
+        _refTimeStart: u64,
         _dwFlags: u32,
     ) -> u32 {
         let Some(ready) = with(this, |o| o.input.is_some() && o.output.is_some()) else {

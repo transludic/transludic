@@ -754,7 +754,7 @@ pub fn GetThemeTextMetrics(
 }
 
 /// HitTestThemeBackground: no theme handles exist, so returns E_HANDLE.
-/// `POINT ptTest` is passed by value as two 32-bit coordinates (`ptTestX`, `ptTestY`).
+/// `POINT ptTest` is passed by value: one 8-byte argument.
 // provenance: wine-informed dlls/uxtheme/system.c HitTestThemeBackground
 // Wine: dlls/uxtheme/system.c HitTestThemeBackground (!hTheme -> E_HANDLE; else E_NOTIMPL)
 #[win32_derive::dllexport]
@@ -767,8 +767,7 @@ pub fn HitTestThemeBackground(
     dwOptions: u32,
     pRect: u32,
     hrgn: u32,
-    ptTestX: i32,
-    ptTestY: i32,
+    ptTest: u64,
     pwHitTestCode: u32,
 ) -> u32 {
     let _ = (
@@ -778,8 +777,7 @@ pub fn HitTestThemeBackground(
         dwOptions,
         pRect,
         hrgn,
-        ptTestX,
-        ptTestY,
+        ptTest,
         pwHitTestCode,
     );
     no_theme_handle(hTheme, "HitTestThemeBackground")

@@ -977,7 +977,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 }
                 WM_LBUTTONDOWN => {
                     let (x, y) = (l as u16 as i16 as i32, (l >> 16) as u16 as i16 as i32);
-                    let child = super::ChildWindowFromPoint(ctx, hwnd, x, y);
+                    let child = super::ChildWindowFromPoint(ctx, hwnd, crate::point_arg(x, y));
                     if child != 0 && child != hwnd && child != ci.active {
                         set_window_pos(ctx, child, 0, SWP_NOSIZE | SWP_NOMOVE);
                     }

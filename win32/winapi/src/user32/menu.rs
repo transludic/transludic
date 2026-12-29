@@ -1963,7 +1963,8 @@ pub fn GetMenuBarInfo(
 /// MenuItemFromPoint: the position of the item of `hWnd`'s bar `hMenu` under a screen point, or
 /// -1 (a popup isn't shown here: -1). Wine: dlls/win32u/menu.c NtUserMenuItemFromPoint.
 #[win32_derive::dllexport(nolock)]
-pub fn MenuItemFromPoint(ctx: &mut Context, hWnd: HWND, hMenu: HMENU, x: i32, y: i32) -> i32 {
+pub fn MenuItemFromPoint(ctx: &mut Context, hWnd: HWND, hMenu: HMENU, pt: u64) -> i32 {
+    let (x, y) = crate::point_xy(pt);
     // Wine: find_item_by_coords -> update_invalid_menu_bar_layout.
     lay_out(hMenu);
     super::menubar::item_from_point(ctx, hWnd.to_raw(), hMenu, x, y)

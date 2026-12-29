@@ -138,7 +138,18 @@ fn uxtheme_classic_mode_draw_query_and_sys_metrics() {
         E_HANDLE
     );
     assert_eq!(
-        HitTestThemeBackground(&mut ctx, 0, 0x10, 1, 1, 0, 0x2000, 0, 5, 5, 0x2100),
+        HitTestThemeBackground(
+            &mut ctx,
+            0,
+            0x10,
+            1,
+            1,
+            0,
+            0x2000,
+            0,
+            winapi::point_arg(5, 5),
+            0x2100
+        ),
         E_HANDLE
     );
     assert!(!IsThemeBackgroundPartiallyTransparent(&mut ctx, 0, 1, 1));

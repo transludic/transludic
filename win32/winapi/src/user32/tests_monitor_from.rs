@@ -29,7 +29,7 @@ fn monitor_from_wine_test_monitors() {
 fn body() {
     let mut ctx = crate::test_util::context();
     let ctx = &mut ctx;
-    let primary = MonitorFromPoint(ctx, 0, 0, TOPRIMARY);
+    let primary = MonitorFromPoint(ctx, crate::point_arg(0, 0), TOPRIMARY);
     assert_ne!(primary, 0, "couldn't get primary monitor");
 
     // :1455-1460: no window.
@@ -53,8 +53,11 @@ fn body() {
     assert_eq!(from_rect(ctx, [-1, -2, 2, 0], TOPRIMARY), primary);
     assert_eq!(from_rect(ctx, [-1, -2, 2, 0], TONEAREST), primary);
     // monitor_from_point: the 1x1 rect at the point.
-    assert_eq!(MonitorFromPoint(ctx, -5, -5, TONULL), 0);
-    assert_eq!(MonitorFromPoint(ctx, -5, -5, TONEAREST), primary);
+    assert_eq!(MonitorFromPoint(ctx, crate::point_arg(-5, -5), TONULL), 0);
+    assert_eq!(
+        MonitorFromPoint(ctx, crate::point_arg(-5, -5), TONEAREST),
+        primary
+    );
     // The desktop window is on the primary.
     assert_eq!(MonitorFromWindow(ctx, DESKTOP_HWND, TONULL), primary);
 }
@@ -69,7 +72,7 @@ fn legacy_host_window_is_on_the_monitor() {
         || {
             let mut ctx = crate::test_util::context();
             let ctx = &mut ctx;
-            let primary = MonitorFromPoint(ctx, 0, 0, TOPRIMARY);
+            let primary = MonitorFromPoint(ctx, crate::point_arg(0, 0), TOPRIMARY);
             let w = create_host_window("t", 100, 100).to_raw();
             assert!(IsWindow(ctx, HWND::from_raw(w)));
             for flags in [TONULL, TOPRIMARY, TONEAREST] {

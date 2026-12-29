@@ -97,7 +97,11 @@ fn bad_out_pointer_fails_with_noaccess() {
 fn rect_and_points_bad_pointers() {
     let mut ctx = context();
     assert!(!crate::user32::SetRect(&mut ctx, Ptr::new(0), 1, 2, 3, 4));
-    assert!(!crate::user32::PtInRect(&mut ctx, Ptr::new(0), 1, 2));
+    assert!(!crate::user32::PtInRect(
+        &mut ctx,
+        Ptr::new(0),
+        crate::point_arg(1, 2)
+    ));
     crate::kernel32::set_last_error(0);
     assert!(!crate::user32::SetRect(
         &mut ctx,
@@ -108,7 +112,11 @@ fn rect_and_points_bad_pointers() {
         4
     ));
     assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
-    assert!(!crate::user32::PtInRect(&mut ctx, Ptr::new(TAIL), 1, 2));
+    assert!(!crate::user32::PtInRect(
+        &mut ctx,
+        Ptr::new(TAIL),
+        crate::point_arg(1, 2)
+    ));
     assert!(crate::user32::SetRect(
         &mut ctx,
         Ptr::new(0x2000),
@@ -117,7 +125,11 @@ fn rect_and_points_bad_pointers() {
         10,
         10
     ));
-    assert!(crate::user32::PtInRect(&mut ctx, Ptr::new(0x2000), 5, 5));
+    assert!(crate::user32::PtInRect(
+        &mut ctx,
+        Ptr::new(0x2000),
+        crate::point_arg(5, 5)
+    ));
 }
 
 /// MultiByteToWideChar / WideCharToMultiByte: Wine's parameter checks (ERROR_INVALID_PARAMETER)

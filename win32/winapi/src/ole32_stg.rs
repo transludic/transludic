@@ -506,8 +506,7 @@ pub mod IStream {
     pub fn Seek(
         ctx: &mut Context,
         this: u32,
-        move_lo: u32,
-        _move_hi: u32,
+        dlibMove: u64,
         dwOrigin: u32,
         plibNewPosition: u32,
     ) -> u32 {
@@ -520,6 +519,8 @@ pub mod IStream {
             2 => Some(global_info(g).map_or(0, |i| i.1)),
             _ => None,
         };
+        // A global memory stream's positions are 32 bits: the high part is ignored.
+        let move_lo = dlibMove as u32;
         let mut hr = STG_E_SEEKERROR;
         if let Some(base) = base {
             let new = base.wrapping_add(move_lo);
@@ -536,11 +537,11 @@ pub mod IStream {
     // Wine: dlls/combase/hglobalstream.c stream_SetSize (GlobalReAlloc; failure E_OUTOFMEMORY;
     // the high part is ignored)
     #[win32_derive::dllexport]
-    pub fn SetSize(ctx: &mut Context, this: u32, size_lo: u32, _size_hi: u32) -> u32 {
+    pub fn SetSize(ctx: &mut Context, this: u32, libNewSize: u64) -> u32 {
         let Some((g, _)) = get(this) else {
             return E_INVALIDARG;
         };
-        if resize_global(ctx, g, size_lo) {
+        if resize_global(ctx, g, libNewSize as u32) {
             0
         } else {
             E_OUTOFMEMORY
@@ -554,8 +555,7 @@ pub mod IStream {
         ctx: &mut Context,
         this: u32,
         pstm: u32,
-        cb_lo: u32,
-        cb_hi: u32,
+        cb: u64,
         pcbRead: u32,
         pcbWritten: u32,
     ) -> u32 {
@@ -566,7 +566,7 @@ pub mod IStream {
             return E_INVALIDARG;
         };
         let size = global_info(g).map_or(0, |i| i.1);
-        let want = if cb_hi != 0 { u32::MAX } else { cb_lo };
+        let want = u32::try_from(cb).unwrap_or(u32::MAX);
         let mut len = size.saturating_sub(pos).min(want);
         let mut hr = 0;
         let mut written = 0u32;
@@ -615,10 +615,8 @@ pub mod IStream {
     pub fn LockRegion(
         _ctx: &mut Context,
         _this: u32,
-        _off_lo: u32,
-        _off_hi: u32,
-        _cb_lo: u32,
-        _cb_hi: u32,
+        _libOffset: u64,
+        _cb: u64,
         _dwLockType: u32,
     ) -> u32 {
         STG_E_INVALIDFUNCTION
@@ -629,10 +627,8 @@ pub mod IStream {
     pub fn UnlockRegion(
         _ctx: &mut Context,
         _this: u32,
-        _off_lo: u32,
-        _off_hi: u32,
-        _cb_lo: u32,
-        _cb_hi: u32,
+        _libOffset: u64,
+        _cb: u64,
         _dwLockType: u32,
     ) -> u32 {
         0
@@ -754,12 +750,13 @@ pub mod ILockBytes {
     pub fn ReadAt(
         ctx: &mut Context,
         this: u32,
-        off_lo: u32,
-        _off_hi: u32,
+        ulOffset: u64,
         pv: u32,
         cb: u32,
         pcbRead: u32,
     ) -> u32 {
+        // Offsets in global memory are 32 bits: the high part is ignored.
+        let off_lo = ulOffset as u32;
         let Some(g) = global(this) else {
             return E_INVALIDARG;
         };
@@ -783,12 +780,12 @@ pub mod ILockBytes {
     pub fn WriteAt(
         ctx: &mut Context,
         this: u32,
-        off_lo: u32,
-        _off_hi: u32,
+        ulOffset: u64,
         pv: u32,
         cb: u32,
         pcbWritten: u32,
     ) -> u32 {
+        let off_lo = ulOffset as u32;
         let Some(g) = global(this) else {
             return E_INVALIDARG;
         };
@@ -820,13 +817,13 @@ pub mod ILockBytes {
     // Wine: dlls/coml2/memlockbytes.c HGLOBALLockBytesImpl_SetSize (a high part
     // STG_E_INVALIDFUNCTION; a failed GlobalReAlloc STG_E_MEDIUMFULL)
     #[win32_derive::dllexport]
-    pub fn SetSize(ctx: &mut Context, this: u32, size_lo: u32, size_hi: u32) -> u32 {
+    pub fn SetSize(ctx: &mut Context, this: u32, cb: u64) -> u32 {
         let Some(g) = global(this) else {
             return E_INVALIDARG;
         };
-        if size_hi != 0 {
+        let Ok(size_lo) = u32::try_from(cb) else {
             return STG_E_INVALIDFUNCTION;
-        }
+        };
         if resize_global(ctx, g, size_lo) {
             0
         } else {
@@ -839,10 +836,8 @@ pub mod ILockBytes {
     pub fn LockRegion(
         _ctx: &mut Context,
         _this: u32,
-        _off_lo: u32,
-        _off_hi: u32,
-        _cb_lo: u32,
-        _cb_hi: u32,
+        _libOffset: u64,
+        _cb: u64,
         _dwLockType: u32,
     ) -> u32 {
         STG_E_INVALIDFUNCTION
@@ -853,10 +848,8 @@ pub mod ILockBytes {
     pub fn UnlockRegion(
         _ctx: &mut Context,
         _this: u32,
-        _off_lo: u32,
-        _off_hi: u32,
-        _cb_lo: u32,
-        _cb_hi: u32,
+        _libOffset: u64,
+        _cb: u64,
         _dwLockType: u32,
     ) -> u32 {
         STG_E_INVALIDFUNCTION

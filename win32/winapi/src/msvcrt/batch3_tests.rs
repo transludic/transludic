@@ -79,24 +79,24 @@ fn lowio_descriptors() {
         wine(&format!("_tell={}", _tell(&mut ctx, fd)));
         wine(&format!(
             "_lseeki64(0,SET)={}",
-            _lseeki64(&mut ctx, fd, 0, 0, 0)
+            _lseeki64(&mut ctx, fd, 0, 0)
         ));
         let minus4 = (-4i64) as u64;
-        let p = _lseeki64(&mut ctx, fd, minus4 as u32, (minus4 >> 32) as u32, 2);
+        let p = _lseeki64(&mut ctx, fd, minus4, 2);
         wine(&format!("_lseeki64(-4,END)={p}"));
         set_errno0(&mut ctx);
-        let p = _lseeki64(&mut ctx, fd, 0, 0, 3);
+        let p = _lseeki64(&mut ctx, fd, 0, 3);
         wine(&format!(
             "_lseeki64(bad origin)={p} errno={}",
             errno(&mut ctx)
         ));
         set_errno0(&mut ctx);
-        let p = _lseeki64(&mut ctx, 99, 0, 0, 0);
+        let p = _lseeki64(&mut ctx, 99, 0, 0);
         wine(&format!("_lseeki64(99)={p} errno={}", errno(&mut ctx)));
         wine(&format!("_chsize(5)={}", _chsize(&mut ctx, fd, 5)));
         wine(&format!("_tell after _chsize={}", _tell(&mut ctx, fd)));
         wine(&format!("_chsize(8)={}", _chsize(&mut ctx, fd, 8)));
-        wine(&format!("size={}", _lseeki64(&mut ctx, fd, 0, 0, 2)));
+        wine(&format!("size={}", _lseeki64(&mut ctx, fd, 0, 2)));
         set_errno0(&mut ctx);
         let r = _chsize(&mut ctx, fd, -1);
         wine(&format!("_chsize(-1)={r} errno={}", errno(&mut ctx)));
@@ -180,7 +180,7 @@ fn lowio_descriptors() {
         let fd = _wsopen(&mut ctx, wname, O_RDWR | O_APPEND | O_BINARY, SH_DENYNO, 0);
         let z = put(&mut ctx, B, b"Z");
         let r = _write(&mut ctx, fd, z, 1);
-        let p = _lseeki64(&mut ctx, fd, 0, 0, 2);
+        let p = _lseeki64(&mut ctx, fd, 0, 2);
         wine(&format!(
             "_wsopen>2={} append _write={r} size={p}",
             (fd > 2) as i32
@@ -189,7 +189,7 @@ fn lowio_descriptors() {
         let fd = _open(&mut ctx, name, O_WRONLY | O_TRUNC | O_BINARY, 0);
         wine(&format!(
             "_open(trunc) size={}",
-            _lseeki64(&mut ctx, fd, 0, 0, 2)
+            _lseeki64(&mut ctx, fd, 0, 2)
         ));
         let t = put(&mut ctx, B, b"abc\ndef");
         _write(&mut ctx, fd, t, 7);

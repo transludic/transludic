@@ -51,6 +51,17 @@ impl From<i32> for Iptr {
     }
 }
 
+/// A POINT or POINTL passed by value is one 8-byte argument, which a builtin declares as `u64`
+/// (two stack words on x86, one register or slot on x64): x in the low half, y in the high.
+pub fn point_xy(point: u64) -> (i32, i32) {
+    (point as i32, (point >> 32) as i32)
+}
+
+/// The 8-byte argument that the POINT (x, y) is when passed by value.
+pub fn point_arg(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) | u64::from(y as u32) << 32
+}
+
 /// A builtin's result: 32 bits, 64 (`__int64`, `__time64_t`), which 32-bit code gets in edx:eax,
 /// or a pointer's size (`Uptr`, `Iptr`).
 pub struct ABIReturn(Value);

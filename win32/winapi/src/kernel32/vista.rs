@@ -1287,19 +1287,18 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
     true
 }
 
-/// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+/// liDistanceToMove is a LARGE_INTEGER passed by value.
 // Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
 // I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport(nolock)]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
     hFile: HANDLE,
-    liDistanceLow: u32,
-    liDistanceHigh: u32,
+    liDistanceToMove: u64,
     lpNewFilePointer: u32,
     dwMoveMethod: u32,
 ) -> bool {
-    let distance = ((liDistanceHigh as u64) << 32 | liDistanceLow as u64) as i64;
+    let distance = liDistanceToMove as i64;
     let from = match dwMoveMethod {
         0 => SeekFrom::Start(distance as u64),
         1 => SeekFrom::Current(distance),

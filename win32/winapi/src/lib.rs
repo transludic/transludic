@@ -132,6 +132,8 @@ mod stall_tests;
 pub mod starcraft;
 pub mod storm;
 pub(crate) mod stuck;
+#[cfg(all(test, feature = "x64"))]
+mod tests_byval_x64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
 pub mod trace;
@@ -404,7 +406,9 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;
-pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr, whole_size, win64_arg};
+pub use dllexport::{
+    ABIReturn, FromABIParam, Iptr, Uptr, point_arg, point_xy, whole_size, win64_arg,
+};
 #[cfg(feature = "x64")]
 pub use dllexport::{size32, size32_or_nothing};
 pub use handle::{HANDLE, Handles};
