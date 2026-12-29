@@ -302,7 +302,7 @@ fn only_a_sizing_border_is_sized() {
             let ctx = &mut ctx;
             vulkan_loaded(ctx);
             let hwnd = window(ctx, &Sizes::default());
-            let resizable = || lock().window.as_ref().map(|w| w.host.resizable());
+            let resizable = || lock().window.as_ref().map(|w| w.host.frame().1);
             assert_eq!(resizable(), Some(true));
             let fixed = (WS_OVERLAPPEDWINDOW | WS_VISIBLE) & !WS_THICKFRAME;
             SetWindowLongA(ctx, hwnd, GWL_STYLE, fixed);

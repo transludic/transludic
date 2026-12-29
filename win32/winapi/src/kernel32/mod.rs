@@ -67,6 +67,7 @@ mod peb64;
 pub(crate) mod pipe;
 mod process;
 mod profile_wine;
+mod query_imports;
 mod resource;
 mod seh;
 mod share;
@@ -77,6 +78,10 @@ mod sync;
 mod sysmsg;
 mod sysmsg_data;
 mod system;
+#[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
+mod tests_query_imports;
 mod thread;
 mod time;
 mod toolhelp;
@@ -123,6 +128,7 @@ pub(crate) use process::exit_process;
 pub use process::*;
 pub use procmem::*;
 pub use profile_wine::*;
+pub use query_imports::*;
 pub use resource::*;
 pub use seh::*;
 pub use state::{Lock, MappingsGuard, State, image_base, init_state, lock, mappings, start_ns};
@@ -344,6 +350,8 @@ mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_initonce_word;
+#[cfg(test)]
 mod tests_k32byhandle;
 #[cfg(test)]
 mod tests_k32byhandle2;
@@ -531,6 +539,22 @@ mod tests_vq;
 mod tests_w64_programs;
 #[cfg(test)]
 mod tests_w64_review1;
+#[cfg(all(test, feature = "x64"))]
+mod tests_w64_sizes;
+#[cfg(test)]
+mod tests_w64_sizes_r1;
+#[cfg(test)]
+mod tests_w64_sizes_r1_plain;
+#[cfg(test)]
+mod tests_w64_sizes_r2;
+#[cfg(test)]
+mod tests_w64_sizes_r3;
+#[cfg(test)]
+mod tests_w64_sizes_r4;
+#[cfg(test)]
+mod tests_w64_sizes_r5;
+#[cfg(all(test, feature = "x64"))]
+mod tests_w64_structs2;
 #[cfg(test)]
 mod tests_waits_tagged;
 #[cfg(all(test, feature = "x64"))]

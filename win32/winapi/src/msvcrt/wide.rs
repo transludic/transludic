@@ -28,7 +28,7 @@ fn wlen(ctx: &Context, s: u32) -> usize {
 // C / MSDN: wcsnlen
 // Wine: dlls/msvcrt/wcs.c wcsnlen
 #[win32_derive::dllexport(cdecl)]
-pub fn wcsnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
+pub fn wcsnlen(ctx: &mut Context, s: u32, #[size_t] max: u32) -> u32 {
     let start = runtime::fold(s) as usize;
     let Some(rest) = ctx.memory.bytes.get(start..) else {
         return 0;
@@ -46,7 +46,7 @@ pub fn wcsnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
 /// Copies at most n characters and pads with NULs to n; no terminator if src is that long.
 // Wine: dlls/msvcrt/wcs.c wcsncpy.
 #[win32_derive::dllexport(cdecl)]
-pub fn wcsncpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn wcsncpy(ctx: &mut Context, dst: u32, src: u32, #[size_t(nothing)] n: u32) -> u32 {
     let mut ended = false;
     for i in 0..n as usize {
         let c = if ended { 0 } else { wc(ctx, src, i) };
@@ -59,7 +59,7 @@ pub fn wcsncpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
 /// Appends at most n characters of src, and a NUL.
 // Wine: dlls/msvcrt/wcs.c wcsncat.
 #[win32_derive::dllexport(cdecl)]
-pub fn wcsncat(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
+pub fn wcsncat(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 {
     let end = wlen(ctx, dst);
     let mut i = 0usize;
     while i < n as usize {
@@ -133,7 +133,7 @@ pub fn wcsstr(ctx: &mut Context, s: u32, sub: u32) -> u32 {
 // Wine: dlls/msvcrt/wcs.c wcsncmp: returns *str1 - *str2 (an earlier probe recorded -1/1: it ran
 // the host Wine 9's msvcrt, issue 463).
 #[win32_derive::dllexport(cdecl)]
-pub fn wcsncmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+pub fn wcsncmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     for i in 0..n as usize {
         let (c1, c2) = (wc(ctx, a, i), wc(ctx, b, i));
         if c1 != c2 || c1 == 0 {
@@ -203,7 +203,7 @@ pub fn _wcsicmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 
 // Wine: dlls/msvcrt/wcs.c _wcsnicmp
 #[win32_derive::dllexport(cdecl)]
-pub fn _wcsnicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+pub fn _wcsnicmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     wicmp(ctx, a, b, n as usize)
 }
 

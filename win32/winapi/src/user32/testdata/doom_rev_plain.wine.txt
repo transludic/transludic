@@ -1,0 +1,20 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B8F0000: builtin
+# oleaut32: build_module Loaded L"C:\\windows\\system32\\oleaut32.dll" at 7B430000: builtin
+# shlwapi: build_module Loaded L"C:\\windows\\system32\\shlwapi.dll" at 7A310000: builtin
+# setupapi: build_module Loaded L"C:\\windows\\system32\\setupapi.dll" at 7A1D0000: builtin
+# (An excerpt of the run: the rows the tests use.)
+QueryActCtxW flag 8, NULL, class 1: 0, error 57, size 0
+QueryActCtxW flag 0x10, NULL, class 1: 0, error 57, size 0
+QueryActCtxW flag 0x10, address in no module, class 1: 0, error 7e, size 0
+QueryActCtxW flag 8, no module, class 1: 0, error 7e, size 0
+VarBstrFromDate 1.000001: 0 "12/31/1899 12:00:00 AM"
+VarBstrFromDate 40000.999995: 0 "7/7/2009 12:00:00 AM"
+VarBstrFromDate 0.25 LOCALE_USE_NLS: 0 "12/30/1899 6:00:00 AM"
+SetupDiGetDeviceInterfaceDetailW never enumerated, detail cbSize 4: 0, error 57, size 7
+SetupDiGetDeviceInterfaceDetailW never enumerated, detail cbSize 5: 0, error 57, size 7
+SetupDiGetDeviceInterfaceDetailW never enumerated, detail cbSize 6: 0, error 57, size 7
+SetupDiGetDeviceInterfaceDetailW never enumerated, detail cbSize 7: 0, error 57, size 7
+SetupDiGetDeviceInterfaceDetailW never enumerated, detail cbSize 8: 0, error 57, size 7
+SetupDiGetDeviceInterfaceDetailW never enumerated, detail cbSize 9: 0, error 57, size 7
+SetupDiGetDeviceInterfaceDetailW never enumerated, NULL with a length: 0, error 57, size 7

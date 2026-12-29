@@ -1,0 +1,14 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 00006F6349710000: builtin
+MapViewOfFile of a bad handle of 0x1000: 0, last error 6
+MapViewOfFile at offset 0x100 of 0x1000: 0, last error 1132
+MapViewOfFileEx at a misaligned address of 0x1000: 0, last error 1132
+MapViewOfFile of 0x10000: 0, last error 5
+NtMapViewOfSection of 0x2000: 0
+NtMapViewOfSection of 0x10000: 0xc000001f
+VirtualProtect of a reserved page of 0x1000: 0, last error 487
+IsBadReadPtr of 0x3000: 0, last error 3735928559
+VirtualUnlock of 0x3000: not 0, last error 3735928559
+VirtualFree release of 0x3000: 0, last error 87
+NtFreeVirtualMemory decommit of 0x100000: 0xc000001a
+NtFreeVirtualMemory release of 0x100000: 0xc000001a

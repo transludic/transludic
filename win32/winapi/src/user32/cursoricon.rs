@@ -404,7 +404,13 @@ fn stretch_blt_icon(ctx: &mut Context, hdc_dst: HDC, w: i32, h: i32, src: u32, s
 // NtUserSetCursorIconData keeps the frame).
 #[win32_derive::dllexport(nolock)]
 pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
-    let [f_icon, x_hot, y_hot, hbm_mask, hbm_color]: [u32; 5] = ctx.memory.read(piconinfo);
+    // ICONINFO: the bitmaps are 8 bytes each from +16 in a 64-bit program's.
+    let [f_icon, x_hot, y_hot, hbm_mask, hbm_color]: [u32; 5] = if ctx.cpu.long_mode() {
+        let [f, x, y, _, mask, _, color, _]: [u32; 8] = ctx.memory.read(piconinfo);
+        [f, x, y, mask, color]
+    } else {
+        ctx.memory.read(piconinfo)
+    };
     create_icon_from_bitmaps(ctx, f_icon != 0, x_hot, y_hot, hbm_mask, hbm_color)
 }
 
@@ -769,7 +775,8 @@ fn resolve_standin(
     }
     let mut bits_ptr = 0u32;
     let hbm_color = super::controls::with_guest_bytes(ctx, &bmi, |ctx, bmi_addr| {
-        super::controls::with_guest_bytes(ctx, &[0u8; 4], |ctx, ppv_addr| {
+        super::controls::with_guest_bytes(ctx, &[0u8; 8], |ctx, ppv_addr| {
+            // 8 bytes: a 64-bit program's CreateDIBSection writes a whole pointer.
             let bmp = gdi32::CreateDIBSection(
                 ctx,
                 HDC::null(),
@@ -1360,8 +1367,14 @@ pub fn GetIconInfo(ctx: &mut Context, hIcon: u32, piconinfo: u32) -> bool {
         }
         return false;
     }
-    ctx.memory
-        .write(piconinfo, [is_icon as u32, x, y, hbm_mask, hbm_color]);
+    if ctx.cpu.long_mode() {
+        ctx.memory.write(piconinfo, [is_icon as u32, x, y]);
+        ctx.memory
+            .write(piconinfo.wrapping_add(16), [hbm_mask, 0, hbm_color, 0]);
+    } else {
+        ctx.memory
+            .write(piconinfo, [is_icon as u32, x, y, hbm_mask, hbm_color]);
+    }
     true
 }
 

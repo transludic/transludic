@@ -36,7 +36,7 @@ fn single_byte(ctx: &mut Context, what: &'static str) {
 // for a lead byte with size 1). Microsoft's documentation (mblen): 0 for NULL or the null
 // character, else the character's length in bytes.
 #[win32_derive::dllexport(cdecl)]
-pub fn mblen(ctx: &mut Context, s: u32, size: u32) -> i32 {
+pub fn mblen(ctx: &mut Context, s: u32, #[size_t] size: u32) -> i32 {
     if s == 0 || size == 0 || ctx.memory.read::<u8>(s) == 0 {
         return 0;
     }
@@ -46,7 +46,7 @@ pub fn mblen(ctx: &mut Context, s: u32, size: u32) -> i32 {
 
 // Wine: dlls/msvcrt/mbcs.c _mblen_l
 #[win32_derive::dllexport(cdecl)]
-pub fn _mblen_l(ctx: &mut Context, s: u32, size: u32, _locale: u32) -> i32 {
+pub fn _mblen_l(ctx: &mut Context, s: u32, #[size_t] size: u32, _locale: u32) -> i32 {
     mblen(ctx, s, size)
 }
 

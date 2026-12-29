@@ -243,3 +243,33 @@ fn combo_edit_selection() {
         assert_eq!(send_message(ctx, list, CB_GETEDITSEL, 0, 0), CB_ERR);
     });
 }
+
+/// A 64-bit program's COMBOBOXINFO has 64 bytes, its three windows 8 bytes each from +40
+/// (Wine's recorded sizes: gdi32/testdata/layouts3.w64.wine.txt, "COMBOBOXINFO", "GetComboBoxInfo").
+#[cfg(feature = "x64")]
+#[test]
+fn combo_info_64() {
+    use crate::test_util::call_win64;
+    in_own_process(concat!(module_path!(), "::combo_info_64"), || {
+        let mut ctx = context_of(0x20_0000);
+        let ctx = &mut ctx;
+        setup(ctx);
+        let h = combo(ctx, CBS_DROPDOWN);
+        let narrow = info(ctx, h);
+        ctx.memory
+            .write::<[u64; 9]>(BUF, [0xcccc_cccc_cccc_cccc; 9]);
+        ctx.memory.write::<u32>(BUF, 64);
+        let args = [h.into(), BUF.into()];
+        assert_eq!(call_win64(ctx, GetComboBoxInfo_win64, &args), 1);
+        for (i, &value) in narrow.iter().enumerate().skip(1) {
+            let at = BUF + 4 * i as u32;
+            if i < 10 {
+                assert_eq!(ctx.memory.read::<u32>(at), value, "word {i}");
+            } else {
+                let at = BUF + 40 + 8 * (i as u32 - 10);
+                assert_eq!(ctx.memory.read::<u64>(at), u64::from(value), "window {i}");
+            }
+        }
+        assert_eq!(ctx.memory.read::<u64>(BUF + 64), 0xcccc_cccc_cccc_cccc);
+    });
+}

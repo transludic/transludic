@@ -175,6 +175,15 @@ fn date_format(
         Some(t) => normalize_date(t).ok_or(ERROR_INVALID_PARAMETER)?,
         None => super::wide::system_time(true),
     };
+    Ok(date_picture(loc, &format, t))
+}
+
+/// `t`'s date through the picture `format`.
+fn date_picture(
+    loc: &'static super::locale_data::Locale,
+    format: &[u16],
+    t: SystemTime,
+) -> Vec<u16> {
     let (year, month, dow, day) = (
         u32::from(t[0]),
         u32::from(t[1]),
@@ -182,7 +191,7 @@ fn date_format(
         u32::from(t[3]),
     );
     let mut out = Vec::new();
-    let mut p = &format[..];
+    let mut p = format;
     while let Some(&first) = p.first() {
         let count = pattern_len(p, "yMd").max(1);
         match char::from_u32(u32::from(first)).unwrap_or('\0') {
@@ -216,7 +225,30 @@ fn date_format(
         }
         p = p.get(count..).unwrap_or(&[]);
     }
-    Ok(out)
+    out
+}
+
+/// A date and time of day in the locale's short date and time pictures, joined by a space,
+/// each only if asked for; for any year (an OLE Automation date starts at year 100, before
+/// SystemTimeToFileTime's 1601). `t` is a SYSTEMTIME's eight WORDs, already validated. None for
+/// an LCID that isn't carried.
+pub fn locale_date_time(lcid: u32, t: [u16; 8], date: bool, time: bool) -> Option<Vec<u16>> {
+    let loc = by_lcid(lcid)?;
+    let mut out = Vec::new();
+    if date {
+        let format: Vec<u16> = info_w(loc, LOCALE_SSHORTDATE)
+            .ok()?
+            .encode_utf16()
+            .collect();
+        out = date_picture(loc, &format, t);
+    }
+    if time {
+        if date {
+            out.push(u16::from(b' '));
+        }
+        out.extend(time_format(loc, 0, Some(t), None).ok()?);
+    }
+    Some(out)
 }
 
 /// Wine: dlls/kernelbase/locale.c get_time_format (H, h, m, s, t, quotes; the TIME_* flags drop
